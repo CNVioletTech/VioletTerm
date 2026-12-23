@@ -1330,16 +1330,20 @@ mod tests {
     #[test]
     fn names_windows_cannot_reach_are_left_alone() {
         let room = Room::new("dots");
-        let long = |name: &str| PathBuf::from(format!("\\\\?\\{}\\{name}", room.0.display()));
+        // room 的路径是 \\?\ 开头的写法，系统不做任何加工，才建得出结尾带点的名字。
+        // 用户平时看到的是没有这个开头的。
+        let long = |name: &str| room.0.join(name);
+        let plain = room.0.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+        let plain = Path::new(plain);
         fs::write(long("report"), "good").unwrap();
         fs::write(long("report."), "odd").unwrap();
-        let all = list_local(&room.0).unwrap();
+        let all = list_local(plain).unwrap();
         let odd = all.iter().find(|entry| entry.name == "report.").unwrap();
         assert_eq!(odd.kind, Kind::Other);
         let Place::Local(at) = &odd.place else { unreachable!() };
         assert!(crate::trash::put(at).is_err());
-        assert!(rename_local(at, &room.0.join("new")).is_err());
-        assert!(rename_local(&room.0.join("report"), &room.0.join("x ")).is_err());
+        assert!(rename_local(at, &plain.join("new")).is_err());
+        assert!(rename_local(&plain.join("report"), &plain.join("x ")).is_err());
         assert_eq!(fs::read_to_string(long("report")).unwrap(), "good");
         assert_eq!(fs::read_to_string(long("report.")).unwrap(), "odd");
         fs::remove_file(long("report.")).unwrap();

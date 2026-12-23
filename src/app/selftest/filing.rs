@@ -141,7 +141,11 @@ impl Desk {
             });
             drawn.then_some(())
         })
-        .await?;
+        .await
+        .or_else(|err| {
+            let front = cx.update(|window, _| window.is_window_active())?;
+            Err(err.context(format!("窗口在最前面：{front}")))
+        })?;
         pause(cx, 120).await;
         Ok(())
     }
