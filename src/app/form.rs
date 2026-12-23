@@ -308,6 +308,8 @@ impl AppView {
                                 let (title, detail) = explain(&why);
                                 test.pending_key = None;
                                 test.state = TestState::Failed(format!("{title}：{detail}").into());
+                                // 原因可能有好几行，滚下去才看得全。
+                                form.scroll.scroll_to_bottom();
                             }
                             Event::Closed | Event::Wakeup => {}
                         }

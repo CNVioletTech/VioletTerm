@@ -217,13 +217,19 @@ impl Desk {
     /// 点列表下面的“上传”或“下载”。
     async fn send(&self, cx: &mut Cx, side: Side) -> anyhow::Result<()> {
         let rows = |cx: &mut Cx| self.files.read_with(cx, |files, _| files.rows.len());
-        pause(cx, 120).await;
-        let [_, _, right, bottom] = self.frame(cx, side);
         let before = rows(cx);
-        let button = point(right - px(45.), bottom + px(22.));
-        mouse(cx, button, MouseButton::Left, 1, Modifiers::default())?;
-        anyhow::ensure!(rows(cx) > before, "点了按钮没有开始传");
-        Ok(())
+        // 电脑忙的时候，按钮要过一会儿才画成能点的。
+        for _ in 0..15 {
+            pause(cx, 120).await;
+            let [_, _, right, bottom] = self.frame(cx, side);
+            let button = point(right - px(45.), bottom + px(22.));
+            mouse(cx, button, MouseButton::Left, 1, Modifiers::default())?;
+            if rows(cx) > before {
+                return Ok(());
+            }
+        }
+        let front = cx.update(|window, _| window.is_window_active())?;
+        anyhow::bail!("点了按钮没有开始传（窗口在最前面：{front}）")
     }
 
     /// 等所有的都传完或停下，返回一共几行、几行没传成。

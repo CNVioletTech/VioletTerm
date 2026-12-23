@@ -225,7 +225,7 @@ impl AppView {
         let key = form.uses_key(cx);
         let remember = remember(
             "remember",
-            if key { "记住口令" } else { "记住密码" },
+            key,
             form.remember,
             cx.listener(|this, on: &bool, _, cx| {
                 let on = *on;
@@ -301,13 +301,11 @@ impl AppView {
 
     fn secret_dialog(&self, ask: &AskSecret, cx: &mut Context<Self>) -> Div {
         let host = &ask.host;
-        let (label, note) = match host.auth {
-            store::Auth::Password => ("密码", "记住密码"),
-            store::Auth::Key(_) => ("密钥口令", "记住口令"),
-        };
+        let key = matches!(host.auth, store::Auth::Key(_));
+        let label = if key { "密钥口令" } else { "密码" };
         let remember = remember(
             "remember",
-            note,
+            key,
             ask.remember,
             cx.listener(|this, on: &bool, _, cx| {
                 if let Some(Dialog::Secret(ask)) = &mut this.dialog {
@@ -435,12 +433,17 @@ impl AppView {
     }
 }
 
+/// key 表示记的是密钥的口令，不是密码。
 fn remember(
     id: &'static str,
-    label: &'static str,
+    key: bool,
     on: bool,
     change: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let (label, note) = match key {
+        true => ("记住口令", copy::REMEMBER_KEY_NOTE),
+        false => ("记住密码", copy::REMEMBER_NOTE),
+    };
     row()
         .gap(px(10.))
         .child(
@@ -451,7 +454,7 @@ fn remember(
                 .text_size(px(12.5))
                 .on_click(change),
         )
-        .child(text(copy::REMEMBER_NOTE, 12., TEXT_3))
+        .child(text(note, 12., TEXT_3))
 }
 
 fn test_result(test: &Test) -> Div {

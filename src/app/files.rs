@@ -1188,12 +1188,12 @@ impl Files {
                     wide(None, TEXT_3, "已跳过".into())
                 }
                 None => {
-                    let mut what = String::from("已完成");
+                    let mut what = match report.odd {
+                        0 => String::from("已完成"),
+                        odd => copy::FILES_ODD.replace("{n}", &odd.to_string()),
+                    };
                     if report.skipped > 0 {
                         what += &format!("，跳过 {} 个同名的", report.skipped);
-                    }
-                    if report.odd > 0 {
-                        what += &copy::FILES_ODD.replace("{n}", &report.odd.to_string());
                     }
                     wide(Some("circle-check"), GREEN_TEXT, what)
                 }
