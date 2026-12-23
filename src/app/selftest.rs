@@ -3,10 +3,13 @@
 //!   SSH_TOOL_SELFTEST       端口号，服务器固定是 127.0.0.1，用户名固定是 tester
 //!   SSH_TOOL_SELFTEST_PW    存着临时密码的文件
 //!   SSH_TOOL_SELFTEST_FP    服务器真实指纹，用来核对界面上显示的对不对
-//!   SSH_TOOL_SELFTEST_HOLD  测完以后停在哪一屏给人看：shell、vim、top、ime、key、changed；
-//!                           idle 是只连上一个终端就停，用来量空闲内存；home 再切回首页
+//!   SSH_TOOL_SELFTEST_HOLD  停在哪一屏给人看。测完再停：shell、vim、top、ime、key、changed；
+//!                           只连上一个终端就停：idle（量空闲内存）、home、recent、group、form、
+//!                           form-key、form-test、secret、find
 
-use super::*;
+use super::{form::TestState, *};
+use crate::{secret::Slot, ssh::Login, store::Auth};
+use crate::term;
 use alacritty_terminal::{grid::Dimensions as _, index::{Column, Line}, term::cell::Flags};
 use gpui::{AsyncWindowContext, Keystroke, WeakEntity, size};
 use std::time::Instant;
@@ -96,22 +99,109 @@ fn type_line(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
     press(cx, "enter")
 }
 
-fn connect(app: &App_, cx: &mut Cx, port: u16, password: &str) -> anyhow::Result<usize> {
-    let host = Host {
-        name: "本机测试".into(),
-        addr: "127.0.0.1".into(),
-        port,
-        user: "tester".into(),
-        group: DEFAULT_GROUP.into(),
-    };
-    let password = password.to_string();
+fn connect(app: &App_, cx: &mut Cx, host: &Host, password: &str) -> anyhow::Result<usize> {
+    let (host, login) = (host.clone(), Login::Password(password.to_string()));
     app.update_in(cx, |app, window, cx| {
-        if !app.hosts.hosts.contains(&host) {
-            app.hosts.add(host.clone()).unwrap();
-        }
-        app.connect(host, password, window, cx);
+        app.connect(host, login, None, window, cx);
         app.active.unwrap()
     })
+}
+
+/// 等这个会话连上。连不上就说是什么原因。
+async fn connected(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<()> {
+    wait(cx, "连上", 20, |cx| {
+        app.update(cx, |app, _| match &app.session(id)?.status {
+            Status::Connected => Some(Ok(())),
+            Status::Failed(why) => Some(Err(anyhow::anyhow!("没连上：{why:?}"))),
+            _ => None,
+        })
+        .ok()?
+    })
+    .await?
+}
+
+/// 像点了“连接”那样开始，等到连上或停下来问密码，返回会话编号和有没有在问。
+async fn begin(app: &App_, cx: &mut Cx, host: &Host) -> anyhow::Result<(usize, bool)> {
+    let next = app.update(cx, |app, _| app.next_id)?;
+    let host = host.clone();
+    app.update_in(cx, |app, window, cx| app.start(host, window, cx))?;
+    wait(cx, "连上或者问密码", 20, |cx| {
+        app.update(cx, |app, _| {
+            let asking = app.dialog.is_some();
+            let done = app.session(next).is_some_and(|s| !matches!(s.status, Status::Connecting));
+            (asking || done).then_some((next, asking))
+        })
+        .ok()?
+    })
+    .await
+}
+
+async fn stored(cx: &Cx, slot: &Slot) -> anyhow::Result<Option<String>> {
+    let slot = slot.clone();
+    Ok(cx.background_executor().spawn(async move { slot.read() }).await?)
+}
+
+async fn erase(cx: &Cx, slot: &Slot) -> anyhow::Result<()> {
+    let slot = slot.clone();
+    Ok(cx.background_executor().spawn(async move { slot.delete() }).await?)
+}
+
+fn close(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<()> {
+    app.update_in(cx, |app, window, cx| app.close_session(id, window, cx))
+}
+
+/// 数据文件夹里所有文件，一个都不许出现密码。
+fn no_secret_on_disk(secret: &str) -> anyhow::Result<usize> {
+    let mut seen = 0;
+    for entry in std::fs::read_dir(store::data_dir())? {
+        let path = entry?.path();
+        if path.is_file() {
+            let bytes = std::fs::read(&path)?;
+            let found = bytes.windows(secret.len()).any(|part| part == secret.as_bytes());
+            anyhow::ensure!(!found, "密码写进文件了：{}", path.display());
+            seen += 1;
+        }
+    }
+    Ok(seen)
+}
+
+fn set(cx: &mut Cx, input: &Entity<InputState>, value: &str) -> anyhow::Result<()> {
+    let (input, value) = (input.clone(), value.to_string());
+    cx.update(|window, cx| input.update(cx, |input, cx| input.set_value(value, window, cx)))
+}
+
+/// 打开新建弹窗，把测试服务器填进去。
+fn fill_form(app: &App_, cx: &mut Cx, port: u16, password: &str) -> anyhow::Result<()> {
+    app.update_in(cx, |app, window, cx| app.open_form(None, window, cx))?;
+    let inputs = app.update(cx, |app, _| match &app.dialog {
+        Some(Dialog::Form(f)) => {
+            [&f.name, &f.addr, &f.port, &f.user, &f.password].map(|input| input.clone())
+        }
+        _ => unreachable!(),
+    })?;
+    let port = port.to_string();
+    for (input, value) in inputs.iter().zip(["填表测试", "127.0.0.1", &port, "tester", password]) {
+        set(cx, input, value)?;
+    }
+    Ok(())
+}
+
+/// 点“测试连接”，等结果。
+async fn form_test(app: &App_, cx: &mut Cx) -> anyhow::Result<Result<(), String>> {
+    app.update_in(cx, |app, window, cx| app.run_test(window, cx))?;
+    wait(cx, "测试连接的结果", 20, |cx| {
+        app.update(cx, |app, _| match &app.dialog {
+            Some(Dialog::Form(Form { test: Some(test), .. })) => match &test.state {
+                TestState::Running => None,
+                TestState::Passed(_) => Some(Ok(())),
+                TestState::Failed(why) => Some(Err(why.to_string())),
+            },
+            Some(Dialog::Form(Form { error: Some(why), .. })) => Some(Err(why.to_string())),
+            _ => None,
+        })
+        .ok()?
+    })
+    .await
 }
 
 fn failure(app: &App_, cx: &mut Cx, id: usize) -> Option<Failure> {
@@ -131,9 +221,24 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     cx.update(|window, _| window.activate_window())?;
     pause(cx, 800).await;
 
+    let host = app.update(cx, |app, _| {
+        app.hosts.put(Host {
+            id: 0,
+            name: "本机测试".into(),
+            addr: "127.0.0.1".into(),
+            port,
+            user: "tester".into(),
+            group: DEFAULT_GROUP.into(),
+            auth: Auth::Password,
+            remember: false,
+            last: None,
+        })
+    })??;
+
     // 1. 第一次连接要停下来让人核对指纹
-    let first = if matches!(hold.as_str(), "idle" | "home") { password } else { "definitely-wrong" };
-    let id = connect(&app, cx, port, first)?;
+    let after = ["", "shell", "vim", "top", "ime", "key", "changed"].contains(&hold.as_str());
+    let first = if after { "definitely-wrong" } else { password };
+    let id = connect(&app, cx, &host, first)?;
     let shown = wait(cx, "指纹确认框", 15, |cx| {
         app.update(cx, |app, _| {
             app.session(id)?.pending_key.as_ref().map(|key| key.fingerprint.clone())
@@ -147,18 +252,9 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         return Ok(());
     }
     app.update(cx, |app, cx| app.answer_key(id, true, cx))?;
-    if matches!(hold.as_str(), "idle" | "home") {
-        wait(cx, "连上", 20, |cx| {
-            app.update(cx, |app, _| {
-                matches!(app.session(id)?.status, Status::Connected).then_some(())
-            })
-            .ok()?
-        })
-        .await?;
-        if hold == "home" {
-            app.update_in(cx, |app, window, cx| app.show(None, window, cx))?;
-        }
-        return Ok(());
+    if !after {
+        connected(&app, cx, id).await?;
+        return show(&app, cx, &hold, id, &host, password).await;
     }
 
     // 2. 密码错
@@ -167,7 +263,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     pass("wrong-password", "提示用户名或密码不对");
 
     // 3. 密码对，而且不再问指纹
-    let id = connect(&app, cx, port, password)?;
+    let id = connect(&app, cx, &host, password)?;
     wait(cx, "连上", 20, |cx| {
         app.update(cx, |app, _| {
             let session = app.session(id)?;
@@ -187,6 +283,159 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     wait(cx, "echo 结果", 10, |_| (count(&shared, "k-42-abc") > 0).then_some(())).await?;
     anyhow::ensure!(count(&shared, "echo k-$((40+2))-abc") == 1, "打的字有重复或丢失");
     pass("typing", "逐键输入没有重复、没有丢");
+
+    // 记住密码：登录成功后进钥匙串，下次不再问；密码不落进任何文件
+    let slot = Slot::of(&host);
+    erase(cx, &slot).await?;
+    let keeper = Host { remember: true, ..host.clone() };
+    let keeper = app.update(cx, |app, _| app.hosts.put(keeper))??;
+    let (_, asked) = begin(&app, cx, &keeper).await?;
+    anyhow::ensure!(asked, "钥匙串里没有密码，应该先问");
+    let input = app.update(cx, |app, _| match &app.dialog {
+        Some(Dialog::Secret(ask)) => ask.secret.clone(),
+        _ => unreachable!(),
+    })?;
+    set(cx, &input, password)?;
+    let second = app.update(cx, |app, _| app.next_id)?;
+    app.update_in(cx, |app, window, cx| app.submit_secret(window, cx))?;
+    connected(&app, cx, second).await?;
+    let mut kept = None;
+    for _ in 0..50 {
+        kept = stored(cx, &slot).await?;
+        if kept.is_some() {
+            break;
+        }
+        pause(cx, 100).await;
+    }
+    anyhow::ensure!(kept.as_deref() == Some(password), "钥匙串里没有存对");
+    close(&app, cx, second)?;
+    let (third, asked) = begin(&app, cx, &keeper).await?;
+    anyhow::ensure!(!asked, "存过密码了还在问");
+    connected(&app, cx, third).await?;
+    close(&app, cx, third)?;
+    let files = no_secret_on_disk(password)?;
+    app.update(cx, |app, _| app.hosts.put(host.clone()))??;
+    erase(cx, &slot).await?;
+    anyhow::ensure!(stored(cx, &slot).await?.is_none(), "钥匙串里没删干净");
+    pass("keychain", format!("存进系统钥匙串，下次直接连上；查了 {files} 个文件都没有密码"));
+
+    // 密钥登录：没口令的、有口令的、RSA 的、服务器不认的
+    app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
+    let dir = store::data_dir().join("keys");
+    std::fs::create_dir_all(&dir)?;
+    let mut lines = String::from("mkdir -p .ssh; chmod 700 .ssh; ");
+    for (name, kind, lock) in
+        [("plain", "ed25519", ""), ("locked", "ed25519", password), ("rsa", "rsa", ""), ("stranger", "ed25519", "")]
+    {
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", kind, "-C", "selftest", "-N", lock, "-f"])
+            .arg(dir.join(name))
+            .status()?;
+        anyhow::ensure!(made.success(), "ssh-keygen 没做出密钥");
+        if name != "stranger" {
+            let public = std::fs::read_to_string(dir.join(format!("{name}.pub")))?;
+            lines += &format!("echo {} >> .ssh/authorized_keys; ", public.trim());
+        }
+    }
+    press(cx, "ctrl-l")?;
+    // 公钥很长，整段填进去再回车，和点快捷命令是同一条路。
+    view.update(cx, |view, cx| view.fill_command(&(lines + "echo keys-$((2+2))"), cx));
+    press(cx, "enter")?;
+    wait(cx, "公钥放好", 10, |_| (count(&shared, "keys-4") > 0).then_some(())).await?;
+    let with = |name: &str, remember| Host {
+        auth: Auth::Key(dir.join(name).display().to_string()),
+        remember,
+        ..host.clone()
+    };
+    for name in ["plain", "rsa"] {
+        let (key, asked) = begin(&app, cx, &with(name, false)).await?;
+        anyhow::ensure!(!asked, "{name} 没有口令，不该问");
+        connected(&app, cx, key).await?;
+        close(&app, cx, key)?;
+    }
+    let (stranger, _) = begin(&app, cx, &with("stranger", false)).await?;
+    let why = failure(&app, cx, stranger);
+    anyhow::ensure!(why == Some(Failure::KeyRejected), "应该是服务器不认，结果是 {why:?}");
+    close(&app, cx, stranger)?;
+    let locked = with("locked", true);
+    let slot = Slot::of(&locked);
+    erase(cx, &slot).await?;
+    let (first, asked) = begin(&app, cx, &locked).await?;
+    let why = failure(&app, cx, first);
+    anyhow::ensure!(
+        asked && why == Some(Failure::Passphrase { wrong: false }),
+        "有口令的密钥应该停下来问，结果是 {why:?}"
+    );
+    let input = app.update(cx, |app, _| match &app.dialog {
+        Some(Dialog::Secret(ask)) => ask.secret.clone(),
+        _ => unreachable!(),
+    })?;
+    set(cx, &input, password)?;
+    let second = app.update(cx, |app, _| app.next_id)?;
+    app.update_in(cx, |app, window, cx| app.submit_secret(window, cx))?;
+    connected(&app, cx, second).await?;
+    close(&app, cx, second)?;
+    pause(cx, 500).await;
+    let (third, asked) = begin(&app, cx, &locked).await?;
+    anyhow::ensure!(!asked, "口令存过了还在问");
+    connected(&app, cx, third).await?;
+    close(&app, cx, third)?;
+    erase(cx, &slot).await?;
+    no_secret_on_disk(password)?;
+    pass("key-login", "ed25519、RSA、带口令的都能登录；不认的密钥说得清楚");
+
+    // 测试连接：只试不存
+    let before = app.update(cx, |app, _| app.hosts.hosts().len())?;
+    fill_form(&app, cx, port, password)?;
+    let good = form_test(&app, cx).await?;
+    anyhow::ensure!(good.is_ok(), "测试连接应该通过：{good:?}");
+    fill_form(&app, cx, port, "definitely-wrong")?;
+    let bad = form_test(&app, cx).await?;
+    anyhow::ensure!(bad.is_err(), "密码错了，测试连接却通过了");
+    app.update_in(cx, |app, window, cx| app.close_dialog(window, cx))?;
+    let after = app.update(cx, |app, _| app.hosts.hosts().len())?;
+    anyhow::ensure!(before == after, "只是测试，却存了主机");
+    pass("test-connection", "对的能过，错的会说，都没有存下来");
+
+    // 分组和最近连接
+    app.update_in(cx, |app, window, cx| app.ask_group(window, cx))?;
+    let input = app.update(cx, |app, _| match &app.dialog {
+        Some(Dialog::Group(ask)) => ask.name.clone(),
+        _ => unreachable!(),
+    })?;
+    set(cx, &input, "生产环境")?;
+    app.update_in(cx, |app, window, cx| app.submit_group(window, cx))?;
+    app.update_in(cx, |app, window, cx| {
+        anyhow::ensure!(app.filter == Filter::Group("生产环境".into()), "没有切到新分组");
+        anyhow::ensure!(app.listed(cx).is_empty(), "新分组应该是空的");
+        app.filter(Filter::Recent, window, cx);
+        anyhow::ensure!(app.listed(cx).first().map(|h| h.id) == Some(host.id), "最近连接不对");
+        app.filter(Filter::All, window, cx);
+        app.show(Some(id), window, cx);
+        Ok(())
+    })??;
+    pass("groups", "新建分组、按分组筛选、最近连接都对");
+
+    // 调字号：格子变了，服务器也要知道
+    let normal = view.read_with(cx, |view, _| view.size());
+    let (bigger, reset) =
+        if cfg!(target_os = "macos") { ("cmd-= cmd-=", "cmd-0") } else { ("ctrl-= ctrl-=", "ctrl-0") };
+    press(cx, bigger)?;
+    pause(cx, 500).await;
+    let big = view.read_with(cx, |view, _| view.size());
+    anyhow::ensure!(big.cols < normal.cols && big.rows < normal.rows, "字没有变大");
+    anyhow::ensure!(Settings::open(&store::data_dir()).font_size == Some(16), "字号没存下来");
+    press(cx, "ctrl-l")?;
+    type_line(cx, "stty size")?;
+    let expect = format!("{} {}", big.rows, big.cols);
+    wait(cx, "字变大后的 stty 结果", 10, |_| {
+        screen(&shared).iter().any(|line| *line == expect).then_some(())
+    })
+    .await?;
+    press(cx, reset)?;
+    pause(cx, 500).await;
+    anyhow::ensure!(view.read_with(cx, |view, _| view.size()) == normal, "没有变回原来的大小");
+    pass("font-size", format!("放大两级后 {expect}（行 列），能变回来"));
 
     // 5. 窗口大小同步给服务器
     cx.update(|window, _| window.resize(size(px(1040.), px(700.))))?;
@@ -231,6 +480,39 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     anyhow::ensure!(worst < Duration::from_millis(500), "界面卡住了：{line}");
     pass("flood", line);
 
+    // 查找：一万行历史里找，跳得到、数得对、绕得回来
+    let start_at = Instant::now();
+    view.update(cx, |view, cx| view.find("9876", cx));
+    let took = start_at.elapsed();
+    let offset = || shared.term.lock().grid().display_offset();
+    let (last, at) = (view.read_with(cx, |view, _| view.found()), offset());
+    anyhow::ensure!(last == (11, 11) && at > 0, "找到的不对：{last:?}，往上翻了 {at} 行");
+    view.update(cx, |view, cx| view.find_step(true, cx));
+    let (first, up) = (view.read_with(cx, |view, _| view.found()), offset());
+    anyhow::ensure!(first == (1, 11) && up > at, "没有绕回第一个：{first:?}");
+    view.update(cx, |view, cx| view.find("no-such-text", cx));
+    anyhow::ensure!(view.read_with(cx, |view, _| view.found()) == (0, 0), "找到了不存在的东西");
+    pass("find", format!("一万行里找一次用了 {} 毫秒", took.as_millis()));
+
+    // 开着查找时刷屏，界面也不能卡
+    view.update(cx, |view, cx| view.find("y", cx));
+    type_line(cx, "yes | head -300000; echo end-$((2+1))")?;
+    let mut last = Instant::now();
+    let mut worst = Duration::ZERO;
+    wait(cx, "开着查找刷完", 50, |_| {
+        worst = worst.max(last.elapsed());
+        last = Instant::now();
+        (count(&shared, "end-3") > 0).then_some(())
+    })
+    .await?;
+    let worst = worst.saturating_sub(Duration::from_millis(30)).as_millis();
+    anyhow::ensure!(worst < 300, "开着查找刷屏，界面停了 {worst} 毫秒");
+    pause(cx, 600).await;
+    let (_, total) = view.read_with(cx, |view, _| view.found());
+    anyhow::ensure!(total == term::MAX_MATCHES, "刷完以后的总数不对：{total}");
+    view.update(cx, |view, cx| view.find("", cx));
+    pass("find-busy", format!("满屏都是结果时刷 30 万行，界面最长停 {worst} 毫秒"));
+
     // 8. 停不下来的输出，Ctrl+C 要马上管用
     type_line(cx, "yes")?;
     pause(cx, 1000).await;
@@ -244,7 +526,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     let saved = std::fs::read_to_string(&file)?;
     let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
     std::fs::write(&file, format!("[127.0.0.1]:{port} {other}\n"))?;
-    let blocked = connect(&app, cx, port, password)?;
+    let blocked = connect(&app, cx, &host, password)?;
     let why = wait(cx, "拦下", 15, |cx| failure(&app, cx, blocked)).await;
     std::fs::write(&file, saved)?;
     let why = why?;
@@ -256,7 +538,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     if hold == "changed" {
         return Ok(());
     }
-    app.update_in(cx, |app, window, cx| app.close_session(blocked, window, cx))?;
+    close(&app, cx, blocked)?;
     app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
     // 10. 停在指定画面，给人截图看
@@ -270,6 +552,78 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         }
         #[cfg(target_os = "macos")]
         "ime" => ime::compose(cx, "ni hao shi jie", 14)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 只连上一个终端，然后停在指定的画面给人看。
+async fn show(
+    app: &App_,
+    cx: &mut Cx,
+    hold: &str,
+    id: usize,
+    host: &Host,
+    password: &str,
+) -> anyhow::Result<()> {
+    if matches!(hold, "idle") {
+        return Ok(());
+    }
+    app.update(cx, |app, _| {
+        for (name, addr, group) in [
+            ("Web 服务器", "web.example.com", "生产环境"),
+            ("数据库", "db.example.com", "生产环境"),
+            ("跳板机", "jump.example.com", "测试环境"),
+        ] {
+            app.hosts.put(Host {
+                id: 0,
+                name: name.into(),
+                addr: addr.into(),
+                port: 22,
+                user: "ops".into(),
+                group: group.into(),
+                last: None,
+                ..host.clone()
+            })?;
+        }
+        anyhow::Ok(())
+    })??;
+    let to = match hold {
+        "recent" => Filter::Recent,
+        "group" => Filter::Group("生产环境".into()),
+        _ => Filter::All,
+    };
+    if hold != "find" {
+        app.update_in(cx, |app, window, cx| app.filter(to, window, cx))?;
+    }
+    match hold {
+        "form" => app.update_in(cx, |app, window, cx| app.open_form(None, window, cx))?,
+        "form-key" | "form-test" => {
+            fill_form(app, cx, host.port, password)?;
+            if hold == "form-key" {
+                let auth = Auth::Key("/Users/demo/keys/web".into());
+                let host = Host { auth, ..host.clone() };
+                app.update_in(cx, |app, window, cx| app.open_form(Some(host), window, cx))?;
+            }
+            app.update(cx, |app, cx| {
+                app.edit_form(cx, |form| {
+                    form.advanced = true;
+                    form.scroll.scroll_to_bottom();
+                })
+            })?;
+            let _ = form_test(app, cx).await?;
+        }
+        "secret" => {
+            let host = host.clone();
+            app.update_in(cx, |app, window, cx| app.ask_secret(host, window, cx))?;
+        }
+        "find" => {
+            let view = app.update(cx, |app, _| app.session(id).unwrap().view.clone())?;
+            pause(cx, 500).await;
+            type_line(cx, "ls -la --color=always /etc | head -24")?;
+            pause(cx, 500).await;
+            view.update(cx, |view, cx| view.find("root", cx));
+        }
         _ => {}
     }
     Ok(())

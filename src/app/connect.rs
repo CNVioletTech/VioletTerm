@@ -1,0 +1,318 @@
+//! 从“点了连接”到“连上了”：密码从哪来、要不要记住、连上以后记一笔。
+
+use super::*;
+use crate::{copy, secret::Slot, ssh::Login, store::Auth};
+use gpui_component::{WindowExt as _, notification::{Notification, NotificationType}};
+use std::{path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+
+/// 连接前问一次密码，或者密钥文件的口令。
+pub(super) struct AskSecret {
+    pub host: Host,
+    pub secret: Entity<InputState>,
+    pub remember: bool,
+    pub error: Option<SharedString>,
+    _enter: Subscription,
+}
+
+pub(super) fn target(host: &Host) -> Target {
+    Target { addr: host.addr.clone(), port: host.port, user: host.user.clone() }
+}
+
+/// 空着的口令当成没有口令。
+pub(super) fn login(host: &Host, secret: String) -> Login {
+    match &host.auth {
+        Auth::Password => Login::Password(secret),
+        Auth::Key(path) => Login::Key {
+            path: from_home(path),
+            passphrase: (!secret.is_empty()).then_some(secret),
+        },
+    }
+}
+
+/// 手打的 `~/keys/web` 换成完整位置。
+fn from_home(path: &str) -> PathBuf {
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
+    match (rest, std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// 标题和说明。会话页和“测试连接”用同一套说法。
+pub(super) fn explain(why: &Failure) -> (&'static str, String) {
+    match why {
+        Failure::Auth => ("登录失败", copy::AUTH_FAILED.into()),
+        Failure::KeyRejected => ("登录失败", copy::KEY_REJECTED.into()),
+        Failure::Passphrase { wrong: false } => ("密钥有口令", copy::PASSPHRASE_NEEDED.into()),
+        Failure::Passphrase { wrong: true } => ("密钥口令不对", copy::PASSPHRASE_WRONG.into()),
+        Failure::KeyFile(why) => ("密钥文件打不开", format!("{}\n{why}", copy::KEY_FILE_UNREADABLE)),
+        Failure::NotAKey => ("密钥文件不能用", copy::NOT_A_KEY.into()),
+        Failure::KeyDeclined => ("已取消连接", "你没有确认这台服务器的指纹。".into()),
+        Failure::Connect(why) => ("连接失败", format!("{}\n{why}", copy::CONNECT_FAILED)),
+        Failure::Lost(why) => ("连接断开了", why.clone()),
+        Failure::KeyChanged { saved, got } => (
+            copy::KEY_CHANGED_TITLE,
+            format!("{}\n\n上次记下的：{saved}\n这次收到的：{got}", copy::KEY_CHANGED_BODY),
+        ),
+    }
+}
+
+impl AppView {
+    /// 连一台保存过的主机：有记住的密码就直接连，没有就问。
+    pub(super) fn start(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        if !host.remember {
+            return self.start_without_saved(host, window, cx);
+        }
+        // 系统可能弹窗让用户点“允许”，所以放到后台等，界面不能卡住。
+        let slot = Slot::of(&host);
+        let reading = cx.background_executor().spawn(async move { slot.read() });
+        self.unlocking = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = reading.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.unlocking = None;
+                match saved {
+                    Ok(Some(secret)) => {
+                        let login = login(&host, secret);
+                        this.connect(host, login, None, window, cx);
+                    }
+                    // 读不出来就当没存过，再问一次。
+                    Ok(None) | Err(_) => this.start_without_saved(host, window, cx),
+                }
+            });
+        }));
+    }
+
+    fn start_without_saved(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        match host.auth {
+            Auth::Password => self.ask_secret(host, window, cx),
+            // 大多数密钥没有口令，先直接试；真有口令时会停下来问。
+            Auth::Key(_) => {
+                let login = login(&host, String::new());
+                self.connect(host, login, None, window, cx);
+            }
+        }
+    }
+
+    /// “重新连接”：上次就是密码或口令不对的，别拿存着的再试一遍，直接问。
+    pub(super) fn retry(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let ask = matches!(
+            session.status,
+            Status::Failed(Failure::Auth | Failure::Passphrase { .. })
+        );
+        // 会话开着的时候主机可能改过，以保存的为准。
+        let host = self.hosts.get(session.host.id).unwrap_or(&session.host).clone();
+        if ask {
+            self.ask_secret(host, window, cx);
+        } else {
+            self.start(host, window, cx);
+        }
+    }
+
+    pub(super) fn ask_secret(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = match host.auth {
+            Auth::Password => "登录密码",
+            Auth::Key(_) => "密钥口令",
+        };
+        let secret = Self::input(hint, "", true, window, cx);
+        secret.update(cx, |input, cx| input.focus(window, cx));
+        let _enter = cx.subscribe_in(&secret, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_secret(window, cx);
+            }
+        });
+        self.dialog = Some(Dialog::Secret(AskSecret {
+            remember: host.remember,
+            host,
+            secret,
+            error: None,
+            _enter,
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Secret(ask)) = &mut self.dialog else {
+            return;
+        };
+        let secret = ask.secret.read(cx).value().to_string();
+        if secret.is_empty() {
+            ask.error = Some("还没填".into());
+            cx.notify();
+            return;
+        }
+        let mut host = ask.host.clone();
+        let changed = host.remember != ask.remember;
+        host.remember = ask.remember;
+        self.dialog = None;
+        if changed && self.broken.is_none() {
+            if let Err(err) = self.hosts.put(host.clone()) {
+                self.warn(format!("没存下来：{err}"), window, cx);
+            } else if !host.remember {
+                self.forget(Slot::of(&host), window, cx);
+            }
+        }
+        let keep = host.remember.then(|| secret.clone());
+        let login = login(&host, secret);
+        self.connect(host, login, keep, window, cx);
+    }
+
+    /// keep 是登录成功后要存进钥匙串的密码。没登录成功的不存。
+    pub(super) fn connect(
+        &mut self,
+        host: Host,
+        login: Login,
+        keep: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 同一台上次失败或断开的标签直接换掉，不越攒越多。
+        self.sessions.retain(|s| {
+            s.host.id != host.id || matches!(s.status, Status::Connecting | Status::Connected)
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events_rx.next().await {
+                if matches!(event, Event::Wakeup) {
+                    redraw.woken();
+                    if screen.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                    // 猛刷屏时最多一秒叫 120 次，留出时间给键盘鼠标。
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                    continue;
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.on_event(id, event, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        ssh::connect(target(&host), login, self.known.clone(), shared, commands_rx, events);
+        self.sessions.push(Session {
+            id,
+            host,
+            status: Status::Connecting,
+            pending_key: None,
+            keep,
+            commands,
+            view,
+            _events,
+        });
+        self.show(Some(id), window, cx);
+    }
+
+    fn on_event(&mut self, id: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let front = self.active == Some(id) && self.dialog.is_none();
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        match event {
+            Event::ConfirmKey(pending) => session.pending_key = Some(pending),
+            Event::Connected => {
+                session.status = Status::Connected;
+                let slot = Slot::of(&session.host);
+                let host = session.host.id;
+                if let Some(secret) = session.keep.take() {
+                    self.keep(slot, secret, window, cx);
+                }
+                if self.broken.is_none() {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    // “最近连接”没记上不值得打断用户。
+                    let _ = self.hosts.touch(host, now.map_or(0, |now| now.as_secs()));
+                }
+                if front {
+                    self.show(Some(id), window, cx);
+                }
+            }
+            Event::Closed => session.status = Status::Closed,
+            Event::Failed(why) => {
+                let ask = front && matches!(why, Failure::Passphrase { .. });
+                let host = session.host.clone();
+                session.pending_key = None;
+                session.keep = None;
+                session.status = Status::Failed(why);
+                if ask {
+                    self.ask_secret(host, window, cx);
+                }
+            }
+            Event::Wakeup => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn answer_key(&mut self, id: usize, trust: bool, cx: &mut Context<Self>) {
+        if let Some(pending) = self.session_mut(id).and_then(|s| s.pending_key.take()) {
+            let _ = pending.reply.send(trust);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn warn(
+        &self,
+        what: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let note = Notification::new().message(what).with_type(NotificationType::Warning);
+        window.push_notification(note, cx);
+    }
+
+    /// 存进系统钥匙串。存不进去要说一声，不影响这次连接。
+    pub(super) fn keep(&self, slot: Slot, secret: String, window: &mut Window, cx: &mut Context<Self>) {
+        let writing = cx.background_executor().spawn(async move { slot.write(&secret) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(err) = writing.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.warn(format!("{}\n{err}", copy::KEYCHAIN_FAILED), window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 从钥匙串里删掉。还有别的主机用着同一个就留着。
+    pub(super) fn forget(&self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hosts.hosts().iter().any(|host| host.remember && Slot::of(host) == slot) {
+            return;
+        }
+        let deleting = cx.background_executor().spawn(async move { slot.delete() });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(err) = deleting.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.warn(format!("旧密码没能从钥匙串里删掉：{err}"), window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::from_home;
+
+    #[test]
+    fn tilde_means_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(from_home("~/keys/web"), home.join("keys/web"));
+        for path in ["/keys/~/web", "~other/web", "C:\\keys\\web"] {
+            assert_eq!(from_home(path).to_str(), Some(path));
+        }
+    }
+}

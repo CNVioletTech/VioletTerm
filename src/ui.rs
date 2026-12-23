@@ -25,9 +25,29 @@ gpui_kit_assets::icon_assets!(
         Server, Zap, House, Plus, Search, Folder, FolderOpen, Clock, Upload, Settings, User,
         SquareTerminal, ChevronDown, ChevronRight, Ellipsis, ShieldCheck, Activity, Bot, Lock, X,
         Copy, Eraser, MessageSquare, Maximize, Palette, PanelLeft, Monitor, Cable, Waypoints,
-        Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus
+        Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus, ChevronUp, RefreshCw,
+        CircleCheck
     ]
 );
+
+/// 组件库里的输入框、下拉框、勾选框也用我们的颜色。
+pub fn paint_library(cx: &mut App) {
+    gpui_component::Theme::update(cx, |theme| {
+        let c = |color: u32| Hsla::from(rgb(color));
+        theme.colors.primary = c(PRIMARY);
+        theme.colors.primary_hover = c(0x1a55d6);
+        theme.colors.primary_active = c(0x1a55d6);
+        theme.colors.ring = c(PRIMARY);
+        theme.colors.caret = c(PRIMARY);
+        theme.colors.foreground = c(TEXT);
+        theme.colors.muted_foreground = c(TEXT_3);
+        theme.colors.border = c(LINE);
+        theme.colors.input = c(0xd5dff0);
+        theme.colors.accent = c(ACTIVE);
+        theme.colors.accent_foreground = c(PRIMARY);
+        theme.radius = px(8.);
+    });
+}
 
 /// 自己画的图 → 挑出来的开源图标 → 组件库自带图标，按这个顺序找。
 pub struct Assets;

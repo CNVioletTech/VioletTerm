@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "SSH 桌面客户端（小样，名字待定）"
+description = "SSH 桌面客户端（名字待定）"
 
 [dependencies]
 gpui = "=0.3.0"
@@ -12,7 +12,7 @@ gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"]
 gpui-component = "=1.1.0"
 gpui-kit-assets = "=1.1.0"
 alacritty_terminal = "=0.26.0"
-russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa"] }
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 futures = "0.3"
 anyhow = "1"
@@ -20,12 +20,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
 unicode-width = "0.2"
+keyring-core = "=1.1.0"
 
 [features]
 # 自动验收用，正式版不带。用法见 src/app/selftest.rs。
 selftest = ["dep:objc2", "dep:objc2-foundation", "dep:raw-window-handle"]
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "=1.1.0"
+
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 objc2 = { version = "0.6", optional = true }
 objc2-foundation = { version = "0.3", optional = true, features = ["NSString", "NSRange", "NSGeometry"] }
 raw-window-handle = { version = "0.6", optional = true }

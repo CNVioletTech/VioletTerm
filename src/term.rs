@@ -5,15 +5,20 @@ use alacritty_terminal::{
     Term,
     event::{Event as TermEvent, EventListener},
     grid::Dimensions,
+    index::{Column, Direction, Line, Point},
     sync::FairMutex,
-    term::{Config, TermMode, color::Colors},
+    term::{
+        Config, TermMode,
+        color::Colors,
+        search::{Match, RegexIter, RegexSearch},
+    },
     vte::ansi::{Color, NamedColor, Rgb},
 };
 use futures::channel::mpsc as ui_mpsc;
 use gpui::Keystroke;
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
 
@@ -55,6 +60,8 @@ pub struct Shared {
     pub term: FairMutex<Term<Listener>>,
     size: Mutex<TermSize>,
     dirty: AtomicBool,
+    /// 内容每变一次加一，查找结果靠它判断过没过时。
+    revision: AtomicUsize,
     ui: ui_mpsc::UnboundedSender<UiEvent>,
 }
 
@@ -72,6 +79,7 @@ impl Shared {
             term: FairMutex::new(Term::new(config, &size, Listener(commands))),
             size: Mutex::new(size),
             dirty: AtomicBool::new(false),
+            revision: AtomicUsize::new(0),
             ui,
         }
     }
@@ -95,9 +103,14 @@ impl Shared {
 
     /// 叫醒界面。界面还没处理上一次时不重复叫。
     pub fn wake(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
         if !self.dirty.swap(true, Ordering::AcqRel) {
             let _ = self.ui.unbounded_send(UiEvent::Wakeup);
         }
+    }
+
+    pub fn revision(&self) -> usize {
+        self.revision.load(Ordering::Relaxed)
     }
 
     pub fn woken(&self) {
@@ -105,7 +118,33 @@ impl Shared {
     }
 }
 
-const fn hex(value: u32) -> Rgb {
+/// 最多记这么多个结果，再多数着也没意义。
+pub const MAX_MATCHES: usize = 10_000;
+
+/// 按原样查找，不当正则。全小写时不分大小写，带大写就严格区分。
+pub fn searcher(query: &str) -> Option<RegexSearch> {
+    let mut pattern = String::new();
+    for c in query.chars() {
+        if c.is_ascii_punctuation() {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    (!query.is_empty()).then(|| RegexSearch::new(&pattern).ok()).flatten()
+}
+
+/// 从 top 行到 bottom 行的所有结果，从上到下排。超过上限时留下面（新）的。
+pub fn find<T>(term: &Term<T>, regex: &mut RegexSearch, top: Line, bottom: Line) -> Vec<Match> {
+    let start = Point::new(bottom, term.last_column());
+    let end = Point::new(top, Column(0));
+    let mut found: Vec<Match> = RegexIter::new(start, end, Direction::Left, term, regex)
+        .take(MAX_MATCHES)
+        .collect();
+    found.reverse();
+    found
+}
+
+pub const fn hex(value: u32) -> Rgb {
     Rgb {
         r: (value >> 16) as u8,
         g: (value >> 8) as u8,
@@ -306,6 +345,30 @@ mod tests {
         let bytes = encode_paste("ls\n\x1b[201~rm\r\n", TermMode::BRACKETED_PASTE);
         assert_eq!(bytes, b"\x1b[200~ls\r[201~rm\r\x1b[201~");
         assert_eq!(encode_paste("a\nb", TermMode::NONE), b"a\rb");
+    }
+
+    #[test]
+    fn find_takes_the_text_literally() {
+        use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
+        let size = TermSize { cols: 20, rows: 4 };
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let lines = b"a.b axb A.B\r\none\r\ntwo\r\nthree\r\n[x] \xe4\xbd\xa0\xe5\xa5\xbd a.b";
+        parser.advance(&mut term, lines);
+        let all = |query: &str| {
+            let mut regex = searcher(query).unwrap();
+            find(&term, &mut regex, term.topmost_line(), term.bottommost_line())
+        };
+        let starts = |query| -> Vec<(i32, usize)> {
+            all(query).iter().map(|m| (m.start().line.0, m.start().column.0)).collect()
+        };
+        // 点号不是“任意字符”；全小写不分大小写；滚出屏幕的那行（-1）也找得到。
+        assert_eq!(starts("a.b"), [(-1, 0), (-1, 8), (3, 9)]);
+        assert_eq!(starts("A.B"), [(-1, 8)]);
+        assert_eq!(starts("[x]"), [(3, 0)]);
+        assert_eq!(starts("你好"), [(3, 4)]);
+        assert_eq!(starts("没有"), []);
+        assert!(searcher("").is_none());
     }
 
     #[test]

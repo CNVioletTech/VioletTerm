@@ -10,7 +10,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>local.ssh-tool.proto</string>
+  <key>CFBundleIdentifier</key><string>local.ssh-tool</string>
   <key>CFBundleName</key><string>SSH Tool</string>
   <key>CFBundleExecutable</key><string>ssh-tool</string>
   <key>CFBundlePackageType</key><string>APPL</string>

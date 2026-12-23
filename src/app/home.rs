@@ -12,7 +12,7 @@ pub fn soon(this: Stateful<Div>) -> Stateful<Div> {
         .tooltip(|window, cx| Tooltip::new(copy::COMING).build(window, cx))
 }
 
-fn title(name: &str, label: &'static str, color: u32) -> Div {
+fn title(name: &str, label: impl Into<SharedString>, color: u32) -> Div {
     row()
         .gap(px(9.))
         .child(icon(name, 18., color))
@@ -30,13 +30,14 @@ fn heading(left: Div, right: impl IntoElement) -> Div {
 }
 
 fn more(id: &'static str, label: &'static str) -> Stateful<Div> {
-    soon(
-        row()
-            .id(id)
-            .gap(px(4.))
-            .child(text(label, 12., TEXT_2))
-            .child(icon("chevron-right", 14., TEXT_2)),
-    )
+    row()
+        .id(id)
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .child(text(label, 12., TEXT_2))
+        .child(icon("chevron-right", 14., TEXT_2))
 }
 
 /// 彩色圆角小方块，里面一个白图标。
@@ -70,15 +71,19 @@ fn two_lines(top: impl Into<SharedString>, bottom: impl Into<SharedString>) -> D
 }
 
 impl AppView {
-    fn groups(&self) -> Vec<(SharedString, usize)> {
-        let mut groups: Vec<(SharedString, usize)> = vec![(DEFAULT_GROUP.into(), 0)];
-        for host in &self.hosts.hosts {
-            match groups.iter_mut().find(|(name, _)| *name == host.group) {
-                Some((_, count)) => *count += 1,
-                None => groups.push((host.group.clone().into(), 1)),
-            }
-        }
-        groups
+    /// 首页列表里现在该显示的主机。
+    pub(super) fn listed(&self, cx: &App) -> Vec<Host> {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let hosts: Vec<&Host> = match &self.filter {
+            Filter::All => self.hosts.hosts().iter().collect(),
+            Filter::Group(name) => self.hosts.hosts().iter().filter(|h| h.group == *name).collect(),
+            Filter::Recent => self.hosts.recent(),
+        };
+        let matches = |h: &Host| {
+            let fields = [&h.name, &h.addr, &h.user, &h.group];
+            query.is_empty() || fields.iter().any(|field| field.to_lowercase().contains(&query))
+        };
+        hosts.into_iter().filter(|h| matches(h)).cloned().collect()
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -92,6 +97,35 @@ impl AppView {
                 .px(px(12.))
                 .gap(px(9.))
                 .rounded(px(8.))
+        };
+        // 点一下就按它筛首页的列表；正在用的那一行变蓝，左边多一道竖线。
+        let item = |id: SharedString, name: &str, label: SharedString, count: usize, to: Filter| {
+            let active = self.filter == to;
+            let tone = |other: u32| if active { PRIMARY } else { other };
+            clickable(line(id))
+                .when(active, |this| {
+                    this.bg(rgb(ACTIVE)).child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(7.))
+                            .w(px(3.))
+                            .h(px(22.))
+                            .rounded(px(2.))
+                            .bg(rgb(PRIMARY)),
+                    )
+                })
+                .child(icon(name, 17., tone(TEXT_2)))
+                .child(
+                    text(label, 13., tone(TEXT))
+                        .flex_1()
+                        .truncate()
+                        .when(active, |this| this.font_weight(FontWeight::MEDIUM)),
+                )
+                .child(badge(count.to_string(), active))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.filter(to.clone(), window, cx)
+                }))
         };
         col()
             .flex_none()
@@ -144,55 +178,40 @@ impl AppView {
                     )
                     .when(mac, |this| this.child(badge("⌘K", false))),
             )
-            .child(
-                line("all-hosts".into())
-                    .bg(rgb(ACTIVE))
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(7.))
-                            .w(px(3.))
-                            .h(px(22.))
-                            .rounded(px(2.))
-                            .bg(rgb(PRIMARY)),
-                    )
-                    .child(icon("server", 17., PRIMARY))
-                    .child(
-                        text("全部主机", 13., PRIMARY)
-                            .flex_1()
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .child(badge(self.hosts.hosts.len().to_string(), true))
-                    .on_click(cx.listener(|this, _, window, cx| this.show(None, window, cx))),
-            )
+            .child(item(
+                "all-hosts".into(),
+                "server",
+                "全部主机".into(),
+                self.hosts.hosts().len(),
+                Filter::All,
+            ))
             .child(
                 line("my-groups".into())
                     .mt(px(5.))
                     .child(icon("chevron-down", 15., TEXT_2))
                     .child(text("我的分组", 13., TEXT).flex_1().font_weight(FontWeight::MEDIUM))
-                    .child(soon(icon_button("add-group", "plus", 16.))),
+                    .child(clickable(icon_button("add-group", "plus", 16.)).on_click(
+                        cx.listener(|this, _, window, cx| this.ask_group(window, cx)),
+                    )),
             )
             .child(
                 col()
                     .id("groups")
                     .max_h(px(230.))
                     .overflow_y_scroll()
-                    .children(self.groups().into_iter().map(|(name, count)| {
-                        line(format!("group-{name}").into())
-                            .child(icon("folder", 17., TEXT_2))
-                            .child(text(name, 13., TEXT).flex_1().truncate())
-                            .child(badge(count.to_string(), false))
+                    .children(self.hosts.groups().into_iter().map(|(name, count)| {
+                        let id = format!("group-{name}").into();
+                        item(id, "folder", name.clone().into(), count, Filter::Group(name))
                     })),
             )
             .child(div().mx(px(14.)).my(px(10.)).h(px(1.)).bg(rgb(LINE)))
-            .child(
-                line("recent".into())
-                    .child(icon("clock", 17., TEXT_2))
-                    .child(text("最近连接", 13., TEXT).flex_1())
-                    .child(badge(self.recent.len().to_string(), false)),
-            )
+            .child(item(
+                "recent".into(),
+                "clock",
+                "最近连接".into(),
+                self.hosts.recent().len(),
+                Filter::Recent,
+            ))
             .child(
                 col()
                     .mt(px(16.))
@@ -202,7 +221,7 @@ impl AppView {
                         button("new", "新建连接")
                             .icon("plus")
                             .height(32.)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
                             .build(),
                     )
                     .child(soon(button("import", "导入配置").icon("upload").height(32.).build())),
@@ -239,7 +258,7 @@ impl AppView {
                             .child(self.host_card(cx))
                             .child(self.quick_card(cx)),
                     )
-                    .child(self.group_card())
+                    .child(self.group_card(cx))
                     .child(self.overview_card()),
             )
     }
@@ -284,7 +303,7 @@ impl AppView {
                                     .icon("terminal")
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_form(window, cx)
+                                        this.open_form(None, window, cx)
                                     }))
                                     .build(),
                             )
@@ -305,29 +324,28 @@ impl AppView {
     }
 
     fn host_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).value().trim().to_lowercase();
-        let hosts: Vec<Host> = self
-            .hosts
-            .hosts
-            .iter()
-            .filter(|h| {
-                query.is_empty()
-                    || [&h.name, &h.addr, &h.user, &h.group]
-                        .iter()
-                        .any(|field| field.to_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect();
+        let hosts = self.listed(cx);
+        let (name, label) = match &self.filter {
+            Filter::All => ("server", "全部主机".to_string()),
+            Filter::Group(group) => ("folder", group.clone()),
+            Filter::Recent => ("clock", "最近连接".to_string()),
+        };
+        let all = clickable(more("all", "查看全部")).on_click(cx.listener(|this, _, window, cx| {
+            this.search.update(cx, |input, cx| input.set_value("", window, cx));
+            this.filter(Filter::All, window, cx);
+        }));
         let empty = hosts.is_empty();
         card()
             .w(relative(0.52))
             .h(px(217.))
-            .child(heading(title("clock", "全部主机", TEXT), more("all", "查看全部")))
+            .child(heading(title(name, label, TEXT), all))
             .when(empty, |this| {
-                let (top, bottom) = if self.hosts.hosts.is_empty() {
-                    (copy::EMPTY_TITLE, copy::EMPTY_SUB)
-                } else {
-                    ("没有找到", "换个词再搜搜看")
+                let searching = !self.search.read(cx).value().trim().is_empty();
+                let (top, bottom) = match &self.filter {
+                    _ if searching => ("没有找到", "换个词再搜搜看"),
+                    Filter::Recent => (copy::RECENT_EMPTY, ""),
+                    Filter::Group(_) => (copy::GROUP_EMPTY, ""),
+                    Filter::All => (copy::EMPTY_TITLE, copy::EMPTY_SUB),
                 };
                 this.child(
                     col()
@@ -379,7 +397,7 @@ impl AppView {
                                                 .font_weight(FontWeight::MEDIUM),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.ask_password(host.clone(), window, cx)
+                                            this.start(host.clone(), window, cx)
                                         })),
                                 )
                                 .child(soon(icon_button(("host-more", index), "ellipsis", 16.)))
@@ -401,7 +419,7 @@ impl AppView {
             .flex_1()
             .min_w_0()
             .h(px(217.))
-            .child(heading(title("zap", "快捷功能", PRIMARY), more("more", "更多功能")))
+            .child(heading(title("zap", "快捷功能", PRIMARY), soon(more("more", "更多功能"))))
             .child(
                 col()
                     .px(px(14.))
@@ -414,7 +432,7 @@ impl AppView {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(ACTIVE)))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_form(window, cx)
+                                        this.open_form(None, window, cx)
                                     })),
                             )
                             .child(soon(quick(
@@ -446,10 +464,14 @@ impl AppView {
             )
     }
 
-    fn group_card(&self) -> impl IntoElement {
-        let groups = self.groups().into_iter().take(3).map(|(name, count)| {
-            tile("group-tile")
+    fn group_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let groups = self.hosts.groups().into_iter().take(3).map(|(name, count)| {
+            let to = Filter::Group(name.clone());
+            clickable(tile("group-tile"))
                 .id(SharedString::from(format!("tile-{name}")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.filter(to.clone(), window, cx)
+                }))
                 .max_w(px(216.))
                 .h(px(62.))
                 .px(px(16.))
@@ -461,17 +483,18 @@ impl AppView {
         card()
             .flex_none()
             .h(px(128.))
-            .child(heading(title("folder", "常用分组", PRIMARY), more("manage", "管理分组")))
+            .child(heading(title("folder", "常用分组", PRIMARY), soon(more("manage", "管理分组"))))
             .child(
-                row().px(px(14.)).gap(px(10.)).children(groups).child(soon(
-                    tile("tile-add")
+                row().px(px(14.)).gap(px(10.)).children(groups.collect::<Vec<_>>()).child(
+                    clickable(tile("tile-add"))
                         .max_w(px(216.))
                         .h(px(62.))
                         .px(px(16.))
                         .gap(px(14.))
                         .child(icon("plus", 20., TEXT_2))
-                        .child(two_lines("添加分组", copy::GROUP_ADD)),
-                )),
+                        .child(two_lines("添加分组", copy::GROUP_ADD))
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_group(window, cx))),
+                ),
             )
     }
 
@@ -514,7 +537,7 @@ impl AppView {
                         "server",
                         (0xdfeaff, PRIMARY),
                         "已保存主机",
-                        format!("{} 台", self.hosts.hosts.len()),
+                        format!("{} 台", self.hosts.hosts().len()),
                     ))
                     .child(stat(
                         "s-online",
@@ -528,7 +551,7 @@ impl AppView {
                         "layers",
                         (0xece3ff, 0x7440e6),
                         "主机分组",
-                        format!("{} 个", self.groups().len()),
+                        format!("{} 个", self.hosts.groups().len()),
                     ))
                     .child(soon(stat(
                         "s-ai",

@@ -6,27 +6,58 @@ use crate::{
 };
 use alacritty_terminal::{
     grid::Scroll,
+    grid::Dimensions as _,
     index::{Column, Line, Point as Cell, Side},
     selection::{Selection, SelectionType},
-    term::{TermMode, cell::Flags},
+    term::{
+        TermMode,
+        cell::Flags,
+        search::{Match, RegexSearch},
+    },
     vte::ansi::{CursorShape, NamedColor, Rgb},
 };
 use gpui::{
     Action, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
+    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global, Hsla,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollEvent, ShapedLine, StrikethroughStyle, TextAlign, TextRun,
+    Point, ScrollEvent, ShapedLine, StrikethroughStyle, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, outline, point,
     prelude::*, px, rgb, size,
 };
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 use unicode_width::UnicodeWidthStr as _;
 
 pub const CONTEXT: &str = "Terminal";
-const FONT_SIZE: Pixels = px(14.);
-const LINE_HEIGHT: Pixels = px(21.);
 const SELECTION: u32 = 0xcfe0ff;
+const FOUND: u32 = 0xffeaa8;
+const FOUND_CURRENT: u32 = 0xffc04d;
+
+/// 所有终端共用的字号。
+#[derive(Clone, Copy, PartialEq)]
+pub struct FontSize(pub u8);
+
+impl Global for FontSize {}
+
+impl Default for FontSize {
+    fn default() -> Self {
+        Self(14)
+    }
+}
+
+impl FontSize {
+    pub fn clamped(size: u8) -> Self {
+        Self(size.clamp(10, 28))
+    }
+
+    fn text(self) -> Pixels {
+        px(self.0 as f32)
+    }
+
+    fn line(self) -> Pixels {
+        px((self.0 as f32 * 1.5).round())
+    }
+}
 
 actions!(terminal, [Copy, Paste]);
 
@@ -36,6 +67,7 @@ actions!(terminal, [Copy, Paste]);
 struct SendBytes(&'static str);
 
 pub fn init(cx: &mut App) {
+    cx.set_global(FontSize::default());
     let here = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("tab", SendBytes("\t"), here),
@@ -90,7 +122,18 @@ struct Layout {
     cursor: (usize, usize),
 }
 
+/// 正在找的词。
+struct Find {
+    regex: RegexSearch,
+    matches: Vec<Match>,
+    current: usize,
+    /// 找的时候内容是第几版，对不上就说明结果过时了。
+    revision: usize,
+    refresh: Option<Task<()>>,
+}
+
 pub struct TerminalView {
+    find: Option<Find>,
     focus: FocusHandle,
     shared: Arc<Shared>,
     commands: UnboundedSender<Command>,
@@ -133,6 +176,7 @@ impl TerminalView {
     pub fn new(shared: Arc<Shared>, commands: UnboundedSender<Command>, cx: &mut Context<Self>) -> Self {
         let size = shared.size();
         Self {
+            find: None,
             focus: cx.focus_handle(),
             shared,
             commands,
@@ -141,7 +185,7 @@ impl TerminalView {
             frames: 0,
             layout: Layout {
                 origin: Point::default(),
-                cell: gpui::size(px(8.), LINE_HEIGHT),
+                cell: gpui::size(px(8.), px(21.)),
                 size,
                 cursor: (0, 0),
             },
@@ -236,6 +280,66 @@ impl TerminalView {
         }
     }
 
+    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
+    /// 换一个词找，先跳到离屏幕底部最近的那个。空着就是不找了。
+    pub fn find(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.find = term::searcher(query).map(|regex| Find {
+            regex,
+            matches: Vec::new(),
+            current: usize::MAX,
+            revision: 0,
+            refresh: None,
+        });
+        self.search();
+        self.reveal();
+        cx.notify();
+    }
+
+    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
+    /// 下一个（往下）或上一个（往上），到头了绕回去。
+    pub fn find_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.search();
+        if let Some(find) = &mut self.find
+            && let count @ 1.. = find.matches.len()
+        {
+            find.current = (find.current + if down { 1 } else { count - 1 }) % count;
+        }
+        self.reveal();
+        cx.notify();
+    }
+
+    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
+    /// 第几个、一共几个。没找到是 (0, 0)。
+    pub fn found(&self) -> (usize, usize) {
+        let count = self.find.as_ref().map_or(0, |find| find.matches.len());
+        let current = self.find.as_ref().map_or(0, |find| find.current);
+        (if count == 0 { 0 } else { current + 1 }, count)
+    }
+
+    /// 内容变过才重新找一遍，包括已经滚出屏幕的历史。
+    fn search(&mut self) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let term = self.shared.term.lock();
+        let revision = self.shared.revision();
+        if find.current == usize::MAX || find.revision != revision {
+            let (top, bottom) = (term.topmost_line(), term.bottommost_line());
+            find.matches = term::find(&term, &mut find.regex, top, bottom);
+            find.current = find.current.min(find.matches.len().saturating_sub(1));
+            find.revision = revision;
+        }
+        find.refresh = None;
+    }
+
+    fn reveal(&self) {
+        if let Some(find) = &self.find
+            && let Some(at) = find.matches.get(find.current)
+        {
+            self.shared.term.lock().scroll_to_point(*at.start());
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // 正在拼字时，回车、退格、方向键都归输入法管。
         if self.composing.is_some() {
@@ -293,7 +397,8 @@ impl TerminalView {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_rest += event.delta.pixel_delta(LINE_HEIGHT).y / LINE_HEIGHT;
+        let height = self.layout.cell.height;
+        self.scroll_rest += event.delta.pixel_delta(height).y / height;
         let lines = self.scroll_rest.trunc();
         self.scroll_rest -= lines;
         let lines = lines as i32;
@@ -322,7 +427,14 @@ impl TerminalView {
     }
 
     /// 量出能放几行几列，有变化就通知服务器；再把这一帧要画的抄出来。
-    fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Frame {
+    fn prepare(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Frame {
+        let font_size = cx.global::<FontSize>().text();
+        let line_height = cx.global::<FontSize>().line();
         #[cfg(feature = "selftest")]
         {
             self.frames += 1;
@@ -330,12 +442,12 @@ impl TerminalView {
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&font(false, false));
         let width = text_system
-            .advance(font_id, FONT_SIZE, 'm')
+            .advance(font_id, font_size, 'm')
             .map_or(px(8.), |advance| advance.width);
-        let cell = size(width, LINE_HEIGHT);
+        let cell = size(width, line_height);
         let fit = TermSize {
             cols: ((bounds.size.width / width) as usize).max(2),
-            rows: ((bounds.size.height / LINE_HEIGHT) as usize).max(1),
+            rows: ((bounds.size.height / line_height) as usize).max(1),
         };
         if self.shared.resize(fit) {
             let _ = self.commands.send(Command::Resize(fit));
@@ -348,13 +460,13 @@ impl TerminalView {
         };
 
         let at = |col: usize, row: usize| {
-            bounds.origin + point(width * col as f32, LINE_HEIGHT * row as f32)
+            bounds.origin + point(width * col as f32, line_height * row as f32)
         };
         // 左右都取整，相邻两块底色之间才不会露出细缝。
         let block = |col: usize, row: usize, cells: usize| {
             let left = at(col, row).x.floor();
             let right = at(col + cells, row).x.floor();
-            Bounds::new(point(left, at(col, row).y), size(right - left, LINE_HEIGHT))
+            Bounds::new(point(left, at(col, row).y), size(right - left, line_height))
         };
         let shape = |text: String, look: Look, force: bool| {
             let color = hsla(look.color);
@@ -373,13 +485,14 @@ impl TerminalView {
                     color: Some(color),
                 }),
             };
-            text_system.shape_line(text.into(), FONT_SIZE, &[run], force.then_some(width))
+            text_system.shape_line(text.into(), font_size, &[run], force.then_some(width))
         };
 
         let mut frame = Frame::default();
         let mut runs: Vec<Run> = Vec::new();
         let mut boxes: Vec<(usize, usize, usize, Rgb)> = Vec::new();
         let mut under_cursor = None;
+        let mut fresh = true;
         let focused = self.focus.is_focused(window);
         let cursor;
         {
@@ -387,6 +500,17 @@ impl TerminalView {
             let content = term.renderable_content();
             let offset = content.display_offset as i32;
             let page = term::palette(NamedColor::Background as usize);
+            // 屏幕上的结果每帧现找，一直是准的；总数隔一会儿才更新一次。
+            let (visible, current) = match &mut self.find {
+                Some(find) => {
+                    fresh = find.revision == self.shared.revision();
+                    let top = Line(-offset);
+                    let current = find.matches.get(find.current).filter(|_| fresh).cloned();
+                    (term::find(&term, &mut find.regex, top, top + fit.rows - 1), current)
+                }
+                None => (Vec::new(), None),
+            };
+            let mut visible = visible.iter().peekable();
             cursor = {
                 let row = content.cursor.point.line.0 + offset;
                 let shown = content.cursor.shape != CursorShape::Hidden
@@ -416,12 +540,15 @@ impl TerminalView {
                         b: mix(color.b, back.b),
                     };
                 }
+                while visible.next_if(|found| *found.end() < item.point).is_some() {}
+                if visible.peek().is_some_and(|found| found.contains(&item.point)) {
+                    let here = current.as_ref().is_some_and(|found| found.contains(&item.point));
+                    back = term::hex(if here { FOUND_CURRENT } else { FOUND });
+                    // 底色固定是浅黄，字也固定成深色，免得彩色字看不清。
+                    color = term::hex(term::FOREGROUND);
+                }
                 if content.selection.is_some_and(|s| s.contains(item.point)) {
-                    back = Rgb {
-                        r: (SELECTION >> 16) as u8,
-                        g: (SELECTION >> 8) as u8,
-                        b: SELECTION as u8,
-                    };
+                    back = term::hex(SELECTION);
                 }
                 if back != page {
                     match boxes.last_mut() {
@@ -475,6 +602,17 @@ impl TerminalView {
             }
         }
 
+        // 内容还在变：最多每 0.3 秒重新数一遍，刷屏时不拖慢画面。
+        if !fresh && let Some(find) = &mut self.find && find.refresh.is_none() {
+            find.refresh = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.search();
+                    cx.notify();
+                });
+            }));
+        }
+
         for (row, col, cells, color) in boxes {
             frame.backgrounds.push((block(col, row, cells), hsla(color)));
         }
@@ -490,7 +628,7 @@ impl TerminalView {
             match shape_kind {
                 CursorShape::Beam => area.size.width = px(2.),
                 CursorShape::Underline => {
-                    area.origin.y += LINE_HEIGHT - px(2.);
+                    area.origin.y += line_height - px(2.);
                     area.size.height = px(2.);
                 }
                 _ => {}
@@ -518,7 +656,7 @@ impl TerminalView {
             if overflow > px(0.) {
                 origin.x = (origin.x - overflow).max(bounds.left());
             }
-            let area = Bounds::new(origin, size(line.width, LINE_HEIGHT));
+            let area = Bounds::new(origin, size(line.width, line_height));
             frame.composing = Some((area, line));
         }
         frame
@@ -527,8 +665,9 @@ impl TerminalView {
 
 impl Frame {
     fn paint(self, window: &mut Window, cx: &mut App) {
+        let line_height = cx.global::<FontSize>().line();
         let mut draw = |origin: Point<Pixels>, line: &ShapedLine, window: &mut Window| {
-            let _ = line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx);
+            let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
         };
         for (area, color) in self.backgrounds {
             window.paint_quad(fill(area, color));
@@ -712,7 +851,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
             .child(
                 canvas(
-                    move |bounds, window, cx| view.update(cx, |this, _| this.prepare(bounds, window)),
+                    move |bounds, window, cx| view.update(cx, |this, cx| this.prepare(bounds, window, cx)),
                     move |bounds, frame, window, cx| {
                         let focus = painter.read(cx).focus.clone();
                         let handler = ElementInputHandler::new(bounds, painter.clone());

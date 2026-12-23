@@ -2,6 +2,7 @@
 
 mod app;
 mod copy;
+mod secret;
 mod ssh;
 mod store;
 mod term;
@@ -22,6 +23,7 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_component::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
+            ui::paint_library(cx);
             term_view::init(cx);
             app::init(cx);
 

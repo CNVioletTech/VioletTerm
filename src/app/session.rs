@@ -1,7 +1,6 @@
 //! 会话页：终端、右上角工具、快捷命令和状态栏。
 
 use super::*;
-use crate::copy;
 use gpui::{AnyElement, FontWeight};
 use home::soon;
 
@@ -124,17 +123,22 @@ impl AppView {
             )
             .child(commands)
             .child(status)
-            .children(self.key_dialog(id, session, cx))
+            .children(session.pending_key.as_ref().map(|pending| {
+                let server = format!("{}:{}", session.host.addr, session.host.port);
+                self.key_dialog(server, pending, cx, move |this, trust, cx| {
+                    this.answer_key(id, trust, cx)
+                })
+            }))
     }
 
     /// 没连上或断开时，盖在终端上的说明。断开后的屏幕内容还看得见。
     fn notice(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let host = session.host.clone();
+        let id = session.id;
         let retry = button("retry", "重新连接")
             .icon("terminal")
             .primary()
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.ask_password(host.clone(), window, cx)
+                this.retry(id, window, cx)
             }))
             .build();
         let bottom = |content: String, retry: gpui::Stateful<gpui::Div>| {
@@ -162,19 +166,12 @@ impl AppView {
                 return Some(bottom(format!("连接断开了：{why}"), retry));
             }
             Status::Connecting => ("正在连接", session.host.addr.clone(), None),
-            Status::Failed(Failure::Auth) => ("登录失败", copy::AUTH_FAILED.into(), Some(retry)),
-            Status::Failed(Failure::KeyDeclined) => {
-                ("已取消连接", "你没有确认这台服务器的指纹。".into(), Some(retry))
+            Status::Failed(why) => {
+                let (title, detail) = connect::explain(why);
+                // 指纹变了：故意不给“仍然连接”的按钮。
+                let changed = matches!(why, Failure::KeyChanged { .. });
+                (title, detail, (!changed).then_some(retry))
             }
-            Status::Failed(Failure::Connect(why)) => {
-                ("连接失败", format!("{}\n{why}", copy::CONNECT_FAILED), Some(retry))
-            }
-            // 指纹变了：故意不给“仍然连接”的按钮。
-            Status::Failed(Failure::KeyChanged { saved, got }) => (
-                copy::KEY_CHANGED_TITLE,
-                format!("{}\n\n上次记下的：{saved}\n这次收到的：{got}", copy::KEY_CHANGED_BODY),
-                None,
-            ),
         };
         let danger = matches!(session.status, Status::Failed(_));
         Some(
@@ -200,59 +197,5 @@ impl AppView {
                 )
                 .into_any_element(),
         )
-    }
-
-    fn key_dialog(&self, id: usize, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pending = session.pending_key.as_ref()?;
-        let host = &session.host;
-        let line = |label: &'static str, value: String| {
-            row()
-                .items_start()
-                .gap(px(12.))
-                .child(text(label, 12.5, TEXT_3).w(px(64.)).flex_none())
-                .child(text(value, 12.5, TEXT).flex_1().min_w_0())
-        };
-        Some(overlay(
-            dialog(500.)
-                .p(px(24.))
-                .gap(px(14.))
-                .child(
-                    row()
-                        .gap(px(10.))
-                        .child(icon("key-round", 20., PRIMARY))
-                        .child(text(copy::KEY_NEW_TITLE, 16., TEXT).font_weight(FontWeight::SEMIBOLD)),
-                )
-                .child(text(copy::KEY_NEW_BODY, 13., TEXT_2))
-                .child(
-                    col()
-                        .gap(px(6.))
-                        .p(px(14.))
-                        .rounded(px(9.))
-                        .bg(rgb(TILE))
-                        .child(line("服务器", format!("{}:{}", host.addr, host.port)))
-                        .child(line("算法", pending.algorithm.clone()))
-                        .child(line("指纹", pending.fingerprint.clone())),
-                )
-                .child(
-                    row()
-                        .justify_end()
-                        .gap(px(10.))
-                        .child(
-                            button("key-no", "取消连接")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.answer_key(id, false, cx)
-                                }))
-                                .build(),
-                        )
-                        .child(
-                            button("key-yes", "指纹一致，继续")
-                                .primary()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.answer_key(id, true, cx)
-                                }))
-                                .build(),
-                        ),
-                ),
-        ))
     }
 }

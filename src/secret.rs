@@ -1,0 +1,99 @@
+//! 密码和密钥口令，只存在系统钥匙串里：Mac 的“钥匙串”、Windows 的“凭据管理器”。
+//! 系统可能会弹窗让用户确认，所以都要在后台线程里调用。
+
+use crate::store::{Auth, Host};
+use keyring_core::{Entry, Error, Result};
+use std::{collections::HashMap, sync::OnceLock};
+
+/// 自动验收用另一个名字，不碰用户真存的密码。
+const SERVICE: &str = if cfg!(feature = "selftest") { "ssh-tool-selftest" } else { "ssh-tool" };
+
+/// 密码跟着“用户名@地址:端口”走，口令跟着密钥文件走。
+/// 主机改了地址就对不上旧密码，不会把一台的密码发给另一台。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slot(String);
+
+impl Slot {
+    pub fn of(host: &Host) -> Self {
+        Self(match &host.auth {
+            Auth::Password => {
+                let addr = host.addr.to_ascii_lowercase();
+                format!("password {}@[{addr}]:{}", host.user, host.port)
+            }
+            Auth::Key(path) => format!("key {path}"),
+        })
+    }
+
+    fn entry(&self) -> Result<Entry> {
+        static READY: OnceLock<bool> = OnceLock::new();
+        if !*READY.get_or_init(|| use_system_store().is_ok()) {
+            return Err(Error::NoDefaultStore);
+        }
+        // Windows 默认会让密码跟着域账号漫游到别的电脑，这里只留在本机。
+        let local = HashMap::from([("persistence", "Local")]);
+        if cfg!(target_os = "windows") {
+            Entry::new_with_modifiers(SERVICE, &self.0, &local)
+        } else {
+            Entry::new(SERVICE, &self.0)
+        }
+    }
+
+    pub fn read(&self) -> Result<Option<String>> {
+        match self.entry()?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(Error::NoEntry) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn write(&self, secret: &str) -> Result<()> {
+        self.entry()?.set_password(secret)
+    }
+
+    pub fn delete(&self) -> Result<()> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn use_system_store() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
+    #[cfg(target_os = "windows")]
+    keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_belongs_to_one_server_only() {
+        let host = Host {
+            id: 1,
+            name: "甲".into(),
+            addr: "Example.com".into(),
+            port: 22,
+            user: "ops".into(),
+            group: "默认分组".into(),
+            auth: Auth::Password,
+            remember: true,
+            last: None,
+        };
+        let slot = Slot::of(&host);
+        // 名字、分组、大小写不影响；地址、端口、用户名变了就不是同一份密码。
+        let same = Host { id: 2, name: "乙".into(), addr: "example.com".into(), ..host.clone() };
+        assert_eq!(Slot::of(&same), slot);
+        for other in [
+            Host { addr: "example.org".into(), ..host.clone() },
+            Host { port: 2222, ..host.clone() },
+            Host { user: "root".into(), ..host.clone() },
+            Host { auth: Auth::Key("/k".into()), ..host.clone() },
+        ] {
+            assert_ne!(Slot::of(&other), slot);
+        }
+    }
+}

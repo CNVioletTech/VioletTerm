@@ -1,4 +1,4 @@
-//! 本机保存的东西：主机列表和服务器指纹。这一版不保存任何密码。
+//! 本机保存的东西：主机、分组和服务器指纹。密码不在这里，在系统钥匙串里（见 secret.rs）。
 
 use anyhow::{Context as _, Result};
 use russh::keys::{HashAlg, PublicKey};
@@ -16,16 +16,38 @@ pub fn data_dir() -> PathBuf {
     }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("ssh-tool-proto")
+        .join("ssh-tool")
+}
+
+pub const DEFAULT_GROUP: &str = "默认分组";
+
+/// 用什么登录。密码和密钥口令都不在这里，在系统钥匙串里（见 secret.rs）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Auth {
+    #[default]
+    Password,
+    /// 密钥文件的位置。只记位置，不抄内容。
+    Key(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
+    /// 保存时由 HostStore 编号，0 表示还没保存过。
+    pub id: u64,
     pub name: String,
     pub addr: String,
     pub port: u16,
     pub user: String,
     pub group: String,
+    #[serde(default)]
+    pub auth: Auth,
+    /// 密码或口令要不要存进系统钥匙串。
+    #[serde(default)]
+    pub remember: bool,
+    /// 上次连上的时间，从 1970 年起的秒数。
+    #[serde(default)]
+    pub last: Option<u64>,
 }
 
 /// 先写到旁边的临时文件再改名，写到一半断电也不会弄坏原文件。
@@ -42,37 +64,158 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Saved {
+    next_id: u64,
+    /// 除了“默认分组”以外的分组，空的也留着。
+    groups: Vec<String>,
+    hosts: Vec<Host>,
+}
+
+/// 主机和分组。每次改动都先写进文件，写成了才算数。
 pub struct HostStore {
     path: PathBuf,
-    pub hosts: Vec<Host>,
+    saved: Saved,
 }
 
 impl HostStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join("hosts.json");
-        let hosts = match fs::read(&path) {
+        let saved = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("主机列表读不懂：{}", path.display()))?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Saved::default(),
             Err(err) => return Err(err.into()),
         };
-        Ok(Self { path, hosts })
+        Ok(Self { path, saved })
     }
 
     pub fn empty(dir: &Path) -> Self {
         Self {
             path: dir.join("hosts.json"),
-            hosts: Vec::new(),
+            saved: Saved::default(),
         }
     }
 
-    pub fn add(&mut self, host: Host) -> Result<()> {
-        self.hosts.push(host);
-        let saved = write_atomic(&self.path, &serde_json::to_vec_pretty(&self.hosts)?);
-        if saved.is_err() {
-            self.hosts.pop();
+    fn change<T>(&mut self, edit: impl FnOnce(&mut Saved) -> T) -> Result<T> {
+        let mut next = self.saved.clone();
+        let out = edit(&mut next);
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.saved = next;
+        Ok(out)
+    }
+
+    pub fn hosts(&self) -> &[Host] {
+        &self.saved.hosts
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Host> {
+        self.saved.hosts.iter().find(|host| host.id == id)
+    }
+
+    /// 所有分组和各有几台，默认分组排第一。
+    pub fn groups(&self) -> Vec<(String, usize)> {
+        let count = |name: &str| self.saved.hosts.iter().filter(|h| h.group == name).count();
+        std::iter::once(DEFAULT_GROUP)
+            .chain(self.saved.groups.iter().map(String::as_str))
+            .map(|name| (name.to_string(), count(name)))
+            .collect()
+    }
+
+    /// 连上过的主机，最近的在前。
+    pub fn recent(&self) -> Vec<&Host> {
+        let mut recent: Vec<_> = self.saved.hosts.iter().filter(|h| h.last.is_some()).collect();
+        recent.sort_by_key(|host| std::cmp::Reverse(host.last));
+        recent
+    }
+
+    /// 新主机（编号 0）加到最后，老主机原地替换。返回带编号的主机。
+    pub fn put(&mut self, mut host: Host) -> Result<Host> {
+        self.change(|saved| {
+            if host.group != DEFAULT_GROUP && !saved.groups.contains(&host.group) {
+                saved.groups.push(host.group.clone());
+            }
+            match saved.hosts.iter_mut().find(|h| h.id == host.id) {
+                Some(old) => *old = host.clone(),
+                None => {
+                    saved.next_id += 1;
+                    host.id = saved.next_id;
+                    saved.hosts.push(host.clone());
+                }
+            }
+            host
+        })
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
+    pub fn remove(&mut self, id: u64) -> Result<()> {
+        self.change(|saved| saved.hosts.retain(|host| host.id != id))
+    }
+
+    pub fn touch(&mut self, id: u64, now: u64) -> Result<()> {
+        self.change(|saved| {
+            if let Some(host) = saved.hosts.iter_mut().find(|h| h.id == id) {
+                host.last = Some(now);
+            }
+        })
+    }
+
+    /// 名字空着或已经有了就不加，返回 false。
+    pub fn add_group(&mut self, name: &str) -> Result<bool> {
+        if name.is_empty() || self.groups().iter().any(|(have, _)| have == name) {
+            return Ok(false);
         }
-        saved
+        self.change(|saved| saved.groups.push(name.to_string()))?;
+        Ok(true)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
+    /// 默认分组不能改名；新名字空着或和别的分组重名也不行，返回 false。
+    pub fn rename_group(&mut self, old: &str, new: &str) -> Result<bool> {
+        let taken = self.groups().iter().any(|(have, _)| have == new);
+        if old == DEFAULT_GROUP || new.is_empty() || taken {
+            return Ok(false);
+        }
+        self.change(|saved| {
+            saved.groups.iter_mut().filter(|g| *g == old).for_each(|g| *g = new.to_string());
+            for host in saved.hosts.iter_mut().filter(|h| h.group == old) {
+                host.group = new.to_string();
+            }
+        })?;
+        Ok(true)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
+    /// 删分组不删主机，里面的主机挪到默认分组。
+    pub fn remove_group(&mut self, name: &str) -> Result<()> {
+        self.change(|saved| {
+            saved.groups.retain(|group| group != name);
+            for host in saved.hosts.iter_mut().filter(|h| h.group == name) {
+                host.group = DEFAULT_GROUP.to_string();
+            }
+        })
+    }
+}
+
+/// 用户自己调的东西。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// 终端字号，没调过就是空。
+    pub font_size: Option<u8>,
+}
+
+impl Settings {
+    /// 读不出来就用默认的，不为这个打扰用户。
+    pub fn open(dir: &Path) -> Self {
+        fs::read(dir.join("settings.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        write_atomic(&dir.join("settings.json"), &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -163,6 +306,7 @@ mod tests {
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ssh-tool-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&dir);
         dir
     }
 
@@ -196,18 +340,69 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn hosts_round_trip() {
-        let dir = temp("hosts");
-        let host = Host {
-            name: "测试机".into(),
+    fn host(name: &str, group: &str) -> Host {
+        Host {
+            id: 0,
+            name: name.into(),
             addr: "example.com".into(),
             port: 22,
             user: "ops".into(),
-            group: "默认分组".into(),
-        };
-        HostStore::open(&dir).unwrap().add(host.clone()).unwrap();
-        assert_eq!(HostStore::open(&dir).unwrap().hosts, vec![host]);
+            group: group.into(),
+            auth: Auth::Key("/tmp/key".into()),
+            remember: true,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn hosts_survive_reopening() {
+        let dir = temp("hosts");
+        let mut store = HostStore::open(&dir).unwrap();
+        let a = store.put(host("甲", DEFAULT_GROUP)).unwrap();
+        let b = store.put(host("乙", "生产")).unwrap();
+        assert_ne!(a.id, b.id);
+        store.put(Host { name: "甲改".into(), ..a.clone() }).unwrap();
+        store.touch(b.id, 100).unwrap();
+        store.touch(a.id, 200).unwrap();
+
+        let mut store = HostStore::open(&dir).unwrap();
+        assert_eq!(store.get(a.id).unwrap().name, "甲改");
+        let recent: Vec<_> = store.recent().iter().map(|h| h.id).collect();
+        assert_eq!(recent, [a.id, b.id]);
+
+        // 删掉的编号不再用，免得新主机被当成老主机。
+        store.remove(b.id).unwrap();
+        let c = store.put(host("丙", DEFAULT_GROUP)).unwrap();
+        assert!(c.id > b.id);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn groups_rename_and_remove_keep_hosts() {
+        let dir = temp("groups");
+        let mut store = HostStore::open(&dir).unwrap();
+        let a = store.put(host("甲", "生产")).unwrap();
+        assert!(store.add_group("空的").unwrap());
+        assert!(!store.add_group("生产").unwrap());
+        assert!(!store.rename_group("空的", "生产").unwrap());
+        assert!(!store.rename_group(DEFAULT_GROUP, "别的").unwrap());
+
+        assert!(store.rename_group("生产", "线上").unwrap());
+        assert_eq!(store.get(a.id).unwrap().group, "线上");
+        store.remove_group("线上").unwrap();
+        assert_eq!(store.get(a.id).unwrap().group, DEFAULT_GROUP);
+        let groups = HostStore::open(&dir).unwrap().groups();
+        assert_eq!(groups, [(DEFAULT_GROUP.to_string(), 1), ("空的".to_string(), 0)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_changes_nothing() {
+        let dir = temp("readonly");
+        fs::write(&dir, "这里是个文件，建不了文件夹").unwrap();
+        let mut store = HostStore::empty(&dir);
+        assert!(store.put(host("甲", DEFAULT_GROUP)).is_err());
+        assert!(store.hosts().is_empty());
+        fs::remove_file(dir).unwrap();
     }
 }

@@ -1,19 +1,24 @@
-//! 主窗口的状态和动作。画面分在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里。
+//! 主窗口的状态。动作在 connect（连接）和 form（填表）里，
+//! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里。
 
+mod connect;
 mod dialogs;
+mod form;
 mod home;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 mod session;
 
 use crate::{
-    ssh::{self, Command, Event, Failure, Target},
-    store::{self, Host, HostStore, KnownHosts},
+    ssh::{self, Command, Event, Failure, PendingKey, Target},
+    store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Settings},
     term::{Shared, TermSize},
-    term_view::TerminalView,
+    term_view::{FontSize, TerminalView},
     ui::*,
 };
-use futures::{StreamExt as _, channel::{mpsc as ui_mpsc, oneshot}};
+use connect::AskSecret;
+use form::{AskGroup, Form};
+use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable as _, KeyBinding, SharedString, Subscription,
     Task, Window, actions, div, prelude::*, px, rgb,
@@ -22,20 +27,26 @@ use gpui_component::input::{InputEvent, InputState};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
-const DEFAULT_GROUP: &str = "默认分组";
-
-actions!(app, [FocusSearch, NewConnection, CloseDialog]);
+actions!(app, [FocusSearch, NewConnection, CloseDialog, ZoomIn, ZoomOut, ZoomReset]);
 
 pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("cmd-t", NewConnection, Some("SshTool")),
+        KeyBinding::new("cmd-=", ZoomIn, Some("SshTool")),
+        KeyBinding::new("cmd-+", ZoomIn, Some("SshTool")),
+        KeyBinding::new("cmd--", ZoomOut, Some("SshTool")),
+        KeyBinding::new("cmd-0", ZoomReset, Some("SshTool")),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("ctrl-shift-t", NewConnection, Some("SshTool")),
+        KeyBinding::new("ctrl-=", ZoomIn, Some("SshTool")),
+        KeyBinding::new("ctrl-+", ZoomIn, Some("SshTool")),
+        KeyBinding::new("ctrl--", ZoomOut, Some("SshTool")),
+        KeyBinding::new("ctrl-0", ZoomReset, Some("SshTool")),
     ]);
     cx.bind_keys([KeyBinding::new("escape", CloseDialog, Some("SshDialog"))]);
 }
@@ -47,18 +58,13 @@ enum Status {
     Failed(Failure),
 }
 
-/// 等用户核对的服务器指纹。
-struct PendingKey {
-    algorithm: String,
-    fingerprint: String,
-    reply: oneshot::Sender<bool>,
-}
-
 struct Session {
     id: usize,
     host: Host,
     status: Status,
     pending_key: Option<PendingKey>,
+    /// 登录成功后要存进钥匙串的密码。
+    keep: Option<String>,
     commands: UnboundedSender<Command>,
     view: Entity<TerminalView>,
     _events: Task<()>,
@@ -70,29 +76,18 @@ impl Drop for Session {
     }
 }
 
-/// 新建连接弹窗。
-struct Form {
-    name: Entity<InputState>,
-    addr: Entity<InputState>,
-    port: Entity<InputState>,
-    group: Entity<InputState>,
-    user: Entity<InputState>,
-    password: Entity<InputState>,
-    error: Option<SharedString>,
-    _enter: Vec<Subscription>,
-}
-
-/// 连接已保存的主机前，问一次密码。
-struct AskPassword {
-    host: Host,
-    password: Entity<InputState>,
-    error: Option<SharedString>,
-    _enter: Subscription,
-}
-
 enum Dialog {
-    New(Form),
-    Password(AskPassword),
+    Form(Form),
+    Secret(AskSecret),
+    Group(AskGroup),
+}
+
+/// 首页列表里看哪些主机。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Filter {
+    All,
+    Group(String),
+    Recent,
 }
 
 pub struct AppView {
@@ -105,10 +100,13 @@ pub struct AppView {
     /// 正在看的会话编号，None 就是首页。
     active: Option<usize>,
     next_id: usize,
-    recent: Vec<Host>,
+    filter: Filter,
+    settings: Settings,
     search: Entity<InputState>,
     sidebar: bool,
     dialog: Option<Dialog>,
+    /// 正在等系统钥匙串给密码。
+    unlocking: Option<Task<()>>,
     _search: Subscription,
 }
 
@@ -125,6 +123,8 @@ impl AppView {
                 cx.notify();
             }
         });
+        let settings = Settings::open(&dir);
+        cx.set_global(settings.font_size.map_or_else(FontSize::default, FontSize::clamped));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -135,10 +135,12 @@ impl AppView {
             sessions: Vec::new(),
             active: None,
             next_id: 0,
-            recent: Vec::new(),
+            filter: Filter::All,
+            settings,
             search,
             sidebar: true,
             dialog: None,
+            unlocking: None,
             _search,
         }
     }
@@ -159,7 +161,7 @@ impl AppView {
     fn is_online(&self, host: &Host) -> bool {
         self.sessions
             .iter()
-            .any(|s| s.host == *host && matches!(s.status, Status::Connected))
+            .any(|s| s.host.id == host.id && matches!(s.status, Status::Connected))
     }
 
     fn show(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -187,203 +189,38 @@ impl AppView {
         })
     }
 
-    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let form = Form {
-            name: Self::input("给它起个名字", "", false, window, cx),
-            addr: Self::input("IP 或域名，比如 example.com", "", false, window, cx),
-            port: Self::input("22", "22", false, window, cx),
-            group: Self::input(DEFAULT_GROUP, DEFAULT_GROUP, false, window, cx),
-            user: Self::input("登录用的用户名", "", false, window, cx),
-            password: Self::input("登录密码", "", true, window, cx),
-            error: None,
-            _enter: Vec::new(),
-        };
-        let enter = [&form.name, &form.addr, &form.port, &form.group, &form.user, &form.password]
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.submit_form(true, window, cx);
-                    }
-                })
-            });
-        form.name.update(cx, |input, cx| input.focus(window, cx));
-        self.dialog = Some(Dialog::New(Form {
-            _enter: enter.into(),
-            ..form
-        }));
-        cx.notify();
-    }
-
-    fn submit_form(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dialog::New(form)) = &self.dialog else {
-            return;
-        };
-        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let addr = read(&form.addr);
-        let user = read(&form.user);
-        let password = form.password.read(cx).value().to_string();
-        let port = read(&form.port).parse::<u16>().ok().filter(|port| *port > 0);
-        let or = |text: String, other: &str| if text.is_empty() { other.to_string() } else { text };
-        let name = or(read(&form.name), &addr);
-        let group = or(read(&form.group), DEFAULT_GROUP);
-
-        let problem = if addr.is_empty() || addr.contains(char::is_whitespace) {
-            Some("服务器地址没填对".to_string())
-        } else if port.is_none() {
-            Some("端口要填 1 到 65535 的数字".to_string())
-        } else if user.is_empty() {
-            Some("用户名没填".to_string())
-        } else if connect && password.is_empty() {
-            Some("密码没填".to_string())
-        } else {
-            self.broken.as_ref().map(|why| format!("现在不能保存：{why}"))
-        };
-        let host = Host { name, addr, port: port.unwrap_or(22), user, group };
-        let problem = problem.or_else(|| {
-            if self.hosts.hosts.contains(&host) {
-                return None;
-            }
-            self.hosts.add(host.clone()).err().map(|err| format!("没存下来：{err}"))
-        });
-        if let Some(problem) = problem {
-            if let Some(Dialog::New(form)) = &mut self.dialog {
-                form.error = Some(problem.into());
-            }
-            cx.notify();
-            return;
-        }
-        self.dialog = None;
-        if connect {
-            self.connect(host, password, window, cx);
-        } else {
-            window.focus(&self.focus, cx);
-        }
-        cx.notify();
-    }
-
-    fn ask_password(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        let password = Self::input("登录密码", "", true, window, cx);
-        password.update(cx, |input, cx| input.focus(window, cx));
-        let _enter = cx.subscribe_in(&password, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit_password(window, cx);
-            }
-        });
-        self.dialog = Some(Dialog::Password(AskPassword {
-            host,
-            password,
-            error: None,
-            _enter,
-        }));
-        cx.notify();
-    }
-
-    fn submit_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dialog::Password(ask)) = &mut self.dialog else {
-            return;
-        };
-        let password = ask.password.read(cx).value().to_string();
-        if password.is_empty() {
-            ask.error = Some("密码没填".into());
-            cx.notify();
-            return;
-        }
-        let host = ask.host.clone();
-        self.dialog = None;
-        self.connect(host, password, window, cx);
-    }
-
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 测试连接正停在核对指纹：先只关那一层，填好的表留着。
+        if let Some(Dialog::Form(form)) = &self.dialog
+            && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
+        {
+            return self.answer_test_key(false, cx);
+        }
         self.dialog = None;
         self.show(self.active, window, cx);
     }
 
-    fn connect(&mut self, host: Host, password: String, window: &mut Window, cx: &mut Context<Self>) {
-        // 同一台上次失败或断开的标签直接换掉，不越攒越多。
-        self.sessions.retain(|s| {
-            s.host != host || matches!(s.status, Status::Connecting | Status::Connected)
-        });
-        let id = self.next_id;
-        self.next_id += 1;
-
-        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (events, mut events_rx) = ui_mpsc::unbounded();
-        let size = TermSize { cols: 80, rows: 24 };
-        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
-        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
-
-        let screen = view.downgrade();
-        let redraw = shared.clone();
-        let _events = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = events_rx.next().await {
-                if matches!(event, Event::Wakeup) {
-                    redraw.woken();
-                    if screen.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                    // 猛刷屏时最多一秒叫 120 次，留出时间给键盘鼠标。
-                    cx.background_executor().timer(Duration::from_millis(8)).await;
-                    continue;
-                }
-                let alive = this.update_in(cx, |this, window, cx| {
-                    this.on_event(id, event, window, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let target = Target {
-            addr: host.addr.clone(),
-            port: host.port,
-            user: host.user.clone(),
+    /// 调终端字号，所有终端一起变，下次打开还是这个。
+    fn zoom(&mut self, step: i8, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.global::<FontSize>().0;
+        let next = match step {
+            0 => FontSize::default(),
+            step => FontSize::clamped(now.saturating_add_signed(step)),
         };
-        ssh::connect(target, password, self.known.clone(), shared, commands_rx, events);
-        self.sessions.push(Session {
-            id,
-            host,
-            status: Status::Connecting,
-            pending_key: None,
-            commands,
-            view,
-            _events,
-        });
-        self.show(Some(id), window, cx);
-    }
-
-    fn on_event(&mut self, id: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session_mut(id) else {
+        if next.0 == now {
             return;
-        };
-        match event {
-            Event::ConfirmKey { algorithm, fingerprint, reply } => {
-                session.pending_key = Some(PendingKey { algorithm, fingerprint, reply });
-            }
-            Event::Connected => {
-                session.status = Status::Connected;
-                let host = session.host.clone();
-                self.recent.retain(|h| *h != host);
-                self.recent.insert(0, host);
-                if self.active == Some(id) && self.dialog.is_none() {
-                    self.show(Some(id), window, cx);
-                }
-            }
-            Event::Closed => session.status = Status::Closed,
-            Event::Failed(why) => {
-                session.pending_key = None;
-                session.status = Status::Failed(why);
-            }
-            Event::Wakeup => {}
         }
-        cx.notify();
+        cx.set_global(next);
+        self.settings.font_size = Some(next.0);
+        if let Err(err) = self.settings.save(&store::data_dir()) {
+            self.warn(format!("字号没存下来：{err}"), window, cx);
+        }
+        window.refresh();
     }
 
-    fn answer_key(&mut self, id: usize, trust: bool, cx: &mut Context<Self>) {
-        if let Some(pending) = self.session_mut(id).and_then(|s| s.pending_key.take()) {
-            let _ = pending.reply.send(trust);
-        }
-        cx.notify();
+    fn filter(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.show(None, window, cx);
     }
 
     fn close_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,7 +321,7 @@ impl AppView {
                     .child(
                         row().flex_none().h(px(42.)).child(
                             clickable(icon_button("add-tab", "plus", 17.)).on_click(
-                                cx.listener(|this, _, window, cx| this.open_form(window, cx)),
+                                cx.listener(|this, _, window, cx| this.open_form(None, window, cx)),
                             ),
                         ),
                     ),
@@ -498,7 +335,7 @@ impl AppView {
                         clickable(row().id("quick-connect").gap(px(5.)).h(px(28.)).px(px(8.)).rounded(px(7.)))
                             .child(icon("zap", 16., PRIMARY))
                             .child(text("快速连接", 12.5, TEXT))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
                     )
                     .child(home::soon(icon_button("palette", "palette", 17.)))
                     .child(home::soon(icon_button("settings", "settings", 17.)))
@@ -541,8 +378,11 @@ impl Render for AppView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
-                this.open_form(window, cx);
+                this.open_form(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(0, window, cx)))
             .when(self.sidebar, |this| this.child(self.sidebar(cx)))
             .child(
                 col()
