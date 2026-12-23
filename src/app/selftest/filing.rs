@@ -321,12 +321,23 @@ impl Desk {
         Ok(view.read_with(cx, |view, _| view.shared().clone()))
     }
 
+    /// 在服务器上建一个这次运行专用的文件夹，走进去。上次剩下的东西碍不着这次。
+    async fn own_folder(&self, cx: &mut Cx) -> anyhow::Result<Place> {
+        let run = run_folder();
+        self.command(cx, &format!("mkdir ~/{run}; cd ~/{run}")).await?;
+        let own = Place::Remote(format!("/home/tester/{run}").as_str().into());
+        self.go(cx, Side::Remote, own.clone()).await?;
+        anyhow::ensure!(self.at(cx, Side::Remote) == own, "没有走进专用的文件夹");
+        Ok(own)
+    }
+
     /// 在终端里跑一条命令，等它跑完。
     async fn command(&self, cx: &mut Cx, line: &str) -> anyhow::Result<()> {
         self.switch(cx, Tab::Terminal)?;
         pause(cx, 200).await;
         press(cx, "ctrl-l")?;
-        type_line(cx, &format!("{line}; echo done-$((3+4))"))?;
+        // 重新连上以后终端又回到家目录，所以每次都先走进去。
+        type_line(cx, &format!("cd ~/{}; {line}; echo done-$((3+4))", run_folder()))?;
         let shared = self.shared(cx)?;
         wait(cx, "命令跑完", 10, |_| (count(&shared, "done-7") > 0).then_some(())).await?;
         self.switch(cx, Tab::Files)?;
@@ -343,7 +354,7 @@ impl Desk {
         self.switch(cx, Tab::Terminal)?;
         pause(cx, 200).await;
         press(cx, "ctrl-l")?;
-        type_line(cx, &format!("echo sum=$(sha256sum '{path}' | cut -c1-64)"))?;
+        type_line(cx, &format!("cd ~/{}; echo sum=$(sha256sum '{path}' | cut -c1-64)", run_folder()))?;
         let shared = self.shared(cx)?;
         let sum = wait(cx, "服务器算完校验码", 60, |_| {
             screen(&shared).into_iter().find_map(|line| {
@@ -355,6 +366,10 @@ impl Desk {
         pause(cx, 200).await;
         Ok(sum)
     }
+}
+
+fn run_folder() -> String {
+    format!("run-{}", std::process::id())
 }
 
 fn no_parts(found: &[Entry]) -> anyhow::Result<()> {
@@ -420,6 +435,7 @@ pub async fn check(app: &App_, cx: &mut Cx, id: usize, host: &Host, password: &s
     pass("files-browse", "双击进、往上走、路径栏、排序、连选都对；没权限和找不到说得清楚");
 
     // 2. 新建和改名
+    let home = desk.own_folder(cx).await?;
     desk.right_click(cx, Side::Remote, None, "down enter").await?;
     anyhow::ensure!(desk.answer_name(cx, "收件").await?.is_none(), "新建文件夹没成");
     anyhow::ensure!(desk.chosen(cx, Side::Remote) == ["收件"], "新建以后没有选中它");
@@ -649,6 +665,7 @@ pub async fn big(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<()> {
     let summing = from.clone();
     let ours = cx.background_executor().spawn(async move { checksum(&summing) }).await?;
     desk.go(cx, Side::Local, local(&desk.room)).await?;
+    desk.own_folder(cx).await?;
 
     for (side, label) in [(Side::Local, "上传"), (Side::Remote, "下载")] {
         desk.tidy(cx);
@@ -760,7 +777,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, id: usize, hold: &str) -> anyhow::Res
     match hold {
         "files" => {
             // 一行传完的、一行没权限的，再来两个大的正在传、一个排队。
-            desk.go(cx, Side::Remote, far.join("site").join("releases")).await?;
+            desk.own_folder(cx).await?;
             desk.click(cx, Side::Local, "backup.sh", none)?;
             desk.send(cx, Side::Local).await?;
             desk.sent(cx, 10).await?;
@@ -774,14 +791,13 @@ pub async fn pose(app: &App_, cx: &mut Cx, id: usize, hold: &str) -> anyhow::Res
             })
             .await?;
             desk.go(cx, Side::Remote, far.join("site")).await?;
-            fs::File::create(site.join("disk.img"))?.set_len(4096 * MB)?;
-            desk.go(cx, Side::Local, local(&site)).await?;
             desk.click(cx, Side::Remote, "site-backup.tar.gz", none)?;
             desk.send(cx, Side::Remote).await?;
-            for (name, keys) in [("disk.img", none), ("logo.png", add), ("release.zip", add)] {
-                desk.click(cx, Side::Local, name, keys)?;
+            // 一个一个点，先点的先传。
+            for name in ["release.zip", "logo.png"] {
+                desk.click(cx, Side::Local, name, none)?;
+                desk.send(cx, Side::Local).await?;
             }
-            desk.send(cx, Side::Local).await?;
         }
         "files-menu" => {
             desk.go(cx, Side::Remote, far.join("site")).await?;
@@ -793,6 +809,8 @@ pub async fn pose(app: &App_, cx: &mut Cx, id: usize, hold: &str) -> anyhow::Res
             for (name, keys) in [("logs-2026-11", none), ("releases", add), ("old-site.tar.gz", add)] {
                 desk.click(cx, Side::Remote, name, keys)?;
             }
+            // 人的手没这么快：先让界面把刚才点的画出来，再按右键。
+            pause(cx, 300).await;
             let at = desk.spot(cx, Side::Remote, "releases")?;
             mouse(cx, at, MouseButton::Right, 1, none)?;
             pause(cx, 300).await;
