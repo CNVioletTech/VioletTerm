@@ -30,8 +30,8 @@ use unicode_width::UnicodeWidthStr as _;
 
 pub const CONTEXT: &str = "Terminal";
 const SELECTION: u32 = 0xcfe0ff;
-const FOUND: u32 = 0xffeaa8;
-const FOUND_CURRENT: u32 = 0xffc04d;
+const FOUND: u32 = 0xffe9a8;
+const FOUND_CURRENT: u32 = 0xffb938;
 
 /// 所有终端共用的字号。
 #[derive(Clone, Copy, PartialEq)]
@@ -280,7 +280,6 @@ impl TerminalView {
         }
     }
 
-    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
     /// 换一个词找，先跳到离屏幕底部最近的那个。空着就是不找了。
     pub fn find(&mut self, query: &str, cx: &mut Context<Self>) {
         self.find = term::searcher(query).map(|regex| Find {
@@ -295,7 +294,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
     /// 下一个（往下）或上一个（往上），到头了绕回去。
     pub fn find_step(&mut self, down: bool, cx: &mut Context<Self>) {
         self.search();
@@ -308,7 +306,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    #[cfg_attr(not(feature = "selftest"), expect(dead_code, reason = "等查找条的草稿定下来"))]
     /// 第几个、一共几个。没找到是 (0, 0)。
     pub fn found(&self) -> (usize, usize) {
         let count = self.find.as_ref().map_or(0, |find| find.matches.len());

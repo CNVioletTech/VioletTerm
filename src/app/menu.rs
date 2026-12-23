@@ -1,0 +1,202 @@
+//! 主机和分组的“⋯”菜单，还有菜单里的复制和删除。编辑和改名的弹窗在 form 里。
+
+use super::*;
+use crate::secret::Slot;
+use gpui::{Anchor, AnyElement, Pixels, Point, WeakEntity, anchored, point};
+use gpui_component::{
+    Icon, Sizable as _, WindowExt as _,
+    menu::{PopupMenu, PopupMenuItem},
+    notification::{Notification, NotificationType},
+};
+
+/// 菜单是给谁开的。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    Host(u64),
+    Group(String),
+}
+
+pub(super) struct OpenMenu {
+    pub owner: Owner,
+    at: Point<Pixels>,
+    corner: Anchor,
+    view: Entity<PopupMenu>,
+    _closed: Subscription,
+}
+
+/// 从哪里打开：点了“⋯”，还是按了右键。
+#[derive(Clone, Copy)]
+pub(super) enum At {
+    Button(Point<Pixels>),
+    Pointer(Point<Pixels>),
+}
+
+/// 等用户确认要删的东西。
+pub(super) enum Doomed {
+    Host(Host),
+    Group(String),
+}
+
+fn item(
+    app: &WeakEntity<AppView>,
+    icon: &'static str,
+    label: &'static str,
+    danger: bool,
+    go: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) -> PopupMenuItem {
+    let app = app.clone();
+    PopupMenuItem::element(move |_, _| {
+        // 图标不写颜色，跟着这一行的字变。
+        row()
+            .h(px(30.))
+            .gap(px(10.))
+            .text_size(px(13.))
+            .when(danger, |this| this.text_color(rgb(RED)))
+            .child(Icon::empty().path(format!("icons/{icon}.svg")).with_size(px(15.)))
+            .child(label)
+    })
+    .accessibility_label(label)
+    .on_click(move |_, window, cx| {
+        let _ = app.update(cx, |app, cx| go(app, window, cx));
+    })
+}
+
+impl AppView {
+    pub(super) fn open_menu(
+        &mut self,
+        owner: Owner,
+        from: At,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app = cx.weak_entity();
+        let view = match &owner {
+            Owner::Host(id) => {
+                let Some(host) = self.hosts.get(*id).cloned() else {
+                    return;
+                };
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let [connect, edit, doomed] = [(); 3].map(|_| host.clone());
+                    menu.min_w(px(148.))
+                        .item(item(&app, "terminal", "连接", false, move |this, window, cx| {
+                            this.start(connect.clone(), window, cx)
+                        }))
+                        .item(item(&app, "pencil", "编辑", false, move |this, window, cx| {
+                            this.open_form(Some(edit.clone()), window, cx)
+                        }))
+                        .item(item(&app, "copy-plus", "复制一份", false, move |this, window, cx| {
+                            this.copy_host(host.id, window, cx)
+                        }))
+                        .separator()
+                        .item(item(&app, "trash", "删除", true, move |this, window, cx| {
+                            this.ask_delete(Doomed::Host(doomed.clone()), window, cx)
+                        }))
+                })
+            }
+            // 默认分组不能改名也不能删，没有菜单。
+            Owner::Group(name) if name == DEFAULT_GROUP => return,
+            Owner::Group(name) => {
+                let [old, doomed] = [(); 2].map(|_| name.clone());
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    menu.min_w(px(138.))
+                        .item(item(&app, "pencil", "改名", false, move |this, window, cx| {
+                            this.ask_group(Some(old.clone()), window, cx)
+                        }))
+                        .separator()
+                        .item(item(&app, "trash", "删除分组", true, move |this, window, cx| {
+                            this.ask_delete(Doomed::Group(doomed.clone()), window, cx)
+                        }))
+                })
+            }
+        };
+        let _closed = cx.subscribe_in(&view, window, |this, view, _: &DismissEvent, window, cx| {
+            this.menu = None;
+            // 菜单里点的事自己会挪走焦点；没挪走就还给原来的画面。
+            if view.focus_handle(cx).is_focused(window) {
+                this.show(this.active, window, cx);
+            }
+            cx.notify();
+        });
+        window.focus(&view.focus_handle(cx), cx);
+        let (at, corner) = match from {
+            At::Button(at) => (at + point(px(14.), px(14.)), Anchor::TopRight),
+            At::Pointer(at) => (at, Anchor::TopLeft),
+        };
+        self.menu = Some(OpenMenu { owner, at, corner, view, _closed });
+        cx.notify();
+    }
+
+    pub(super) fn menu_open_for(&self, owner: &Owner) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.owner == *owner)
+    }
+
+    /// 菜单开着时，点别处只关菜单，不会顺手点到下面的东西。
+    pub(super) fn render_menu(&self) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .child(
+                    anchored()
+                        .position(menu.at)
+                        .anchor(menu.corner)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn copy_host(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        match self.hosts.duplicate(id) {
+            Ok(Some(copy)) => {
+                let note = Notification::new()
+                    .message(format!("已复制：{}", copy.name))
+                    .with_type(NotificationType::Success);
+                window.push_notification(note, cx);
+            }
+            Ok(None) => {}
+            Err(err) => self.warn(format!("没存下来：{err}"), window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn ask_delete(&mut self, what: Doomed, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::Delete(what));
+        window.focus(&self.dialog_focus, cx);
+        cx.notify();
+    }
+
+    /// 确认了才走到这里。正开着的会话不受影响，只是记录没了。
+    pub(super) fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Delete(what)) = self.dialog.take() else {
+            return;
+        };
+        let done = match &what {
+            Doomed::Host(host) => self.hosts.remove(host.id),
+            Doomed::Group(name) => self.hosts.remove_group(name),
+        };
+        match (done, what) {
+            (Err(err), _) => self.warn(format!("没删掉：{err}"), window, cx),
+            (Ok(()), Doomed::Host(host)) => {
+                // 主机没了，正在连的那次就算成功也不再存密码。
+                for session in self.sessions.iter_mut().filter(|s| s.host.id == host.id) {
+                    session.host.remember = false;
+                    session.keep = None;
+                }
+                if host.remember {
+                    self.forget(Slot::of(&host), window, cx);
+                }
+            }
+            (Ok(()), Doomed::Group(name)) => {
+                self.unfolded.remove(&name);
+                if self.filter == Filter::Group(name) {
+                    self.filter = Filter::All;
+                }
+            }
+        }
+        self.show(self.active, window, cx);
+    }
+}

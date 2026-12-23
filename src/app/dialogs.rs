@@ -1,4 +1,4 @@
-//! 新建连接、输入密码、新建分组几个弹窗，和核对指纹的提示。
+//! 新建连接、输入密码、新建分组、确认删除几个弹窗，和核对指纹的提示。
 
 use super::*;
 use crate::copy;
@@ -47,6 +47,7 @@ impl AppView {
             Dialog::Form(form) => self.form_dialog(form, cx),
             Dialog::Secret(ask) => self.secret_dialog(ask, cx),
             Dialog::Group(ask) => self.group_dialog(ask, cx),
+            Dialog::Delete(what) => self.delete_dialog(what, cx),
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
@@ -59,6 +60,7 @@ impl AppView {
         Some(
             div()
                 .key_context("SshDialog")
+                .track_focus(&self.dialog_focus)
                 .absolute()
                 .inset_0()
                 .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
@@ -70,10 +72,10 @@ impl AppView {
         )
     }
 
-    /// 取消、确定两个按钮。
+    /// 取消、确定两个按钮。确定按钮长什么样由外面给。
     fn answers(
         &self,
-        yes: &'static str,
+        yes: Button,
         cx: &mut Context<Self>,
         go: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> Div {
@@ -86,9 +88,7 @@ impl AppView {
                     .build(),
             )
             .child(
-                button("go", yes)
-                    .primary()
-                    .on_click(cx.listener(move |this, _, window, cx| go(this, window, cx)))
+                yes.on_click(cx.listener(move |this, _, window, cx| go(this, window, cx)))
                     .build(),
             )
     }
@@ -326,17 +326,56 @@ impl AppView {
             ))
             .child(field(label, &ask.secret, true).flex_none().child(remember))
             .children(problem(&ask.error))
-            .child(self.answers("连接", cx, Self::submit_secret))
+            .child(self.answers(button("go", "连接").primary(), cx, Self::submit_secret))
     }
 
     fn group_dialog(&self, ask: &AskGroup, cx: &mut Context<Self>) -> Div {
         dialog(400.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title("新建分组"))
+            .child(title(if ask.old.is_some() { "分组改名" } else { "新建分组" }))
             .child(field("分组名称", &ask.name, false).flex_none())
             .children(problem(&ask.error))
-            .child(self.answers("确定", cx, Self::submit_group))
+            .child(self.answers(button("go", "确定").primary(), cx, Self::submit_group))
+    }
+
+    fn delete_dialog(&self, what: &Doomed, cx: &mut Context<Self>) -> Div {
+        let (sign, head, note, about) = match what {
+            Doomed::Host(host) => (
+                "trash",
+                format!("删除「{}」？", host.name),
+                copy::DELETE_HOST,
+                format!("{}@{}:{}", host.user, host.addr, host.port),
+            ),
+            Doomed::Group(name) => {
+                let inside = self.hosts.hosts().iter().filter(|host| host.group == *name);
+                let names: Vec<_> = inside.map(|host| host.name.as_str()).collect();
+                let head = format!("删除分组「{name}」？");
+                ("folder-x", head, copy::DELETE_GROUP, names.join("、"))
+            }
+        };
+        dialog(440.)
+            .p(px(24.))
+            .gap(px(14.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(icon(sign, 20., RED))
+                    .child(title(head).flex_1().min_w_0()),
+            )
+            .child(text(note, 13., TEXT_2))
+            // 空分组没什么可列的。
+            .when(!about.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .rounded(px(9.))
+                        .bg(rgb(TILE))
+                        .child(text(about, 12.5, TEXT).line_clamp(4)),
+                )
+            })
+            .child(self.answers(button("go", "删除").danger(), cx, Self::delete).mt(px(2.)))
     }
 
     pub(super) fn key_dialog(
@@ -430,7 +469,7 @@ fn test_result(test: &Test) -> Div {
             .child(text("正在测试", 12.5, TEXT_2)),
         TestState::Passed(took) => {
             let took = format!("{}，耗时 {} 毫秒", copy::TEST_PASSED, took.as_millis());
-            line("circle-check", took.into(), 0x0d7f57)
+            line("circle-check", took.into(), GREEN_TEXT)
         }
         TestState::Failed(why) => line("triangle-alert", why.clone(), RED),
     }

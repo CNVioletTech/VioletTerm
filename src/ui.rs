@@ -9,14 +9,16 @@ use std::borrow::Cow;
 
 pub const TEXT: u32 = 0x1b2540;
 pub const TEXT_2: u32 = 0x4a5a7a;
-pub const TEXT_3: u32 = 0x66758f;
-pub const PRIMARY: u32 = 0x1f63f5;
+pub const TEXT_3: u32 = 0x5a6882;
+pub const PRIMARY: u32 = 0x1858e4;
 pub const LINE: u32 = 0xdfe7f5;
 pub const PAGE: u32 = 0xf7f9ff;
 pub const SIDE: u32 = 0xf9fbff;
 pub const TILE: u32 = 0xf2f6ff;
 pub const ACTIVE: u32 = 0xe4eeff;
 pub const GREEN: u32 = 0x12a873;
+/// 绿色的字。圆点和图标用上面那个亮一点的。
+pub const GREEN_TEXT: u32 = 0x107b57;
 pub const RED: u32 = 0xc92a42;
 
 gpui_kit_assets::icon_assets!(
@@ -26,7 +28,7 @@ gpui_kit_assets::icon_assets!(
         SquareTerminal, ChevronDown, ChevronRight, Ellipsis, ShieldCheck, Activity, Bot, Lock, X,
         Copy, Eraser, MessageSquare, Maximize, Palette, PanelLeft, Monitor, Cable, Waypoints,
         Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus, ChevronUp, RefreshCw,
-        CircleCheck
+        CircleCheck, Pencil, CopyPlus, Trash, FolderX
     ]
 );
 
@@ -35,8 +37,8 @@ pub fn paint_library(cx: &mut App) {
     gpui_component::Theme::update(cx, |theme| {
         let c = |color: u32| Hsla::from(rgb(color));
         theme.colors.primary = c(PRIMARY);
-        theme.colors.primary_hover = c(0x1a55d6);
-        theme.colors.primary_active = c(0x1a55d6);
+        theme.colors.primary_hover = c(0x144bc4);
+        theme.colors.primary_active = c(0x144bc4);
         theme.colors.ring = c(PRIMARY);
         theme.colors.caret = c(PRIMARY);
         theme.colors.foreground = c(TEXT);
@@ -137,12 +139,20 @@ pub fn badge(content: impl Into<SharedString>, active: bool) -> Div {
 
 type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Primary,
+    /// 删东西用的红按钮。
+    Danger,
+}
+
 /// 按钮。没给点击动作就是灰的、点不动。
 pub struct Button {
     id: ElementId,
     label: SharedString,
     icon: Option<&'static str>,
-    primary: bool,
+    kind: Kind,
     height: Pixels,
     click: Option<Click>,
 }
@@ -152,7 +162,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
         id: id.into(),
         label: label.into(),
         icon: None,
-        primary: false,
+        kind: Kind::Plain,
         height: px(36.),
         click: None,
     }
@@ -164,7 +174,11 @@ impl Button {
         self
     }
     pub fn primary(mut self) -> Self {
-        self.primary = true;
+        self.kind = Kind::Primary;
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.kind = Kind::Danger;
         self
     }
     pub fn height(mut self, height: f32) -> Self {
@@ -178,10 +192,11 @@ impl Button {
 
     pub fn build(self) -> Stateful<Div> {
         let enabled = self.click.is_some();
-        let front = match (enabled, self.primary) {
-            (true, true) => 0xffffff,
-            (true, false) => TEXT,
-            (false, _) => 0x8592a8,
+        let kind = if enabled { self.kind } else { Kind::Plain };
+        let front = match kind {
+            _ if !enabled => 0x8592a8,
+            Kind::Plain => TEXT,
+            Kind::Primary | Kind::Danger => 0xffffff,
         };
         row()
             .id(self.id)
@@ -191,13 +206,12 @@ impl Button {
             .h(self.height)
             .px(px(16.))
             .rounded(px(8.))
-            .map(|this| {
-                if self.primary && enabled {
-                    this.bg(gradient(90., 0x3b8bff, 0x1c55f0))
-                        .shadow(shadow(0x1c55f040, 3., 8.))
-                } else {
-                    this.bg(rgb(0xffffff)).border_1().border_color(rgb(0xd9e3f3))
-                }
+            .map(|this| match kind {
+                Kind::Primary => this
+                    .bg(gradient(90., 0x2b6df2, 0x1c55f0))
+                    .shadow(shadow(0x1c55f040, 3., 8.)),
+                Kind::Danger => this.bg(rgb(RED)),
+                Kind::Plain => this.bg(rgb(0xffffff)).border_1().border_color(rgb(0xd9e3f3)),
             })
             .when_some(self.icon, |this, name| this.child(icon(name, 16., front)))
             .child(text(self.label, 13., front).font_weight(gpui::FontWeight::MEDIUM))
@@ -214,13 +228,24 @@ impl Button {
 
 /// 只有图标的小按钮。
 pub fn icon_button(id: impl Into<ElementId>, name: &str, size: f32) -> Stateful<Div> {
+    icon_button_in(id, name, size, false)
+}
+
+/// 同上；on 表示它管的东西正开着，变蓝。
+pub fn icon_button_in(
+    id: impl Into<ElementId>,
+    name: &str,
+    size: f32,
+    on: bool,
+) -> Stateful<Div> {
     row()
         .id(id.into())
         .flex_none()
         .justify_center()
         .size(px(28.))
         .rounded(px(7.))
-        .child(icon(name, size, TEXT_2))
+        .when(on, |this| this.bg(rgb(ACTIVE)))
+        .child(icon(name, size, if on { PRIMARY } else { TEXT_2 }))
 }
 
 pub fn clickable(this: Stateful<Div>) -> Stateful<Div> {

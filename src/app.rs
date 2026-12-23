@@ -1,10 +1,13 @@
 //! 主窗口的状态。动作在 connect（连接）和 form（填表）里，
-//! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里。
+//! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里；
+//! menu 是“⋯”菜单，find 是终端的查找条，动作和画面都在自己文件里。
 
 mod connect;
 mod dialogs;
+mod find;
 mod form;
 mod home;
+mod menu;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 mod session;
@@ -17,23 +20,29 @@ use crate::{
     ui::*,
 };
 use connect::AskSecret;
+use find::FindBar;
 use form::{AskGroup, Form};
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
+use menu::{At, Doomed, OpenMenu, Owner};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable as _, KeyBinding, SharedString, Subscription,
-    Task, Window, actions, div, prelude::*, px, rgb,
+    App, Context, DismissEvent, Entity, FocusHandle, Focusable as _, KeyBinding, SharedString,
+    Subscription, Task, Window, actions, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
-actions!(app, [FocusSearch, NewConnection, CloseDialog, ZoomIn, ZoomOut, ZoomReset]);
+actions!(
+    app,
+    [FocusSearch, NewConnection, CloseDialog, Find, CloseFind, ZoomIn, ZoomOut, ZoomReset]
+);
 
 pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("cmd-t", NewConnection, Some("SshTool")),
+        KeyBinding::new("cmd-f", Find, Some("SshTool")),
         KeyBinding::new("cmd-=", ZoomIn, Some("SshTool")),
         KeyBinding::new("cmd-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("cmd--", ZoomOut, Some("SshTool")),
@@ -43,12 +52,16 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("ctrl-shift-t", NewConnection, Some("SshTool")),
+        KeyBinding::new("ctrl-shift-f", Find, Some("SshTool")),
         KeyBinding::new("ctrl-=", ZoomIn, Some("SshTool")),
         KeyBinding::new("ctrl-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("ctrl--", ZoomOut, Some("SshTool")),
         KeyBinding::new("ctrl-0", ZoomReset, Some("SshTool")),
     ]);
-    cx.bind_keys([KeyBinding::new("escape", CloseDialog, Some("SshDialog"))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseDialog, Some("SshDialog")),
+        KeyBinding::new("escape", CloseFind, Some("SshFind")),
+    ]);
 }
 
 enum Status {
@@ -67,6 +80,7 @@ struct Session {
     keep: Option<String>,
     commands: UnboundedSender<Command>,
     view: Entity<TerminalView>,
+    find: Option<FindBar>,
     _events: Task<()>,
 }
 
@@ -80,6 +94,7 @@ enum Dialog {
     Form(Form),
     Secret(AskSecret),
     Group(AskGroup),
+    Delete(Doomed),
 }
 
 /// 首页列表里看哪些主机。
@@ -104,7 +119,13 @@ pub struct AppView {
     settings: Settings,
     search: Entity<InputState>,
     sidebar: bool,
+    /// 左栏的“我的分组”有没有收起来，和里面哪些分组展开了。
+    groups_folded: bool,
+    unfolded: HashSet<String>,
     dialog: Option<Dialog>,
+    /// 弹窗里没有输入框时，焦点放在弹窗本身上，按 Esc 才关得掉。
+    dialog_focus: FocusHandle,
+    menu: Option<OpenMenu>,
     /// 正在等系统钥匙串给密码。
     unlocking: Option<Task<()>>,
     _search: Subscription,
@@ -139,7 +160,11 @@ impl AppView {
             settings,
             search,
             sidebar: true,
+            groups_folded: false,
+            unfolded: HashSet::new(),
             dialog: None,
+            dialog_focus: cx.focus_handle(),
+            menu: None,
             unlocking: None,
             _search,
         }
@@ -372,14 +397,21 @@ impl Render for AppView {
             .font_family(family)
             .text_color(rgb(TEXT))
             .bg(rgb(PAGE))
+            // 弹窗开着时这几个快捷键不管用，免得填到一半的表没了。
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.dialog.is_some() {
+                    return;
+                }
                 this.sidebar = true;
                 this.search.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
-                this.open_form(None, window, cx);
+                if this.dialog.is_none() {
+                    this.open_form(None, window, cx);
+                }
             }))
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(0, window, cx)))
@@ -393,5 +425,6 @@ impl Render for AppView {
                     .child(page),
             )
             .children(self.render_dialog(cx))
+            .children(self.render_menu())
     }
 }

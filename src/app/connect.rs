@@ -144,8 +144,10 @@ impl AppView {
             return;
         }
         let mut host = ask.host.clone();
-        let changed = host.remember != ask.remember;
-        host.remember = ask.remember;
+        // 这台可能已经从列表里删了，那就只连接，不记密码。
+        let saved = self.hosts.get(host.id).is_some();
+        let changed = saved && host.remember != ask.remember;
+        host.remember = saved && ask.remember;
         self.dialog = None;
         if changed && self.broken.is_none() {
             if let Err(err) = self.hosts.put(host.clone()) {
@@ -212,6 +214,7 @@ impl AppView {
             keep,
             commands,
             view,
+            find: None,
             _events,
         });
         self.show(Some(id), window, cx);

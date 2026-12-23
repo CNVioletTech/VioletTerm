@@ -10,6 +10,7 @@ impl AppView {
     pub(super) fn session_page(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let id = session.id;
         let view = session.view.clone();
+        let finding = session.find.is_some();
         let tab = |id: &'static str, name: &str, label: &'static str, active: bool| {
             let tone = if active { PRIMARY } else { TEXT_2 };
             row()
@@ -33,7 +34,17 @@ impl AppView {
             .child(soon(tab("t-files", "folder", "文件管理", false)))
             .child(soon(tab("t-monitor", "activity", "监控", false)))
             .child(div().flex_1())
-            .child(soon(icon_button("find", "search", 16.)))
+            .child(
+                clickable(icon_button_in("find", "search", 16., finding)).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if finding {
+                            this.close_find(window, cx)
+                        } else {
+                            this.open_find(window, cx)
+                        }
+                    },
+                )),
+            )
             .child(clickable(icon_button("copy", "copy", 16.)).on_click(cx.listener({
                 let view = view.clone();
                 move |_, _, _, cx| {
@@ -76,7 +87,7 @@ impl AppView {
             .child(soon(icon_button("add-command", "plus", 15.)));
 
         let (state, tone, back) = match &session.status {
-            Status::Connected => ("已连接", 0x0d7f57, 0xdff6ec),
+            Status::Connected => ("已连接", GREEN_TEXT, 0xdff6ec),
             Status::Connecting => ("正在连接", 0x8a5b00, 0xfdf1d6),
             Status::Closed => ("已断开", TEXT_3, 0xedf2fb),
             Status::Failed(_) => ("没连上", RED, 0xfdecef),
@@ -119,6 +130,7 @@ impl AppView {
                     .pl(px(14.))
                     .pr(px(6.))
                     .child(view)
+                    .children(self.find_bar(session, cx))
                     .children(self.notice(session, cx)),
             )
             .child(commands)

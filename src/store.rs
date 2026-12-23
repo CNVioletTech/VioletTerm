@@ -147,7 +147,28 @@ impl HostStore {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
+    /// 照着一台再加一台，紧挨着放在它下面。没有这台就什么都不做。
+    pub fn duplicate(&mut self, id: u64) -> Result<Option<Host>> {
+        let Some(at) = self.saved.hosts.iter().position(|host| host.id == id) else {
+            return Ok(None);
+        };
+        let base = format!("{} 副本", self.saved.hosts[at].name);
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base} {n}")))
+            .find(|name| self.saved.hosts.iter().all(|host| host.name != *name));
+        self.change(|saved| {
+            saved.next_id += 1;
+            let copy = Host {
+                id: saved.next_id,
+                name: name.unwrap_or(base),
+                last: None,
+                ..saved.hosts[at].clone()
+            };
+            saved.hosts.insert(at + 1, copy.clone());
+            Some(copy)
+        })
+    }
+
     pub fn remove(&mut self, id: u64) -> Result<()> {
         self.change(|saved| saved.hosts.retain(|host| host.id != id))
     }
@@ -169,7 +190,6 @@ impl HostStore {
         Ok(true)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
     /// 默认分组不能改名；新名字空着或和别的分组重名也不行，返回 false。
     pub fn rename_group(&mut self, old: &str, new: &str) -> Result<bool> {
         let taken = self.groups().iter().any(|(have, _)| have == new);
@@ -185,7 +205,6 @@ impl HostStore {
         Ok(true)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "等主机和分组菜单的草稿定下来"))]
     /// 删分组不删主机，里面的主机挪到默认分组。
     pub fn remove_group(&mut self, name: &str) -> Result<()> {
         self.change(|saved| {
@@ -374,6 +393,26 @@ mod tests {
         store.remove(b.id).unwrap();
         let c = store.put(host("丙", DEFAULT_GROUP)).unwrap();
         assert!(c.id > b.id);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_sits_right_below_and_is_a_new_host() {
+        let dir = temp("copy");
+        let mut store = HostStore::open(&dir).unwrap();
+        let a = store.put(host("甲", "生产")).unwrap();
+        let b = store.put(host("乙", DEFAULT_GROUP)).unwrap();
+        store.touch(a.id, 100).unwrap();
+        let first = store.duplicate(a.id).unwrap().unwrap();
+        let second = store.duplicate(a.id).unwrap().unwrap();
+        assert!(store.duplicate(999).unwrap().is_none());
+
+        let store = HostStore::open(&dir).unwrap();
+        let names: Vec<_> = store.hosts().iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["甲", "甲 副本 2", "甲 副本", "乙"]);
+        assert!(first.id > b.id && second.id > first.id);
+        // 除了编号、名字和“上次连上”，别的都一样。
+        assert_eq!(first, Host { id: first.id, name: first.name.clone(), last: None, ..a });
         fs::remove_dir_all(dir).unwrap();
     }
 

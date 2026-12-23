@@ -1,4 +1,4 @@
-//! 新建和编辑连接：填表、检查、保存、测试连接；还有新建分组。
+//! 新建和编辑连接：填表、检查、保存、测试连接；还有新建分组和给分组改名。
 
 use super::{connect::{explain, login, target}, *};
 use crate::{secret::Slot, store::Auth};
@@ -55,6 +55,8 @@ pub(super) enum TestState {
 }
 
 pub(super) struct AskGroup {
+    /// 正在改名的分组；新建时是空。
+    pub old: Option<String>,
     pub name: Entity<InputState>,
     pub error: Option<SharedString>,
     _enter: Subscription,
@@ -339,15 +341,24 @@ impl AppView {
         });
     }
 
-    pub(super) fn ask_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = Self::input("分组名称", "", false, window, cx);
-        name.update(cx, |input, cx| input.focus(window, cx));
+    /// 不给旧名字就是新建分组。
+    pub(super) fn ask_group(
+        &mut self,
+        old: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = Self::input("分组名称", old.as_deref().unwrap_or(""), false, window, cx);
+        name.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         let _enter = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_group(window, cx);
             }
         });
-        self.dialog = Some(Dialog::Group(AskGroup { name, error: None, _enter }));
+        self.dialog = Some(Dialog::Group(AskGroup { old, name, error: None, _enter }));
         cx.notify();
     }
 
@@ -356,12 +367,19 @@ impl AppView {
             return;
         };
         let name = ask.name.read(cx).value().trim().to_string();
+        let old = ask.old.clone();
         let problem = if name.is_empty() {
             Some("名称没填".to_string())
+        } else if old.as_ref() == Some(&name) {
+            None
         } else if let Some(why) = &self.broken {
             Some(format!("现在不能保存：{why}"))
         } else {
-            match self.hosts.add_group(&name) {
+            let done = match &old {
+                Some(old) => self.hosts.rename_group(old, &name),
+                None => self.hosts.add_group(&name),
+            };
+            match done {
                 Ok(true) => None,
                 Ok(false) => Some("已经有同名的分组".to_string()),
                 Err(err) => Some(format!("没存下来：{err}")),
@@ -370,7 +388,18 @@ impl AppView {
         match problem {
             Some(problem) => ask.error = Some(problem.into()),
             None => {
-                self.filter = Filter::Group(name);
+                match old {
+                    // 改名：正在看的、展开着的都跟着换成新名字。
+                    Some(old) => {
+                        if self.unfolded.remove(&old) {
+                            self.unfolded.insert(name.clone());
+                        }
+                        if self.filter == Filter::Group(old) {
+                            self.filter = Filter::Group(name);
+                        }
+                    }
+                    None => self.filter = Filter::Group(name),
+                }
                 self.close_dialog(window, cx);
             }
         }

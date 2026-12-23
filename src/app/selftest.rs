@@ -5,9 +5,11 @@
 //!   SSH_TOOL_SELFTEST_FP    服务器真实指纹，用来核对界面上显示的对不对
 //!   SSH_TOOL_SELFTEST_HOLD  停在哪一屏给人看。测完再停：shell、vim、top、ime、key、changed；
 //!                           只连上一个终端就停：idle（量空闲内存）、home、recent、group、form、
-//!                           form-key、form-test、secret、find
+//!                           form-key、form-test、secret、find、host-menu、group-menu、
+//!                           delete-host、delete-group
 
 use super::{form::TestState, *};
+use gpui::point;
 use crate::{secret::Slot, ssh::Login, store::Auth};
 use crate::term;
 use alacritty_terminal::{grid::Dimensions as _, index::{Column, Line}, term::cell::Flags};
@@ -86,8 +88,13 @@ fn press(cx: &mut Cx, keys: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 像人打字那样一个键一个键按。
+/// 像人打字那样一个键一个键按，最后按回车。
 fn type_line(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
+    type_text(cx, text)?;
+    press(cx, "enter")
+}
+
+fn type_text(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
     for c in text.chars() {
         let key = Keystroke {
             modifiers: Default::default(),
@@ -96,7 +103,113 @@ fn type_line(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
         };
         cx.update(|window, cx| window.dispatch_keystroke(key, cx))?;
     }
-    press(cx, "enter")
+    Ok(())
+}
+
+/// 打开一个菜单，等它画出来，再用键盘选。
+async fn menu(app: &App_, cx: &mut Cx, owner: &Owner, keys: &'static str) -> anyhow::Result<()> {
+    let (owner, at) = (owner.clone(), At::Pointer(point(px(400.), px(300.))));
+    app.update_in(cx, |app, window, cx| app.open_menu(owner, at, window, cx))?;
+    anyhow::ensure!(app.update(cx, |app, _| app.menu.is_some())?, "菜单没打开");
+    pause(cx, 300).await;
+    press(cx, keys)?;
+    pause(cx, 300).await;
+    anyhow::ensure!(app.update(cx, |app, _| app.menu.is_none())?, "选完以后菜单没关");
+    Ok(())
+}
+
+/// 主机和分组的菜单：编辑、复制、删除、改名、展开。password 用来看钥匙串里的删没删对。
+async fn menus(app: &App_, cx: &mut Cx, host: &Host, password: &str) -> anyhow::Result<()> {
+    let names = |cx: &mut Cx| {
+        app.update(cx, |app, _| {
+            app.hosts.hosts().iter().map(|h| h.name.clone()).collect::<Vec<_>>()
+        })
+    };
+    let asking = |cx: &mut Cx| {
+        app.update(cx, |app, _| matches!(app.dialog, Some(Dialog::Delete(_))))
+    };
+    let slot = Slot::of(host);
+    {
+        let (slot, secret) = (slot.clone(), password.to_string());
+        cx.background_executor().spawn(async move { slot.write(&secret) }).await?;
+    }
+    // 不用真服务器：地址一样就行，这里只看记录和钥匙串。
+    let one = Host { id: 0, name: "菜单甲".into(), remember: true, group: "菜单组".into(), ..host.clone() };
+    let one = app.update(cx, |app, _| app.hosts.put(one))??;
+    let owner = Owner::Host(one.id);
+
+    menu(app, cx, &owner, "down down enter").await?;
+    let editing = app.update(cx, |app, cx| match &app.dialog {
+        Some(Dialog::Form(form)) => form.editing().then(|| form.name.read(cx).value().to_string()),
+        _ => None,
+    })?;
+    anyhow::ensure!(editing.as_deref() == Some("菜单甲"), "“编辑”没打开这台：{editing:?}");
+    press(cx, "escape")?;
+    anyhow::ensure!(app.update(cx, |app, _| app.dialog.is_none())?, "Esc 没关掉编辑框");
+
+    menu(app, cx, &owner, "down down down enter").await?;
+    let all = names(cx)?;
+    anyhow::ensure!(all.ends_with(&["菜单甲".into(), "菜单甲 副本".into()]), "复制得不对：{all:?}");
+    let copy = app.update(cx, |app, _| app.hosts.hosts().last().unwrap().clone())?;
+
+    // 按上键会绕到最后一项“删除”；先反悔一次，再真删。
+    menu(app, cx, &owner, "up enter").await?;
+    anyhow::ensure!(asking(cx)?, "删除前没有问");
+    press(cx, "escape")?;
+    anyhow::ensure!(!asking(cx)? && names(cx)?.contains(&"菜单甲".into()), "取消以后不该删");
+    menu(app, cx, &owner, "up enter").await?;
+    app.update_in(cx, |app, window, cx| app.delete(window, cx))?;
+    pause(cx, 500).await;
+    anyhow::ensure!(!names(cx)?.contains(&"菜单甲".into()), "没有删掉");
+    anyhow::ensure!(stored(cx, &slot).await?.is_some(), "副本还用着这个密码，不该删");
+    menu(app, cx, &Owner::Host(copy.id), "up enter").await?;
+    app.update_in(cx, |app, window, cx| app.delete(window, cx))?;
+    let mut left = true;
+    for _ in 0..50 {
+        left = stored(cx, &slot).await?.is_some();
+        if !left {
+            break;
+        }
+        pause(cx, 100).await;
+    }
+    anyhow::ensure!(!left, "主机都删了，密码还留在钥匙串里");
+    pass("host-menu", "编辑、复制、删除都对；最后一台删掉后，钥匙串里的密码也没了");
+
+    let two = Host { id: 0, name: "菜单乙".into(), group: "菜单组".into(), ..host.clone() };
+    let two = app.update(cx, |app, _| app.hosts.put(two))??;
+    app.update_in(cx, |app, window, cx| {
+        app.fold("菜单组", cx);
+        app.filter(Filter::Group("菜单组".into()), window, cx);
+    })?;
+    menu(app, cx, &Owner::Group("菜单组".into()), "down enter").await?;
+    type_line(cx, "group-2")?;
+    app.update(cx, |app, _| {
+        anyhow::ensure!(app.dialog.is_none(), "改名的弹窗没关");
+        anyhow::ensure!(app.hosts.get(two.id).unwrap().group == "group-2", "主机没跟着改");
+        anyhow::ensure!(app.filter == Filter::Group("group-2".into()), "正在看的分组没跟着改");
+        anyhow::ensure!(app.unfolded.contains("group-2"), "展开的分组改名后收起来了");
+        anyhow::Ok(())
+    })??;
+    menu(app, cx, &Owner::Group("group-2".into()), "up enter").await?;
+    anyhow::ensure!(asking(cx)?, "删除分组前没有问");
+    app.update_in(cx, |app, window, cx| {
+        app.delete(window, cx);
+        anyhow::ensure!(app.hosts.get(two.id).unwrap().group == DEFAULT_GROUP, "主机没回默认分组");
+        anyhow::ensure!(app.filter == Filter::All, "分组没了，还停在那个分组");
+        app.open_menu(Owner::Group(DEFAULT_GROUP.into()), At::Pointer(point(px(9.), px(9.))), window, cx);
+        anyhow::ensure!(app.menu.is_none(), "默认分组不该有菜单");
+        app.hosts.remove(two.id)
+    })??;
+
+    // 左栏里点一台连着的主机，是切过去，不是再开一个
+    let count = app.update(cx, |app, _| app.sessions.len())?;
+    app.update_in(cx, |app, window, cx| {
+        app.visit(host, window, cx);
+        anyhow::ensure!(app.active.is_some() && app.sessions.len() == count, "没有切到已经连着的那个");
+        Ok(())
+    })??;
+    pass("group-menu", "改名、删除都对，主机一台没丢；左栏点已连接的主机会切过去");
+    Ok(())
 }
 
 fn connect(app: &App_, cx: &mut Cx, host: &Host, password: &str) -> anyhow::Result<usize> {
@@ -398,7 +511,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     pass("test-connection", "对的能过，错的会说，都没有存下来");
 
     // 分组和最近连接
-    app.update_in(cx, |app, window, cx| app.ask_group(window, cx))?;
+    app.update_in(cx, |app, window, cx| app.ask_group(None, window, cx))?;
     let input = app.update(cx, |app, _| match &app.dialog {
         Some(Dialog::Group(ask)) => ask.name.clone(),
         _ => unreachable!(),
@@ -415,6 +528,8 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         Ok(())
     })??;
     pass("groups", "新建分组、按分组筛选、最近连接都对");
+    menus(&app, cx, &host, password).await?;
+    app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
     // 调字号：格子变了，服务器也要知道
     let normal = view.read_with(cx, |view, _| view.size());
@@ -439,7 +554,11 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
 
     // 5. 窗口大小同步给服务器
     cx.update(|window, _| window.resize(size(px(1040.), px(700.))))?;
-    pause(cx, 700).await;
+    wait(cx, "终端跟着窗口变小", 10, |cx| {
+        view.read_with(cx, |view, _| view.size().cols < normal.cols).then_some(())
+    })
+    .await?;
+    pause(cx, 500).await;
     let fit = view.read_with(cx, |view, _| view.size());
     type_line(cx, "stty size")?;
     let expect = format!("{} {}", fit.rows, fit.cols);
@@ -448,7 +567,10 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     })
     .await?;
     cx.update(|window, _| window.resize(size(px(1180.), px(761.))))?;
-    pause(cx, 500).await;
+    wait(cx, "终端变回原来的大小", 10, |cx| {
+        view.read_with(cx, |view, _| view.size() == normal).then_some(())
+    })
+    .await?;
     pass("resize", format!("服务器看到的是 {expect}（行 列）"));
 
     // 6. 输入法
@@ -493,6 +615,25 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     view.update(cx, |view, cx| view.find("no-such-text", cx));
     anyhow::ensure!(view.read_with(cx, |view, _| view.found()) == (0, 0), "找到了不存在的东西");
     pass("find", format!("一万行里找一次用了 {} 毫秒", took.as_millis()));
+
+    // 查找条：快捷键打开，边打边找，回车往上、Shift+回车往下，Esc 关掉后接着打命令
+    let bar = |cx: &mut Cx| app.update(cx, |app, _| app.session(id).unwrap().find.is_some());
+    let found = |cx: &mut Cx| view.read_with(cx, |view, _| view.found());
+    press(cx, if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-shift-f" })?;
+    anyhow::ensure!(bar(cx)?, "快捷键没打开查找条");
+    pause(cx, 300).await;
+    type_text(cx, "9876")?;
+    anyhow::ensure!(found(cx) == (11, 11), "边打边找不对：{:?}", found(cx));
+    press(cx, "enter")?;
+    anyhow::ensure!(found(cx) == (10, 11), "回车没有往上找：{:?}", found(cx));
+    press(cx, "shift-enter shift-enter")?;
+    anyhow::ensure!(found(cx) == (1, 11), "Shift+回车没有往下找：{:?}", found(cx));
+    press(cx, "escape")?;
+    anyhow::ensure!(!bar(cx)? && found(cx) == (0, 0), "Esc 没有关掉查找条");
+    pause(cx, 300).await;
+    type_line(cx, "echo after-$((3+4))")?;
+    wait(cx, "关掉查找条后打的命令", 10, |_| (count(&shared, "after-7") > 0).then_some(())).await?;
+    pass("find-bar", "打开、边打边找、上下跳、关掉后接着打字都对");
 
     // 开着查找时刷屏，界面也不能卡
     view.update(cx, |view, cx| view.find("y", cx));
@@ -590,13 +731,29 @@ async fn show(
     })??;
     let to = match hold {
         "recent" => Filter::Recent,
-        "group" => Filter::Group("生产环境".into()),
+        "group" | "delete-group" => Filter::Group("生产环境".into()),
         _ => Filter::All,
     };
     if hold != "find" {
         app.update_in(cx, |app, window, cx| app.filter(to, window, cx))?;
     }
+    let menu_at = At::Pointer(point(px(560.), px(360.)));
+    app.update(cx, |app, cx| app.fold("生产环境", cx))?;
     match hold {
+        "host-menu" => app.update_in(cx, |app, window, cx| {
+            app.open_menu(Owner::Host(host.id), menu_at, window, cx)
+        })?,
+        "group-menu" => app.update_in(cx, |app, window, cx| {
+            let at = At::Button(point(px(162.), px(272.)));
+            app.open_menu(Owner::Group("生产环境".into()), at, window, cx)
+        })?,
+        "delete-host" => {
+            let host = Host { addr: "192.0.2.40".into(), name: "测试机".into(), ..host.clone() };
+            app.update_in(cx, |app, window, cx| app.ask_delete(Doomed::Host(host), window, cx))?
+        }
+        "delete-group" => app.update_in(cx, |app, window, cx| {
+            app.ask_delete(Doomed::Group("生产环境".into()), window, cx)
+        })?,
         "form" => app.update_in(cx, |app, window, cx| app.open_form(None, window, cx))?,
         "form-key" | "form-test" => {
             fill_form(app, cx, host.port, password)?;
@@ -622,7 +779,11 @@ async fn show(
             pause(cx, 500).await;
             type_line(cx, "ls -la --color=always /etc | head -24")?;
             pause(cx, 500).await;
-            view.update(cx, |view, cx| view.find("root", cx));
+            app.update_in(cx, |app, window, cx| app.open_find(window, cx))?;
+            pause(cx, 300).await;
+            type_text(cx, "root")?;
+            press(cx, "enter enter enter")?;
+            anyhow::ensure!(view.read_with(cx, |view, _| view.found()).1 > 0, "没找到东西");
         }
         _ => {}
     }
