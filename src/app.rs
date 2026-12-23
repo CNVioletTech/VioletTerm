@@ -1,7 +1,7 @@
 //! 主窗口的状态。动作在 connect（连接）和 form（填表）里，
 //! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里；
 //! menu 是“⋯”和右键菜单，find 是终端的查找条，files 和 file_dialogs 是文件管理，
-//! 动作和画面都在自己文件里。
+//! monitor 是监控，shortcuts 是快捷命令，动作和画面都在自己文件里。
 
 mod connect;
 mod dialogs;
@@ -11,30 +11,34 @@ mod find;
 mod form;
 mod home;
 mod menu;
+mod monitor;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 mod session;
+mod shortcuts;
 
 use crate::{
     ssh::{self, Command, Event, Failure, PendingKey, Target},
-    store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Settings},
+    store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Settings, ShortcutStore},
     term::{Shared, TermSize},
     term_view::{FontSize, TerminalView},
     ui::*,
 };
 use connect::AskSecret;
 use file_dialogs::FileDialog;
-use files::Files;
+use files::{Files, Leftovers};
 use find::FindBar;
 use form::{AskGroup, Form};
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
 use menu::{At, Doomed, OpenMenu, Owner};
+use monitor::Monitor;
+use shortcuts::AskShortcut;
 use gpui::{
     App, Context, DismissEvent, Entity, FocusHandle, Focusable as _, KeyBinding, SharedString,
     Subscription, Task, Window, actions, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
 actions!(
@@ -83,6 +87,7 @@ enum Status {
 enum Tab {
     Terminal,
     Files,
+    Monitor,
 }
 
 struct Session {
@@ -97,8 +102,17 @@ struct Session {
     find: Option<FindBar>,
     tab: Tab,
     files: Entity<Files>,
+    monitor: Entity<Monitor>,
     _wishes: Subscription,
     _events: Task<()>,
+}
+
+impl Session {
+    /// 断开了：文件和监控都放手，连接才真的关掉。
+    fn let_go(&self, cx: &mut App) {
+        self.files.update(cx, |files, cx| files.disconnected(cx));
+        self.monitor.update(cx, |monitor, _| monitor.disconnected());
+    }
 }
 
 impl Drop for Session {
@@ -113,6 +127,9 @@ enum Dialog {
     Group(AskGroup),
     Delete(Doomed),
     File(FileDialog),
+    Shortcut(AskShortcut),
+    /// 关这个标签，可是还有东西在传。
+    Close(usize),
 }
 
 /// 首页列表里看哪些主机。
@@ -127,6 +144,9 @@ pub struct AppView {
     focus: FocusHandle,
     hosts: HostStore,
     known: KnownHosts,
+    shortcuts: ShortcutStore,
+    /// 每台服务器上没来得及收拾的，按地址、端口、用户名分开。
+    leftovers: HashMap<(String, u16, String), Leftovers>,
     /// 启动时读不出主机列表的原因。这时不允许保存，免得盖掉原文件。
     broken: Option<SharedString>,
     sessions: Vec<Session>,
@@ -170,6 +190,8 @@ impl AppView {
             focus,
             hosts,
             known: KnownHosts::open(&dir),
+            shortcuts: ShortcutStore::open(&dir),
+            leftovers: HashMap::new(),
             broken,
             sessions: Vec::new(),
             active: None,
@@ -214,6 +236,8 @@ impl AppView {
                 let to = match session.tab {
                     Tab::Terminal => session.view.focus_handle(cx),
                     Tab::Files => session.files.read(cx).focus_handle(),
+                    // 监控页没有要打字的地方。
+                    Tab::Monitor => self.focus.clone(),
                 };
                 window.focus(&to, cx);
             }
@@ -222,14 +246,16 @@ impl AppView {
         cx.notify();
     }
 
-    /// 在终端和文件管理之间切换。
+    /// 在终端、文件管理和监控之间切换。
     fn switch(&mut self, id: usize, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(id) else {
             return;
         };
         session.tab = tab;
-        if tab == Tab::Files {
-            session.files.clone().update(cx, |files, cx| files.shown(window, cx));
+        match tab {
+            Tab::Terminal => {}
+            Tab::Files => session.files.clone().update(cx, |files, cx| files.shown(window, cx)),
+            Tab::Monitor => session.monitor.clone().update(cx, |monitor, cx| monitor.shown(cx)),
         }
         self.show(Some(id), window, cx);
     }
@@ -293,11 +319,32 @@ impl AppView {
         self.show(None, window, cx);
     }
 
+    /// 点了标签上的叉：还有东西在传就先问一句。
+    fn ask_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        if session.files.read(cx).unfinished() == 0 {
+            return self.close_session(id, window, cx);
+        }
+        self.dialog = Some(Dialog::Close(id));
+        window.focus(&self.dialog_focus, cx);
+        cx.notify();
+    }
+
+    fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::Close(id)) = self.dialog.take() {
+            self.show(self.active, window, cx);
+            self.close_session(id, window, cx);
+        }
+    }
+
     fn close_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
-        self.sessions.remove(index);
+        // 正在传的马上停下，半截文件在后台删掉，不等别处松手。
+        self.sessions.remove(index).let_go(cx);
         if self.active == Some(id) {
             let next = self.sessions.get(index).or(self.sessions.last()).map(|s| s.id);
             self.show(next, window, cx);
@@ -381,7 +428,7 @@ impl AppView {
                                     .child(icon("x", 13., TEXT_3))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.close_session(id, window, cx);
+                                        this.ask_close(id, window, cx);
                                     })),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {

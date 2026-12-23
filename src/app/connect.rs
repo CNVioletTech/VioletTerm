@@ -180,16 +180,16 @@ impl AppView {
                 // 改过地址或用户名的就是另一台了，不能把没传完的接着往那边传。
                 let was = (&s.host.addr, s.host.port, &s.host.user);
                 if was == (&host.addr, host.port, &host.user) {
-                    if let Some((other, _)) = before.replace((s.files.clone(), s.tab)) {
-                        s.files.update(cx, |files, cx| files.inherit(&other, cx));
-                    }
+                    before = Some((s.files.clone(), s.tab));
                 }
             }
             keep
         });
         let (files, tab) = before.unwrap_or_else(|| {
             let name = host.name.clone().into();
-            (cx.new(|cx| Files::new(name, window, cx)), Tab::Terminal)
+            let server = (host.addr.clone(), host.port, host.user.clone());
+            let left = self.leftovers.entry(server).or_default().clone();
+            (cx.new(|cx| Files::new(name, left, window, cx)), Tab::Terminal)
         });
         files.update(cx, |files, _| files.title = host.name.clone().into());
         let _wishes = cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
@@ -197,6 +197,9 @@ impl AppView {
         });
         // 有同名文件要问时，弹窗画在整个窗口上。
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        let monitor = cx.new(|_| Monitor::new());
+        // 读不到时的说明画在会话页上。
+        cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
         let id = self.next_id;
         self.next_id += 1;
 
@@ -240,6 +243,7 @@ impl AppView {
             find: None,
             tab,
             files,
+            monitor,
             _wishes,
             _events,
         });
@@ -256,6 +260,7 @@ impl AppView {
             Event::Connected(link) => {
                 session.status = Status::Connected;
                 let (files, tab) = (session.files.clone(), session.tab);
+                let monitor = session.monitor.clone();
                 let slot = Slot::of(&session.host);
                 let host = session.host.id;
                 if let Some(secret) = session.keep.take() {
@@ -266,6 +271,12 @@ impl AppView {
                     // “最近连接”没记上不值得打断用户。
                     let _ = self.hosts.touch(host, now.map_or(0, |now| now.as_secs()));
                 }
+                monitor.update(cx, |monitor, cx| {
+                    monitor.connected(link.clone());
+                    if tab == Tab::Monitor {
+                        monitor.shown(cx);
+                    }
+                });
                 files.update(cx, |files, cx| {
                     files.connected(link, cx);
                     if tab == Tab::Files {
@@ -278,7 +289,7 @@ impl AppView {
             }
             Event::Closed => {
                 session.status = Status::Closed;
-                session.files.clone().update(cx, |files, cx| files.disconnected(cx));
+                session.let_go(cx);
             }
             Event::Failed(why) => {
                 let ask = front && matches!(why, Failure::Passphrase { .. });
@@ -286,7 +297,7 @@ impl AppView {
                 session.pending_key = None;
                 session.keep = None;
                 session.status = Status::Failed(why);
-                session.files.clone().update(cx, |files, cx| files.disconnected(cx));
+                session.let_go(cx);
                 if ask {
                     self.ask_secret(host, window, cx);
                 }

@@ -8,8 +8,13 @@
 //!                           form-key、form-test、secret、find、host-menu、group-menu、
 //!                           delete-host、delete-group；文件管理的 files、files-menu、
 //!                           files-delete、files-same、files-name、files-empty。
-//!                           还有两个不停下来的：filing 只跑文件管理那几项，big 只传 1 GB
+//!                           监控的 monitor（真读 5 分钟）、monitor-demo、monitor-odd、
+//!                           monitor-mute、monitor-stale、monitor-closed；快捷命令的 shortcut、shortcut-menu、
+//!                           shortcut-list、shortcut-delete；关标签的 close-busy。
+//!                           还有三个不停下来的：filing 只跑文件管理那几项，big 只传 1 GB，
+//!                           daily 只跑监控、快捷命令和关标签
 
+mod daily;
 mod filing;
 
 use super::{form::TestState, *};
@@ -686,8 +691,9 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     close(&app, cx, blocked)?;
     app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
-    // 文件管理。1 GB 的单独跑
+    // 监控、快捷命令、关标签，再到文件管理。1 GB 的单独跑
     if hold.is_empty() {
+        daily::check(&app, cx, id, &host, password).await?;
         return filing::check(&app, cx, id, &host, password).await;
     }
 
@@ -720,6 +726,10 @@ async fn show(
         "idle" => return Ok(()),
         "filing" => return filing::check(app, cx, id, host, password).await,
         "big" => return filing::big(app, cx, id).await,
+        "daily" => return daily::check(app, cx, id, host, password).await,
+        _ if ["monitor", "shortcut", "close"].iter().any(|start| hold.starts_with(start)) => {
+            return daily::pose(app, cx, id, hold, host, password).await;
+        }
         _ if hold.starts_with("files") => return filing::pose(app, cx, id, hold).await,
         _ => {}
     }

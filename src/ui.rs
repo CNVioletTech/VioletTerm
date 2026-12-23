@@ -20,6 +20,20 @@ pub const GREEN: u32 = 0x12a873;
 /// 绿色的字。圆点和图标用上面那个亮一点的。
 pub const GREEN_TEXT: u32 = 0x107b57;
 pub const RED: u32 = 0xc92a42;
+/// 提醒用的黄色：条子，和上面的字。
+pub const WARN: u32 = 0xe0a020;
+pub const WARN_TEXT: u32 = 0x8a5b00;
+
+/// 监控的曲线、格子线和磁盘条的底。
+pub const CHART_CPU: u32 = 0x2f74f6;
+pub const CHART_MEMORY: u32 = 0x12a873;
+pub const CHART_IN: u32 = 0x7a54ea;
+pub const CHART_OUT: u32 = 0xd9760b;
+pub const CHART_GRID: u32 = 0xe8eef8;
+pub const CHART_TRACK: u32 = 0xdfeaff;
+
+/// 命令、路径这些要一个字一个字对得上的，用等宽字体。
+pub const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
 
 gpui_kit_assets::icon_assets!(
     Icons,
@@ -30,7 +44,7 @@ gpui_kit_assets::icon_assets!(
         Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus, ChevronUp, RefreshCw,
         CircleCheck, Pencil, CopyPlus, Trash, FolderX, ArrowUp, ArrowDown, ArrowUpDown, RotateCw,
         Download, File, FileText, FileCode, FileArchive, FileImage, FileSymlink, FolderSymlink,
-        Files
+        Files, Cpu, MemoryStick, Network, MonitorOff
     ]
 );
 

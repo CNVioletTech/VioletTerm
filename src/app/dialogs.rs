@@ -49,6 +49,8 @@ impl AppView {
             Dialog::Group(ask) => self.group_dialog(ask, cx),
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
+            Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
+            Dialog::Close(id) => self.busy_dialog(*id, cx),
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
@@ -352,6 +354,10 @@ impl AppView {
                 let head = format!("删除分组「{name}」？");
                 ("folder-x", head, copy::DELETE_GROUP, names.join("、"))
             }
+            Doomed::Shortcut(shortcut) => {
+                let head = format!("删除「{}」？", shortcut.label());
+                ("trash", head, copy::DELETE_SHORTCUT, shortcut.line())
+            }
         };
         dialog(440.)
             .p(px(24.))
@@ -375,6 +381,32 @@ impl AppView {
                 )
             })
             .child(self.answers(button("go", "删除").danger(), cx, Self::delete).mt(px(2.)))
+    }
+
+    /// 关标签时还有东西在传。弹窗开着的时候数目会跟着变，可能刚好都结束了，
+    /// 也许传完了，也许没传成，所以标题不说“传完了”。
+    fn busy_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
+        let left = self.session(id).map_or(0, |session| session.files.read(cx).unfinished());
+        let head = match left {
+            0 => copy::CLOSE_OVER_TITLE.to_string(),
+            left => copy::CLOSE_BUSY_TITLE.replace("{n}", &left.to_string()),
+        };
+        let close = button("go", "关掉标签");
+        dialog(440.)
+            .p(px(24.))
+            .gap(px(14.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(icon("arrow-up-down", 20., PRIMARY))
+                    .child(title(head).flex_1().min_w_0()),
+            )
+            .when(left > 0, |this| this.child(text(copy::CLOSE_BUSY_BODY, 13., TEXT_2)))
+            .child(self.answers(
+                if left > 0 { close.danger() } else { close.primary() },
+                cx,
+                Self::close_anyway,
+            ))
     }
 
     pub(super) fn key_dialog(

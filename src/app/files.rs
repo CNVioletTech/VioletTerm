@@ -19,7 +19,7 @@ use gpui_component::{
     scroll::Scrollbar,
     spinner::Spinner,
 };
-use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
+use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, time::Instant};
 use tokio::sync::Semaphore;
 
 /// 同时传几个，其余排队。
@@ -145,6 +145,10 @@ pub(super) struct Asked {
     pub question: Question,
 }
 
+/// 没来得及收拾、留在某一台服务器上的。那台的标签共用一份，标签关了也还记着，
+/// 下次连上就收拾。
+pub(super) type Leftovers = Rc<RefCell<Vec<Leftover>>>;
+
 pub(super) struct Files {
     focus: FocusHandle,
     /// 服务器那一栏的标题。
@@ -164,14 +168,26 @@ pub(super) struct Files {
     next_question: usize,
     /// “后面都这样处理”勾在了哪个询问上。
     pub same_for_all: Option<usize>,
-    /// 断线时没来得及收拾、留在服务器上的，重新连上就收拾。
-    left: Vec<Leftover>,
+    left: Leftovers,
     ticking: bool,
     list: UniformListScrollHandle,
     _questions: Task<()>,
 }
 
 impl EventEmitter<Wish> for Files {}
+
+/// 有东西留在服务器上时，跟用户怎么说。
+fn left_note(left: &[Leftover]) -> Option<String> {
+    let old = left.iter().find_map(|left| match left {
+        Leftover::Old { aside, .. } => {
+            let name = Place::Remote(aside.clone()).shown();
+            let name = name.rsplit('/').next().unwrap_or_default().to_string();
+            Some(copy::TRANSFER_ASIDE.replace("{name}", &name))
+        }
+        Leftover::Part(_) => None,
+    });
+    old.or_else(|| (!left.is_empty()).then(|| copy::TRANSFER_LEFT.into()))
+}
 
 /// 出错原因换成人话。reading 表示是在读那边的东西，不是写。
 pub(super) fn explain(why: &Trouble, reading: bool) -> String {
@@ -225,7 +241,7 @@ fn in_unit(bytes: u64, unit: usize) -> String {
 }
 
 /// 传了多少，用总大小的单位：`22.8 / 48.6 MB`。
-fn amount(done: u64, total: u64) -> String {
+pub(super) fn amount(done: u64, total: u64) -> String {
     let unit = unit_of(total);
     format!("{} / {} {}", in_unit(done.min(total), unit), in_unit(total, unit), UNITS[unit])
 }
@@ -362,7 +378,12 @@ impl Pane {
 }
 
 impl Files {
-    pub fn new(title: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        title: SharedString,
+        left: Leftovers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (ask, mut asked) = ui_mpsc::unbounded();
         let _questions = cx.spawn(async move |this, cx| {
             while let Some((row, question)) = asked.next().await {
@@ -385,7 +406,7 @@ impl Files {
             questions: VecDeque::new(),
             next_question: 0,
             same_for_all: None,
-            left: Vec::new(),
+            left,
             ticking: false,
             list: UniformListScrollHandle::new(),
             _questions,
@@ -408,22 +429,17 @@ impl Files {
         &mut self.panes[side as usize]
     }
 
-    /// 同一台服务器另一个断掉的标签，把它没收拾完的接过来。
-    pub fn inherit(&mut self, other: &Entity<Files>, cx: &mut Context<Self>) {
-        self.left.extend(other.update(cx, |other, _| std::mem::take(&mut other.left)));
-    }
-
     pub fn connected(&mut self, link: Arc<Link>, cx: &mut Context<Self>) {
         self.browse = Some(Lane::new(link.clone()));
         let moving = Lane::new(link);
-        let left = std::mem::take(&mut self.left);
+        let left = self.left.take();
         if !left.is_empty() {
-            let moving = moving.clone();
+            let (moving, store) = (moving.clone(), self.left.clone());
             let sweeping = files::background(async move { Ok(moving.sweep(left).await) });
-            cx.spawn(async move |this, cx| {
+            cx.spawn(async move |_, _| {
                 // 没收拾成的留着，下次连上再试。
                 if let Ok(still) = sweeping.await {
-                    let _ = this.update(cx, |this, _| this.left.extend(still));
+                    store.borrow_mut().extend(still);
                 }
             })
             .detach();
@@ -604,6 +620,11 @@ impl Files {
         cx.notify();
     }
 
+    /// 还有几项在传或者在排队。
+    pub fn unfinished(&self) -> usize {
+        self.rows.iter().filter(|row| row.is_active()).count()
+    }
+
     pub fn can_send(&self, side: Side) -> bool {
         let other = if side == Side::Local { Side::Remote } else { Side::Local };
         let (from, to) = (self.pane(side), self.pane(other));
@@ -666,10 +687,15 @@ impl Files {
             claimed: row.claimed.clone(),
             ask: self.ask.clone(),
         });
+        let store = self.left.clone();
         cx.spawn_in(window, async move |this, cx| {
             let end = end.await.unwrap_or(Err(Trouble::Lost));
+            // 标签可能已经关了，也要先记下来。
+            let left = meter.take_left();
+            let note = left_note(&left);
+            store.borrow_mut().extend(left);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finished(id, to, end, meter.take_left(), window, cx)
+                this.finished(id, to, end, note, window, cx)
             });
         })
         .detach();
@@ -682,21 +708,12 @@ impl Files {
         id: usize,
         to: Place,
         end: Result<Report, Trouble>,
-        left: Vec<Leftover>,
+        note: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lost = self.moving.is_none();
         self.questions.retain(|asked| asked.row != id);
-        let old = left.iter().find_map(|left| match left {
-            Leftover::Old { aside, .. } => {
-                let name = Place::Remote(aside.clone()).shown();
-                let name = name.rsplit('/').next().unwrap_or_default().to_string();
-                Some(copy::TRANSFER_ASIDE.replace("{name}", &name))
-            }
-            Leftover::Part(_) => None,
-        });
-        let note = old.or_else(|| (!left.is_empty()).then(|| copy::TRANSFER_LEFT.into()));
         // 提问时没断，回答前断了的，也算断线。
         if let Some(index) = self.find(id) {
             self.rows[index].state = match end {
@@ -707,7 +724,6 @@ impl Files {
                 }
             };
         }
-        self.left.extend(left);
         // 目标文件夹正开着就重新列一次。很多个一起传完时，合成一次。
         let pane = self.pane_mut(to.side());
         pane.stale |= pane.at == to;
@@ -1280,7 +1296,6 @@ impl Files {
     }
 }
 
-const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
 
 /// 三列：名字占剩下的，大小和时间定宽。
 fn columns(name: impl IntoElement, size: impl IntoElement, time: impl IntoElement) -> Div {

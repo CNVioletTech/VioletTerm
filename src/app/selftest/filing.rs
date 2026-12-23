@@ -23,15 +23,15 @@ use std::{
 
 const MB: u64 = 1024 * 1024;
 
-struct Desk {
+pub struct Desk {
     app: App_,
     id: usize,
-    files: Entity<Files>,
+    pub files: Entity<Files>,
     /// 本地放测试文件的地方。
     room: PathBuf,
 }
 
-fn local(path: impl Into<PathBuf>) -> Place {
+pub fn local(path: impl Into<PathBuf>) -> Place {
     Place::Local(path.into())
 }
 
@@ -85,7 +85,7 @@ fn tree(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
 }
 
 /// 真的鼠标事件，和人点的走一样的路。
-fn mouse(
+pub fn mouse(
     cx: &mut Cx,
     position: Point<Pixels>,
     button: MouseButton,
@@ -110,7 +110,7 @@ fn mouse(
 }
 
 impl Desk {
-    async fn open(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<Self> {
+    pub async fn open(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<Self> {
         let room = store::data_dir().join("files");
         fs::create_dir_all(&room)?;
         let files = app.update(cx, |app, _| app.session(id).unwrap().files.clone())?;
@@ -170,7 +170,7 @@ impl Desk {
         self.files.read_with(cx, |files, _| files.pane(side).trouble.clone())
     }
 
-    async fn go(&self, cx: &mut Cx, side: Side, to: Place) -> anyhow::Result<()> {
+    pub async fn go(&self, cx: &mut Cx, side: Side, to: Place) -> anyhow::Result<()> {
         self.files.update_in(cx, |files, window, cx| files.go(side, to, window, cx))?;
         self.settle(cx).await
     }
@@ -202,7 +202,7 @@ impl Desk {
         Ok(at)
     }
 
-    fn click(&self, cx: &mut Cx, side: Side, name: &str, keys: Modifiers) -> anyhow::Result<()> {
+    pub fn click(&self, cx: &mut Cx, side: Side, name: &str, keys: Modifiers) -> anyhow::Result<()> {
         let at = self.spot(cx, side, name)?;
         mouse(cx, at, MouseButton::Left, 1, keys)
     }
@@ -215,7 +215,7 @@ impl Desk {
     }
 
     /// 点列表下面的“上传”或“下载”。
-    async fn send(&self, cx: &mut Cx, side: Side) -> anyhow::Result<()> {
+    pub async fn send(&self, cx: &mut Cx, side: Side) -> anyhow::Result<()> {
         let rows = |cx: &mut Cx| self.files.read_with(cx, |files, _| files.rows.len());
         let before = rows(cx);
         // 电脑忙的时候，按钮要过一会儿才画成能点的。
@@ -332,7 +332,7 @@ impl Desk {
     }
 
     /// 在服务器上建一个这次运行专用的文件夹，走进去。上次剩下的东西碍不着这次。
-    async fn own_folder(&self, cx: &mut Cx) -> anyhow::Result<Place> {
+    pub async fn own_folder(&self, cx: &mut Cx) -> anyhow::Result<Place> {
         let run = run_folder();
         self.command(cx, &format!("mkdir ~/{run}; cd ~/{run}")).await?;
         let own = Place::Remote(format!("/home/tester/{run}").as_str().into());

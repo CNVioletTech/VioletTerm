@@ -216,6 +216,110 @@ impl HostStore {
     }
 }
 
+/// 一条快捷命令。不加密，弹窗里说清楚了别写密码。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcut {
+    /// 保存时由 ShortcutStore 编号，0 表示还没保存过。
+    pub id: u64,
+    /// 可以空着，那就显示命令本身。
+    pub name: String,
+    pub command: String,
+}
+
+impl Shortcut {
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() { &self.command } else { &self.name }
+    }
+
+    /// 填进终端的样子。文件可能被人手改过，换行一定要去掉，不然填进去就等于按了回车。
+    pub fn line(&self) -> String {
+        self.command.replace(char::is_control, " ")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Shortcuts {
+    next_id: u64,
+    list: Vec<Shortcut>,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        let list = ["df -h", "free -h", "uptime", "ls -lah"].into_iter().zip(1..);
+        let list = list.map(|(command, id)| Shortcut { id, name: String::new(), command: command.into() });
+        Self { next_id: 4, list: list.collect() }
+    }
+}
+
+/// 快捷命令，所有主机共用。每次改动都先写进文件，写成了才算数。
+pub struct ShortcutStore {
+    path: PathBuf,
+    saved: Shortcuts,
+    /// 读不出来的原因。这时先用自带的几条，但不许保存，免得盖掉原文件。
+    broken: Option<String>,
+}
+
+impl ShortcutStore {
+    pub fn open(dir: &Path) -> Self {
+        let path = dir.join("shortcuts.json");
+        let (saved, broken) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Shortcuts>(&bytes) {
+                Ok(mut saved) => {
+                    // 编号只在软件开着时有用，每次重新编：文件可能被人手改过，
+                    // 编号重了的话，点这条会填出那条，删一条会少两条。
+                    for (shortcut, id) in saved.list.iter_mut().zip(1..) {
+                        shortcut.id = id;
+                    }
+                    saved.next_id = saved.list.len() as u64;
+                    (saved, None)
+                }
+                Err(err) => (Shortcuts::default(), Some(format!("快捷命令的文件读不懂：{err}"))),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Shortcuts::default(), None),
+            Err(err) => (Shortcuts::default(), Some(err.to_string())),
+        };
+        Self { path, saved, broken }
+    }
+
+    pub fn list(&self) -> &[Shortcut] {
+        &self.saved.list
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Shortcut> {
+        self.saved.list.iter().find(|shortcut| shortcut.id == id)
+    }
+
+    fn change(&mut self, edit: impl FnOnce(&mut Shortcuts)) -> Result<()> {
+        if let Some(why) = &self.broken {
+            anyhow::bail!("{why}");
+        }
+        let mut next = self.saved.clone();
+        edit(&mut next);
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.saved = next;
+        Ok(())
+    }
+
+    /// 新的（编号 0）加到最后，老的原地替换。
+    pub fn put(&mut self, mut shortcut: Shortcut) -> Result<()> {
+        self.change(|saved| {
+            match saved.list.iter_mut().find(|old| old.id == shortcut.id) {
+                Some(old) => *old = shortcut,
+                None => {
+                    saved.next_id += 1;
+                    shortcut.id = saved.next_id;
+                    saved.list.push(shortcut);
+                }
+            }
+        })
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<()> {
+        self.change(|saved| saved.list.retain(|shortcut| shortcut.id != id))
+    }
+}
+
 /// 用户自己调的东西。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -443,5 +547,43 @@ mod tests {
         assert!(store.put(host("甲", DEFAULT_GROUP)).is_err());
         assert!(store.hosts().is_empty());
         fs::remove_file(dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_are_kept_and_never_run_themselves() {
+        let dir = temp("shortcuts");
+        let mut store = ShortcutStore::open(&dir);
+        assert_eq!(store.list().len(), 4);
+        store.remove(2).unwrap();
+        store.put(Shortcut { id: 0, name: "看日志".into(), command: "tail -f a.log".into() }).unwrap();
+        store.put(Shortcut { id: 1, name: String::new(), command: "df -h /".into() }).unwrap();
+
+        let mut store = ShortcutStore::open(&dir);
+        let labels: Vec<_> = store.list().iter().map(|one| (one.id, one.label())).collect();
+        assert_eq!(labels, [(1, "df -h /"), (2, "uptime"), (3, "ls -lah"), (4, "看日志")]);
+        // 全删光也算数，下次打开不会又冒出来。
+        (1..=4).for_each(|id| store.remove(id).unwrap());
+        assert!(ShortcutStore::open(&dir).list().is_empty());
+
+        // 手改过，编号重了、是 0、没写：一条不少，也不会点这条填出那条。
+        let edited = r#"{"next_id": 1, "list": [{"id": 1, "command": "a"}, {"id": 1, "command": "b"},
+            {"id": 0, "command": "c"}, {"command": "d"}]}"#;
+        fs::write(dir.join("shortcuts.json"), edited).unwrap();
+        let mut store = ShortcutStore::open(&dir);
+        store.put(Shortcut { command: "e".into(), ..Default::default() }).unwrap();
+        store.remove(2).unwrap();
+        let all: Vec<_> = store.list().iter().map(|one| &store.get(one.id).unwrap().command[..]).collect();
+        assert_eq!(all, ["a", "c", "d", "e"]);
+
+        // 文件坏了：先用自带的，但不能把它盖掉。
+        fs::write(dir.join("shortcuts.json"), "{oops").unwrap();
+        let mut store = ShortcutStore::open(&dir);
+        assert_eq!(store.list().len(), 4);
+        assert!(store.remove(1).is_err() && store.list().len() == 4);
+        assert_eq!(fs::read(dir.join("shortcuts.json")).unwrap(), b"{oops");
+        fs::remove_dir_all(&dir).unwrap();
+
+        let sly = Shortcut { command: "ls\nrm x\r".into(), ..Default::default() };
+        assert_eq!(sly.line(), "ls rm x ");
     }
 }

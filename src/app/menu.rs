@@ -1,7 +1,11 @@
 //! 主机和分组的“⋯”菜单，还有菜单里的复制和删除。编辑和改名的弹窗在 form 里。
 
 use super::*;
-use crate::{files::Side, secret::Slot};
+use crate::{
+    files::Side,
+    secret::Slot,
+    store::Shortcut,
+};
 use files::Wish;
 use gpui::{Anchor, AnyElement, Pixels, Point, WeakEntity, anchored, point};
 use gpui_component::{
@@ -17,6 +21,10 @@ pub(super) enum Owner {
     Group(String),
     /// 文件管理里的一栏，管的是选中的那些。
     Files(Entity<Files>, Side),
+    /// 一条快捷命令。
+    Shortcut(u64),
+    /// 全部快捷命令，点了填进这个会话的终端。
+    Shortcuts(usize),
 }
 
 pub(super) struct OpenMenu {
@@ -32,22 +40,27 @@ pub(super) struct OpenMenu {
 pub(super) enum At {
     Button(Point<Pixels>),
     Pointer(Point<Pixels>),
+    /// 窗口最下面的东西，菜单往上开。
+    Above(Point<Pixels>),
 }
 
 /// 等用户确认要删的东西。
 pub(super) enum Doomed {
     Host(Host),
     Group(String),
+    Shortcut(Shortcut),
 }
 
 fn item(
     app: &WeakEntity<AppView>,
     icon: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     danger: bool,
     go: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
 ) -> PopupMenuItem {
     let app = app.clone();
+    let label: SharedString = label.into();
+    let shown = label.clone();
     PopupMenuItem::element(move |_, _| {
         // 图标不写颜色，跟着这一行的字变。
         row()
@@ -56,7 +69,7 @@ fn item(
             .text_size(px(13.))
             .when(danger, |this| this.text_color(rgb(RED)))
             .child(Icon::empty().path(format!("icons/{icon}.svg")).with_size(px(15.)))
-            .child(label)
+            .child(div().max_w(px(320.)).truncate().child(shown.clone()))
     })
     .accessibility_label(label)
     .on_click(move |_, window, cx| {
@@ -111,6 +124,40 @@ impl AppView {
                         }))
                 })
             }
+            Owner::Shortcut(id) => {
+                let Some(shortcut) = self.shortcuts.get(*id).cloned() else {
+                    return;
+                };
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let doomed = shortcut.clone();
+                    menu.min_w(px(138.))
+                        .item(item(&app, "pencil", "编辑", false, move |this, window, cx| {
+                            this.ask_shortcut(Some(shortcut.clone()), window, cx)
+                        }))
+                        .separator()
+                        .item(item(&app, "trash", "删除", true, move |this, window, cx| {
+                            this.ask_delete(Doomed::Shortcut(doomed.clone()), window, cx)
+                        }))
+                })
+            }
+            Owner::Shortcuts(session) => {
+                let session = *session;
+                let all: Vec<_> =
+                    self.shortcuts.list().iter().map(|one| (one.id, one.label().to_string())).collect();
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let menu = all.into_iter().fold(
+                        menu.min_w(px(190.)).max_h(px(420.)).scrollable(true),
+                        |menu, (id, label)| {
+                            menu.item(item(&app, "terminal", label, false, move |this, window, cx| {
+                                this.fill(session, id, window, cx)
+                            }))
+                        },
+                    );
+                    menu.separator().item(item(&app, "plus", "新建快捷命令", false, |this, window, cx| {
+                        this.ask_shortcut(None, window, cx)
+                    }))
+                })
+            }
             Owner::Files(files, side) => {
                 let side = *side;
                 let state = files.read(cx);
@@ -157,6 +204,7 @@ impl AppView {
         let (at, corner) = match from {
             At::Button(at) => (at + point(px(14.), px(14.)), Anchor::TopRight),
             At::Pointer(at) => (at, Anchor::TopLeft),
+            At::Above(at) => (at, Anchor::BottomLeft),
         };
         self.menu = Some(OpenMenu { owner, at, corner, view, _closed });
         cx.notify();
@@ -213,9 +261,11 @@ impl AppView {
         let done = match &what {
             Doomed::Host(host) => self.hosts.remove(host.id),
             Doomed::Group(name) => self.hosts.remove_group(name),
+            Doomed::Shortcut(shortcut) => self.shortcuts.remove(shortcut.id),
         };
         match (done, what) {
-            (Err(err), _) => self.warn(format!("没删掉：{err}"), window, cx),
+            (Err(err), _) => self.warn(format!("没删掉：{err:#}"), window, cx),
+            (Ok(()), Doomed::Shortcut(_)) => {}
             (Ok(()), Doomed::Host(host)) => {
                 // 主机没了，正在连的那次就算成功也不再存密码。
                 for session in self.sessions.iter_mut().filter(|s| s.host.id == host.id) {

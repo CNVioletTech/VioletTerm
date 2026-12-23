@@ -1,17 +1,16 @@
-//! 会话页：终端和文件管理两个页签、右上角工具、快捷命令和状态栏。
+//! 会话页：终端、文件管理、监控三个页签，右上角工具和状态栏。快捷命令那一排在 shortcuts 里。
 
 use super::*;
+use crate::{copy, monitor::Trouble};
 use gpui::{AnyElement, Div, FontWeight, Stateful};
 use home::soon;
-
-const SHORTCUTS: [&str; 4] = ["df -h", "free -h", "uptime", "ls -lah"];
 
 impl AppView {
     pub(super) fn session_page(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let id = session.id;
         let view = session.view.clone();
         let finding = session.find.is_some();
-        let on_files = session.tab == Tab::Files;
+        let in_terminal = session.tab == Tab::Terminal;
         let tab = |id: &'static str, name: &str, label: &'static str, active: bool| {
             let tone = if active { PRIMARY } else { TEXT_2 };
             row()
@@ -31,16 +30,18 @@ impl AppView {
             .gap(px(6.))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(clickable(tab("t-term", "square-terminal", "终端", !on_files)).on_click(
+            .child(clickable(tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx)),
             ))
-            .child(clickable(tab("t-files", "folder", "文件管理", on_files)).on_click(
+            .child(clickable(tab("t-files", "folder", "文件管理", session.tab == Tab::Files)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Files, window, cx)),
             ))
-            .child(soon(tab("t-monitor", "activity", "监控", false)))
+            .child(clickable(tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor)).on_click(
+                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Monitor, window, cx)),
+            ))
             .child(div().flex_1())
-            // 这几个是终端的工具，看文件时收起来。
-            .when(!on_files, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
+            // 这几个是终端的工具，在别的页签里收起来。
+            .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
             .child(soon(tab("ai", "message-square", "AI 助手", false)))
             .child(clickable(icon_button("full", "maximize", 16.)).on_click(cx.listener(
                 |this, _, _, cx| {
@@ -48,29 +49,6 @@ impl AppView {
                     cx.notify();
                 },
             )));
-
-        let commands = row()
-            .flex_none()
-            .h(px(38.))
-            .px(px(16.))
-            .gap(px(8.))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(text("快捷命令", 12., TEXT_3))
-            .children(SHORTCUTS.iter().enumerate().map(|(index, command)| {
-                let view = view.clone();
-                clickable(row().id(("shortcut", index)).h(px(26.)).px(px(9.)).rounded(px(6.)))
-                    .child(text(*command, 12., TEXT_2).font_family(if cfg!(target_os = "macos") {
-                        "Menlo"
-                    } else {
-                        "Consolas"
-                    }))
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        view.update(cx, |view, cx| view.fill_command(command, cx));
-                        window.focus(&view.focus_handle(cx), cx);
-                    }))
-            }))
-            .child(soon(icon_button("add-command", "plus", 15.)));
 
         let (state, tone, back) = match &session.status {
             Status::Connected => ("已连接", GREEN_TEXT, 0xdff6ec),
@@ -98,7 +76,7 @@ impl AppView {
                     .child(text(state, 11., tone)),
             )
             .child(small(format!("{}@{}:{}", host.user, host.addr, host.port)).flex_1())
-            .when(!on_files, |this| {
+            .when(in_terminal, |this| {
                 this.child(small(format!("{} × {}", size.cols, size.rows)))
                     .child(small("UTF-8".into()))
                     .child(small("xterm-256color".into()))
@@ -112,6 +90,10 @@ impl AppView {
                 .child(view)
                 .children(self.find_bar(session, cx)),
             Tab::Files => body.child(session.files.clone()),
+            Tab::Monitor => match session.monitor.read(cx).trouble() {
+                Some(why) => body.child(self.no_monitor(session, why, cx)),
+                None => body.child(session.monitor.clone()),
+            },
         };
 
         col()
@@ -120,7 +102,7 @@ impl AppView {
             .bg(rgb(0xffffff))
             .child(tools)
             .child(body.children(self.notice(session, cx)))
-            .when(!on_files, |this| this.child(commands))
+            .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
             .child(status)
             .children(session.pending_key.as_ref().map(|pending| {
                 let server = format!("{}:{}", session.host.addr, session.host.port);
@@ -128,6 +110,39 @@ impl AppView {
                     this.answer_key(id, trust, cx)
                 })
             }))
+    }
+
+    /// 看不了监控时的说明。
+    fn no_monitor(&self, session: &Session, why: Trouble, cx: &mut Context<Self>) -> Div {
+        let id = session.id;
+        let (title, detail) = match why {
+            Trouble::NotLinux => (copy::NOT_LINUX_TITLE, copy::NOT_LINUX_BODY),
+            _ => (copy::MONITOR_SILENT_TITLE, copy::MONITOR_SILENT_BODY),
+        };
+        let back = button("back", "回到终端").icon("square-terminal").on_click(cx.listener(
+            move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx),
+        ));
+        let monitor = session.monitor.clone();
+        let again = button("again", "重试").icon("refresh-cw").on_click(move |_, _, cx| {
+            monitor.update(cx, |monitor, cx| monitor.start(cx))
+        });
+        col().size_full().items_center().justify_center().child(
+            col()
+                .w(px(470.))
+                .items_center()
+                .gap(px(8.))
+                .pb(px(30.))
+                .child(icon("monitor-off", 38., 0xa9bfe6))
+                .child(text(title, 16., TEXT).mt(px(6.)).font_weight(FontWeight::SEMIBOLD))
+                .child(text(detail, 13., TEXT_2).w_full().text_center())
+                .child(
+                    row()
+                        .mt(px(10.))
+                        .gap(px(10.))
+                        .when(why != Trouble::NotLinux, |this| this.child(again.build()))
+                        .child(back.build()),
+                ),
+        )
     }
 
     fn terminal_tools(

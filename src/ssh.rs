@@ -8,7 +8,7 @@ use crate::{
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use futures::channel::{mpsc as ui_mpsc, oneshot};
 use russh::{
-    ChannelMsg, ChannelStream, Disconnect, client,
+    Channel, ChannelMsg, ChannelStream, Disconnect, client,
     keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
 };
 use std::{
@@ -114,6 +114,13 @@ impl Link {
                 Some(_) => {}
             }
         }
+    }
+
+    /// 另开一条通道跑一条命令，不影响用户的终端。让不让跑、说了什么，从通道里看。
+    pub async fn run(&self, command: &str) -> Result<Channel<client::Msg>, russh::Error> {
+        let channel = self.handle().channel_open_session().await?;
+        channel.exec(true, command).await?;
+        Ok(channel)
     }
 }
 

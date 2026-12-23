@@ -19,7 +19,7 @@ use alacritty_terminal::{
 use gpui::{
     Action, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Global, Hsla,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, ScrollEvent, ShapedLine, StrikethroughStyle, Task, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, outline, point,
     prelude::*, px, rgb, size,
@@ -137,6 +137,8 @@ pub struct TerminalView {
     focus: FocusHandle,
     shared: Arc<Shared>,
     commands: UnboundedSender<Command>,
+    /// 回车正按着，而且是在终端里按下去的。
+    enter_down: bool,
     composing: Option<Composing>,
     #[cfg(feature = "selftest")]
     pub frames: usize,
@@ -180,6 +182,7 @@ impl TerminalView {
             focus: cx.focus_handle(),
             shared,
             commands,
+            enter_down: false,
             composing: None,
             #[cfg(feature = "selftest")]
             frames: 0,
@@ -257,7 +260,19 @@ impl TerminalView {
         self.type_bytes(vec![0x0c], cx);
     }
 
-    /// 把命令填进终端，不替用户按回车。
+    /// 填一条快捷命令，绝不替用户运行。返回填了没有：vim 这类占满整屏的程序
+    /// 会把每个字母都当成操作，那时不填。
+    pub fn fill_shortcut(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
+        // 可能是在菜单里按回车选的，手还没松开。
+        self.enter_down = false;
+        let free = !self.mode().contains(TermMode::ALT_SCREEN);
+        if free {
+            self.fill_command(line, cx);
+        }
+        free
+    }
+
+    /// 粘贴，不替用户按回车。
     pub fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = term::encode_paste(text, self.mode());
         self.type_bytes(bytes, cx);
@@ -342,9 +357,24 @@ impl TerminalView {
         if self.composing.is_some() {
             return;
         }
+        if event.keystroke.key == "enter" {
+            // 在菜单、弹窗里按下的回车，按住不放会一直传到这里来，不能算数，
+            // 不然刚填好的命令就自己跑起来了。松开重新按的才算。
+            if event.is_held && !self.enter_down {
+                cx.stop_propagation();
+                return;
+            }
+            self.enter_down = true;
+        }
         if let Some(bytes) = term::encode_key(&event.keystroke, self.mode()) {
             self.type_bytes(bytes, cx);
             cx.stop_propagation();
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if event.keystroke.key == "enter" {
+            self.enter_down = false;
         }
     }
 
@@ -833,6 +863,7 @@ impl Render for TerminalView {
             .cursor_text()
             .bg(rgb(term::BACKGROUND))
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))

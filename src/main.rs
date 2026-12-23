@@ -3,6 +3,7 @@
 mod app;
 mod copy;
 mod files;
+mod monitor;
 mod secret;
 mod ssh;
 mod store;
