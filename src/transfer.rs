@@ -15,7 +15,7 @@ use russh_sftp::{
     protocol::{FileAttributes, OpenFlags, SftpHandle, SftpString, StatusCode},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read as _, Write as _},
     path::Path,
@@ -149,6 +149,7 @@ pub struct Job {
     pub meter: Arc<Meter>,
     /// 界面上的哪一行，提问时带上。
     pub row: usize,
+    pub claimed: Arc<Claimed>,
     pub ask: ui_mpsc::UnboundedSender<(usize, Question)>,
 }
 
@@ -180,18 +181,19 @@ struct Step {
     trail: Vec<Place>,
 }
 
-/// 这次传输已经用掉的名字。服务器分大小写、本地磁盘不分时，
+/// 一起传的这一批已经用掉的名字，和是谁用的。服务器分大小写、本地磁盘不分时，
 /// README 和 readme 会落到同一个文件上，第二个要另起名字，不能盖掉刚传好的。
 #[derive(Default)]
-struct Claimed(Mutex<HashSet<Place>>);
+pub struct Claimed(Mutex<HashMap<Place, Place>>);
 
 impl Claimed {
-    fn take(&self, to: &Place) -> bool {
+    /// 占下 to 给 from 用。自己占过的（重试时）还算自己的。
+    fn take(&self, to: &Place, from: &Place) -> bool {
         let key = match to {
             Place::Local(path) => Place::Local(path.to_string_lossy().to_lowercase().into()),
             Place::Remote(_) => to.clone(),
         };
-        self.0.lock().unwrap().insert(key)
+        self.0.lock().unwrap().entry(key).or_insert_with(|| from.clone()) == from
     }
 }
 
@@ -223,13 +225,12 @@ impl Job {
         let (sent, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let failed = Mutex::new(plan.failed);
         let fatal = Mutex::new(None);
-        let claimed = Claimed::default();
         let each = |(from, to): &(Entry, Place)| {
             let (from, to) = (from.clone(), to.clone());
             let (sent, skipped, failed, fatal) = (&sent, &skipped, &failed, &fatal);
-            let (there, claimed) = (&there, &claimed);
+            let there = &there;
             async move {
-                match self.one(&from, to, there, claimed).await {
+                match self.one(&from, to, there).await {
                     Ok(true) => _ = sent.fetch_add(1, Ordering::Relaxed),
                     Ok(false) => _ = skipped.fetch_add(1, Ordering::Relaxed),
                     // 断线、磁盘满，后面的也不用试了；别的只是这一个不行。
@@ -356,14 +357,13 @@ impl Job {
         from: &Entry,
         mut to: Place,
         there: &HashMap<Place, Entry>,
-        claimed: &Claimed,
     ) -> Result<bool, Trouble> {
         if self.meter.is_stopped() {
             return Err(Trouble::Stopped);
         }
-        let mine = claimed.take(&to);
+        let mine = self.claimed.take(&to, &from.place);
         if !mine {
-            to = self.or_stop(self.free_name(&to, claimed)).await?;
+            to = self.or_stop(self.free_name(&to, &from.place)).await?;
         }
         let old = match to.side() {
             _ if !mine => None,
@@ -378,7 +378,7 @@ impl Job {
             }
             match self.or_stop(self.ask(from, old)).await? {
                 Answer::Overwrite => replace = true,
-                Answer::KeepBoth => to = self.or_stop(self.free_name(&to, claimed)).await?,
+                Answer::KeepBoth => to = self.or_stop(self.free_name(&to, &from.place)).await?,
                 Answer::Skip => {
                     self.meter.total.fetch_sub(from.size, Ordering::Relaxed);
                     return Ok(false);
@@ -400,13 +400,13 @@ impl Job {
         answer.await.map_err(|_| Trouble::Stopped)
     }
 
-    async fn free_name(&self, taken: &Place, claimed: &Claimed) -> Result<Place, Trouble> {
+    async fn free_name(&self, taken: &Place, from: &Place) -> Result<Place, Trouble> {
         let folder = taken.parent().ok_or(Trouble::Refused)?;
         let shown = taken.shown();
         let name = shown.rsplit(['/', '\\']).next().unwrap_or(&shown);
         for number in 1.. {
             let next = folder.join(&numbered(name, number));
-            if self.lane.info(&next).await?.is_none() && claimed.take(&next) {
+            if self.lane.info(&next).await?.is_none() && self.claimed.take(&next, from) {
                 return Ok(next);
             }
         }
@@ -423,10 +423,10 @@ impl Job {
             false => None,
         };
         let path = from.to_path_buf();
-        let (file, mode, modified) = blocking(move || {
+        let (file, size, mode, modified) = blocking(move || {
             let file = File::open(path)?;
             let seen = file.metadata()?;
-            Ok((file, mode_of(&seen), seen.modified().ok()))
+            Ok((file, seen.len(), mode_of(&seen), seen.modified().ok()))
         })
         .await?;
         // 盖掉旧文件时沿用它的权限，免得网站突然读不了。
@@ -447,8 +447,13 @@ impl Job {
             }
         };
         let moved = self.or_stop(self.push(&sftp, &handle, file)).await;
+        let mut open = true;
         let finish = async {
             let sent = moved?;
+            // 传着传着本地的文件变短了。变长的不算，正在写的日志就是这样。
+            if sent < size {
+                return Err(Trouble::Short);
+            }
             if let Some(old) = &old {
                 // 不是管理员就换不了主人，换不了算了。先换主人再定权限，反过来会丢掉特殊权限。
                 let owner = FileAttributes { uid: old.uid, gid: old.gid, ..Default::default() };
@@ -465,6 +470,8 @@ impl Job {
             if seen?.attrs.size.is_some_and(|size| size != sent) {
                 return Err(Trouble::Short);
             }
+            // 关过的不能再关一次：服务器可能已经把这个号给了同时在传的另一个文件。
+            open = false;
             sftp.raw.close(&handle).await?;
             match replace {
                 true => sftp.replace(&part, to, &self.meter.left).await,
@@ -472,9 +479,14 @@ impl Job {
             }
         };
         let end = finish.await;
-        if end.is_err() {
+        // 旧文件还没安顿好时，要靠临时文件在不在来判断走到了哪一步，留着一起收拾。
+        let busy = |left: &Leftover| matches!(left, Leftover::Old { part: with, .. } if *with == part);
+        let busy = self.meter.left.lock().unwrap().iter().any(busy);
+        if end.is_err() && !busy {
             let clean = async {
-                let _ = sftp.raw.close(&handle).await;
+                if open {
+                    let _ = sftp.raw.close(&handle).await;
+                }
                 sftp.raw.remove(&part).await
             };
             match tokio::time::timeout(CLEANUP, clean).await {
@@ -683,6 +695,8 @@ fn put_down(
         // 时间改不了不算失败。
         let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(time.into()));
     }
+    // 网络盘满了、断了，有时到真正写进去这一步才报出来。这时候旧文件还在。
+    flush(&file)?;
     drop(file);
     if !replace {
         // 传的时候冒出来一个同名的，不能悄悄盖掉。
@@ -692,6 +706,18 @@ fn put_down(
         let _ = fs::set_permissions(part, old.permissions());
     }
     Ok(fs::rename(part, to)?)
+}
+
+/// 让系统把内容真正写进磁盘。有的磁盘不支持，不算错。
+fn flush(file: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    let done = rustix::fs::fsync(file).map_err(io::Error::from);
+    #[cfg(not(unix))]
+    let done = file.sync_all();
+    match done {
+        Err(err) if matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        done => done,
+    }
 }
 
 /// 临时文件的名字。带上随机的几位，同时传同名文件也不会打架。
@@ -742,9 +768,12 @@ mod tests {
     fn local_names_that_differ_only_in_case_do_not_meet() {
         let claimed = Claimed::default();
         let (local, remote) = (Place::Local("/a".into()), Place::Remote("/a".into()));
-        assert!(claimed.take(&local.join("README")) && !claimed.take(&local.join("readme")));
-        assert!(claimed.take(&remote.join("README")) && claimed.take(&remote.join("readme")));
-        assert!(!claimed.take(&remote.join("readme")));
+        let (one, two) = (remote.join("1"), remote.join("2"));
+        assert!(claimed.take(&local.join("README"), &one) && !claimed.take(&local.join("readme"), &two));
+        // 重试的时候还是自己的。
+        assert!(claimed.take(&local.join("README"), &one));
+        assert!(claimed.take(&remote.join("README"), &one) && claimed.take(&remote.join("readme"), &two));
+        assert!(!claimed.take(&remote.join("readme"), &one));
     }
 
     #[test]
@@ -800,6 +829,7 @@ mod with_server {
                 to: to.clone(),
                 meter: Meter::new(0),
                 row: 7,
+                claimed: Arc::default(),
                 ask: self.ask.clone(),
             }
         }
@@ -1080,6 +1110,43 @@ mod with_server {
             assert_eq!(end.await.unwrap().unwrap().sent, 1);
             assert!(fs::read(room.0.join("to/a")).unwrap() == noise(200_000));
         }
+    }
+
+    /// 一批里两个文件落到同一个名字上，就算选了“都覆盖”，也不能盖掉同一批刚传好的。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_batch_never_overwrites_itself() {
+        let desk = Desk::new().await;
+        let room = Room::new("batch");
+        folders(&room, ["1", "2", "to"]);
+        fs::write(room.0.join("1/README"), "one").unwrap();
+        fs::write(room.0.join("2/readme"), "two").unwrap();
+        let claimed = Arc::<Claimed>::default();
+        for from in ["1/README", "2/readme"] {
+            let mut job = desk.job(&room.remote(from), &room.local("to")).await;
+            job.claimed = claimed.clone();
+            assert_eq!(job.run().await.unwrap().sent, 1);
+        }
+        assert_eq!(names(&room, "to"), ["README", "readme (1)"]);
+        assert_eq!(fs::read_to_string(room.0.join("to/README")).unwrap(), "one");
+    }
+
+    /// 上传到一半本地的文件变短了：说没传成，服务器上什么都不留。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_file_that_shrank_is_not_whole() {
+        let desk = Desk::new().await;
+        let room = Room::new("shrank-up");
+        folders(&room, ["to"]);
+        let path = room.0.join("log");
+        File::create(&path).unwrap().set_len(2 << 30).unwrap();
+        let job = desk.job(&room.local("log"), &room.remote("to")).await;
+        let meter = job.meter.clone();
+        let end = start(job);
+        while meter.done() < 1 << 20 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        File::options().write(true).open(&path).unwrap().set_len(1000).unwrap();
+        assert_eq!(end.await.unwrap(), Err(Trouble::Short));
+        assert!(names(&room, "to").is_empty());
     }
 
     /// 传着传着服务器上的文件变短了，不能当成传完了。

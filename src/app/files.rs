@@ -6,7 +6,7 @@ use crate::{
     copy,
     files::{self, Entry, Kind, Lane, Leftover, Place, Side, Trouble},
     ssh::Link,
-    transfer::{self, Answer, Job, Meter, Question, Report, Stage},
+    transfer::{self, Answer, Claimed, Job, Meter, Question, Report, Stage},
 };
 use gpui::{
     AnyElement, ClickEvent, Div, EventEmitter, FontWeight, MouseButton, MouseDownEvent, Pixels,
@@ -103,6 +103,8 @@ pub(super) struct Row {
     pace: Pace,
     /// 点一次“上传”的那一批共用：遇到同名的都怎么办。
     policy: Rc<Cell<Option<Answer>>>,
+    /// 也是一批共用：已经用掉的名字。
+    claimed: Arc<Claimed>,
 }
 
 /// 从列表里去掉、关掉标签，都会停下来。
@@ -160,7 +162,8 @@ pub(super) struct Files {
     /// 等用户回答的同名文件，一个一个问。
     pub questions: VecDeque<Asked>,
     next_question: usize,
-    pub same_for_all: bool,
+    /// “后面都这样处理”勾在了哪个询问上。
+    pub same_for_all: Option<usize>,
     /// 断线时没来得及收拾、留在服务器上的，重新连上就收拾。
     left: Vec<Leftover>,
     ticking: bool,
@@ -381,7 +384,7 @@ impl Files {
             ask,
             questions: VecDeque::new(),
             next_question: 0,
-            same_for_all: false,
+            same_for_all: None,
             left: Vec::new(),
             ticking: false,
             list: UniformListScrollHandle::new(),
@@ -403,6 +406,11 @@ impl Files {
 
     fn pane_mut(&mut self, side: Side) -> &mut Pane {
         &mut self.panes[side as usize]
+    }
+
+    /// 同一台服务器另一个断掉的标签，把它没收拾完的接过来。
+    pub fn inherit(&mut self, other: &Entity<Files>, cx: &mut Context<Self>) {
+        self.left.extend(other.update(cx, |other, _| std::mem::take(&mut other.left)));
     }
 
     pub fn connected(&mut self, link: Arc<Link>, cx: &mut Context<Self>) {
@@ -600,8 +608,8 @@ impl Files {
         let other = if side == Side::Local { Side::Remote } else { Side::Local };
         let (from, to) = (self.pane(side), self.pane(other));
         // “此电脑”那一层只有盘符，放不了文件。
-        let ready = |pane: &Pane| pane.is_open() && !pane.at.is_drives();
-        !from.picked.is_empty() && ready(from) && ready(to)
+        // 正在删东西时也不行：新传上去的可能正好同名，会跟着被删掉。
+        !from.picked.is_empty() && from.is_usable() && to.is_usable()
     }
 
     /// 把这一栏选中的传到另一栏正开着的文件夹里。
@@ -612,6 +620,7 @@ impl Files {
         let other = if side == Side::Local { Side::Remote } else { Side::Local };
         let to = self.pane(other).at.clone();
         let policy = Rc::new(Cell::new(None));
+        let claimed = Arc::<Claimed>::default();
         for from in self.pane(side).chosen() {
             let id = self.next_row;
             self.next_row += 1;
@@ -623,6 +632,7 @@ impl Files {
                 state: State::Active,
                 pace: Pace::default(),
                 policy: policy.clone(),
+                claimed: claimed.clone(),
             });
             self.begin(self.rows.len() - 1, window, cx);
         }
@@ -653,6 +663,7 @@ impl Files {
             to: to.clone(),
             meter: meter.clone(),
             row: id,
+            claimed: row.claimed.clone(),
             ask: self.ask.clone(),
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -774,7 +785,7 @@ impl Files {
         let _ = asked.question.reply.send(answer);
         let rows = &self.rows;
         let policy = |id: usize| find(rows, id).map(|index| rows[index].policy.clone());
-        if std::mem::take(&mut self.same_for_all)
+        if self.same_for_all.take() == Some(number)
             && let Some(ours) = policy(asked.row)
         {
             ours.set(Some(answer));
@@ -1230,7 +1241,8 @@ impl Files {
                         this.child(tool(
                             ("again", id),
                             "rotate-cw",
-                            true,
+                            // 那边正在删东西，等删完再重传。
+                            self.pane(item.to.side()).deleting.is_none(),
                             cx.listener(move |this, _, window, cx| this.retry(id, window, cx)),
                         ))
                     })

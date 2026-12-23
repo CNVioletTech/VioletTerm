@@ -539,7 +539,7 @@ pub async fn check(app: &App_, cx: &mut Cx, id: usize, host: &Host, password: &s
     desk.send(cx, Side::Local).await?;
     wait(cx, "同名询问", 10, |cx| (asked(cx) > 0).then_some(())).await?;
     desk.files.update(cx, |files, cx| {
-        files.same_for_all = true;
+        files.same_for_all = Some(files.questions[0].number);
         files.answer(files.questions[0].number, Answer::Overwrite, cx);
     });
     desk.sent(cx, 20).await?;

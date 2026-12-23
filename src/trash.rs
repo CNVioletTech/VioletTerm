@@ -23,6 +23,9 @@ pub fn put(path: &Path) -> Result<(), Trouble> {
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
         FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
     };
+    if crate::files::is_out_of_reach(path) {
+        return Err(Trouble::Other(crate::copy::NAME_BAD.into()));
+    }
     // 系统要求以两个 0 结尾。
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     // 放不进回收站、只能直接抹掉的（比如太大），让系统自己再问一次用户。

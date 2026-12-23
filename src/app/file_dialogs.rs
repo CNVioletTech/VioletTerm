@@ -228,7 +228,7 @@ impl AppView {
         let state = files.read(cx);
         let (asked, up) = state.asking_about()?;
         let (number, question) = (asked.number, &asked.question);
-        let all = state.same_for_all;
+        let all = state.same_for_all == Some(number);
         let (there, going) = if up { ("服务器上", "要上传的") } else { ("本地", "要下载的") };
         let line = |label: String, entry: &Entry| {
             row()
@@ -275,7 +275,7 @@ impl AppView {
                         .text_size(px(13.))
                         .on_click(cx.listener(move |_, on: &bool, _, cx| {
                             let on = *on;
-                            tick.update(cx, |files, _| files.same_for_all = on);
+                            tick.update(cx, |files, _| files.same_for_all = on.then_some(number));
                             cx.notify();
                         })),
                 )

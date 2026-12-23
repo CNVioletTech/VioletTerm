@@ -172,7 +172,7 @@ impl AppView {
     ) {
         // 同一台上次失败或断开的标签直接换掉，不越攒越多。
         // 文件管理接着用原来的：开着的文件夹、没传完的都还在，点一下就能重传。
-        let mut before = None;
+        let mut before: Option<(Entity<Files>, Tab)> = None;
         self.sessions.retain(|s| {
             let keep =
                 s.host.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
@@ -180,7 +180,9 @@ impl AppView {
                 // 改过地址或用户名的就是另一台了，不能把没传完的接着往那边传。
                 let was = (&s.host.addr, s.host.port, &s.host.user);
                 if was == (&host.addr, host.port, &host.user) {
-                    before = Some((s.files.clone(), s.tab));
+                    if let Some((other, _)) = before.replace((s.files.clone(), s.tab)) {
+                        s.files.update(cx, |files, cx| files.inherit(&other, cx));
+                    }
                 }
             }
             keep

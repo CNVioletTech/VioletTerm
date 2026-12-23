@@ -238,8 +238,8 @@ pub struct Entry {
 pub enum Leftover {
     /// 传到一半的临时文件，删掉就行。
     Part(SftpString),
-    /// 要被盖掉的旧文件先挪到了 aside，新的还没放好。要挪回 to 去。
-    Old { aside: SftpString, to: SftpString },
+    /// 要被盖掉的旧文件先挪到了 aside，不知道新的 part 有没有放到 to。
+    Old { aside: SftpString, part: SftpString, to: SftpString },
 }
 
 impl Entry {
@@ -252,6 +252,7 @@ impl Entry {
             _ => Kind::Other,
         };
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let kind = if is_out_of_reach(&path) { Kind::Other } else { kind };
         Self {
             name,
             kind,
@@ -446,8 +447,16 @@ fn settle_local(at: &Path) -> io::Result<PathBuf> {
     Ok(at)
 }
 
+/// Windows 会悄悄去掉名字结尾的点和空格，照这种名字去开、去删，碰到的是另一个文件。
+/// 别的系统（比如 WSL）能建出这种名字来，只能看，不能动。
+pub fn is_out_of_reach(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    cfg!(windows) && name.ends_with(['.', ' '])
+}
+
 fn rename_local(from: &Path, to: &Path) -> Result<(), Trouble> {
-    // 只改大小写时，不分大小写的磁盘上“已经有的那个”就是它自己。
+    // 只改大小写时，不分大小写的磁盘上“已经有的那个”就是它自己。Windows 自己分得清。
+    #[cfg(unix)]
     if is_same(from, to) {
         return Ok(fs::rename(from, to)?);
     }
@@ -455,18 +464,12 @@ fn rename_local(from: &Path, to: &Path) -> Result<(), Trouble> {
 }
 
 /// 两个名字指的是不是同一个文件，只差大小写。
+#[cfg(unix)]
 fn is_same(from: &Path, to: &Path) -> bool {
-    if from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let id = |path| fs::symlink_metadata(path).map(|seen| (seen.dev(), seen.ino())).ok();
-        id(from).is_some_and(|from| id(to) == Some(from))
-    }
-    #[cfg(not(unix))]
-    true
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |path| fs::symlink_metadata(path).map(|seen| (seen.dev(), seen.ino())).ok();
+    from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase()
+        && id(from).is_some_and(|from| id(to) == Some(from))
 }
 
 /// 换个名字，已经有同名的就不动。系统自带的改名会悄悄盖掉。
@@ -492,6 +495,9 @@ pub fn move_new(from: &Path, to: &Path) -> Result<(), Trouble> {
 pub fn move_new(from: &Path, to: &Path) -> Result<(), Trouble> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if is_out_of_reach(from) || is_out_of_reach(to) {
+        return Err(Trouble::Other(crate::copy::NAME_BAD.into()));
+    }
     let wide = |path: &Path| -> io::Result<Vec<u16>> {
         let path = std::path::absolute(path)?;
         let text = path.as_os_str();
@@ -594,20 +600,18 @@ impl Sftp {
             return Ok(());
         }
         // 不能直接盖的服务器：先把旧的挪开，新的放好了再删；没放好就把旧的挪回来。
-        let aside: SftpString = [from.as_bytes(), b".old"].concat().into();
+        let aside = aside(from);
         let put = async {
             self.raw.rename(to, &aside).await?;
             self.raw.rename(from, to).await
         };
-        if let Err(err) = put.await {
-            // 断线的时候不知道走到了哪一步，重连后看一眼就清楚了。
-            let old = Leftover::Old { aside, to: to.clone() };
-            if !self.tidy(&old).await {
-                left.lock().unwrap().push(old);
-            }
-            return Err(err.into());
+        let end = put.await;
+        // 断线的时候不知道走到了哪一步，重连后看一眼就清楚了。
+        let old = Leftover::Old { aside: aside.clone(), part: from.clone(), to: to.clone() };
+        if !self.tidy(&old).await {
+            left.lock().unwrap().push(old);
         }
-        let _ = self.raw.remove(&aside).await;
+        end?;
         Ok(())
     }
 
@@ -619,12 +623,28 @@ impl Sftp {
         };
         match left {
             Leftover::Part(part) => gone(self.raw.remove(part).await),
-            Leftover::Old { aside, to } => match self.raw.lstat(to).await.map_err(Trouble::from) {
-                // 那个位置有文件，说明新的放好了，或者旧的根本没挪走。
-                Ok(_) => gone(self.raw.remove(aside).await),
-                Err(Trouble::Missing(_)) => gone(self.raw.rename(aside, to).await),
-                Err(_) => false,
-            },
+            Leftover::Old { aside, part, to } => {
+                let there = async |at| match self.raw.lstat(at).await.map_err(Trouble::from) {
+                    Ok(_) => Some(true),
+                    Err(Trouble::Missing(_)) => Some(false),
+                    Err(_) => None,
+                };
+                let (Some(old), Some(waiting), Some(taken)) =
+                    (there(aside).await, there(part).await, there(to).await)
+                else {
+                    return false;
+                };
+                let settled = match (old, taken) {
+                    // 旧的根本没挪走，或者已经放回去了。
+                    (false, _) => true,
+                    (true, false) => gone(self.raw.rename(aside, to).await),
+                    // 新的不在原处了，就是放好了，旧的可以删。
+                    (true, true) if !waiting => gone(self.raw.remove(aside).await),
+                    // 新的没放好，位置却被别的程序占了。旧的不能删，就留在旁边。
+                    (true, true) => true,
+                };
+                settled && gone(self.raw.remove(part).await)
+            }
         }
     }
 
@@ -691,6 +711,14 @@ impl Place {
             Self::Local(_) => unreachable!("本地文件不该交给服务器"),
         }
     }
+}
+
+/// 旧文件临时挪到哪儿。名字看得见（不以点开头），万一没能放回去，用户自己也找得到。
+fn aside(part: &SftpString) -> SftpString {
+    let cut = part.iter().rposition(|byte| *byte == b'/').map_or(0, |cut| cut + 1);
+    let name = part[cut..].strip_prefix(b".").unwrap_or(&part[cut..]);
+    let name = name.strip_suffix(b".part").unwrap_or(name);
+    [&part[..cut], name, b".old"].concat().into()
 }
 
 /// 服务器上打开着的文件夹。列到一半不要了，也会关上。
@@ -1262,18 +1290,59 @@ mod tests {
     async fn sweeping_brings_the_old_file_back() {
         let (lane, _server) = lane().await;
         let room = Room::new("sweep");
-        for (name, text) in [("a.old", "old"), ("b.old", "old"), ("b", "new"), ("c.part", "half")] {
+        for (name, text) in [
+            // a：旧的挪开了，新的没放上去。b：新的放好了，旧的没来得及删。
+            ("a.1.old", "old"),
+            (".a.1.part", "half"),
+            ("b.1.old", "old"),
+            ("b", "new"),
+            (".c.1.part", "half"),
+            // d：旧的挪开以后，别的程序又建了一个。e：旧的还没挪。
+            ("d.1.old", "old"),
+            (".d.1.part", "half"),
+            ("d", "other"),
+            (".e.1.part", "half"),
+            ("e", "old"),
+        ] {
             fs::write(room.0.join(name), text).unwrap();
         }
         let at = |name: &str| room.remote(name).on_server().clone();
-        let old = |name: &str| Leftover::Old { aside: at(&format!("{name}.old")), to: at(name) };
-        let left = vec![old("a"), old("b"), old("gone"), Leftover::Part(at("c.part"))];
+        let old = |name: &str| {
+            let part = at(&format!(".{name}.1.part"));
+            assert_eq!(aside(&part), at(&format!("{name}.1.old")));
+            Leftover::Old { aside: aside(&part), part, to: at(name) }
+        };
+        let left = vec![
+            old("a"), old("b"), old("d"), old("e"), old("gone"), Leftover::Part(at(".c.1.part")),
+        ];
         assert_eq!(lane.sweep(left).await, []);
         let mut names: Vec<_> = lane.list(&room.remote("")).await.unwrap();
         names.sort_by(|a, b| a.name.cmp(&b.name));
-        assert_eq!(names.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(fs::read_to_string(room.0.join("a")).unwrap(), "old");
-        assert_eq!(fs::read_to_string(room.0.join("b")).unwrap(), "new");
+        let names: Vec<_> = names.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "d", "d.1.old", "e"]);
+        for (name, text) in [("a", "old"), ("b", "new"), ("d", "other"), ("d.1.old", "old"), ("e", "old")] {
+            assert_eq!(fs::read_to_string(room.0.join(name)).unwrap(), text, "{name}");
+        }
+    }
+
+    /// 名字以点结尾的，Windows 会当成没有点的那个。不能删错、改错。
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_cannot_reach_are_left_alone() {
+        let room = Room::new("dots");
+        let long = |name: &str| PathBuf::from(format!("\\\\?\\{}\\{name}", room.0.display()));
+        fs::write(long("report"), "good").unwrap();
+        fs::write(long("report."), "odd").unwrap();
+        let all = list_local(&room.0).unwrap();
+        let odd = all.iter().find(|entry| entry.name == "report.").unwrap();
+        assert_eq!(odd.kind, Kind::Other);
+        let Place::Local(at) = &odd.place else { unreachable!() };
+        assert!(crate::trash::put(at).is_err());
+        assert!(rename_local(at, &room.0.join("new")).is_err());
+        assert!(rename_local(&room.0.join("report"), &room.0.join("x ")).is_err());
+        assert_eq!(fs::read_to_string(long("report")).unwrap(), "good");
+        assert_eq!(fs::read_to_string(long("report.")).unwrap(), "odd");
+        fs::remove_file(long("report.")).unwrap();
     }
 
     #[test]

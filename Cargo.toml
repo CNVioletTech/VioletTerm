@@ -35,6 +35,9 @@ selftest = ["dep:raw-window-handle", "dep:sha2"]
 windows-native-keyring-store = "=1.1.0"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 objc2 = "0.6"
