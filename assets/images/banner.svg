@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 200">
+  <defs>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e3edff"/></linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f8ff"/><stop offset="1" stop-color="#c9dcff"/></linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d5e4ff"/><stop offset="1" stop-color="#a5c3fb"/></linearGradient>
+    <linearGradient id="win" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4f92ff"/><stop offset="1" stop-color="#1440cf"/></linearGradient>
+  </defs>
+  <ellipse cx="180" cy="142" rx="168" ry="44" fill="none" stroke="#ffffff" stroke-opacity=".75" stroke-width="1.5"/>
+  <ellipse cx="180" cy="146" rx="122" ry="31" fill="#ffffff" fill-opacity=".45"/>
+  <path d="M62 160c40-62 82-70 118-46s62 8 88-36" fill="none" stroke="#6fa0ff" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round"/>
+  <g id="unit">
+    <path d="M78 134l58-22 58 22-58 22z" fill="url(#top)"/>
+    <path d="M78 134v18l58 22v-18z" fill="url(#left)"/><path d="M194 134v18l-58 22v-18z" fill="url(#right)"/>
+    <circle cx="92" cy="149" r="2.6" fill="#22c58b"/><circle cx="101" cy="152.500" r="2.600" fill="#3b82ff"/>
+  </g>
+  <g transform="translate(0 -29)">
+    <path d="M78 134l58-22 58 22-58 22z" fill="url(#top)"/>
+    <path d="M78 134v18l58 22v-18z" fill="url(#left)"/><path d="M194 134v18l-58 22v-18z" fill="url(#right)"/>
+    <circle cx="92" cy="149" r="2.6" fill="#22c58b"/><circle cx="101" cy="152.500" r="2.600" fill="#3b82ff"/>
+  </g>
+  <g transform="translate(0 -58)">
+    <path d="M78 134l58-22 58 22-58 22z" fill="url(#top)"/>
+    <path d="M78 134v18l58 22v-18z" fill="url(#left)"/><path d="M194 134v18l-58 22v-18z" fill="url(#right)"/>
+    <circle cx="92" cy="149" r="2.6" fill="#22c58b"/><circle cx="101" cy="152.500" r="2.600" fill="#3b82ff"/>
+  </g>
+  <g transform="translate(212 34) skewY(8)">
+    <rect width="96" height="74" rx="12" fill="url(#win)"/>
+    <rect x="1" y="1" width="94" height="72" rx="11" fill="none" stroke="#ffffff" stroke-opacity=".35" stroke-width="1.500"/>
+    <circle cx="13" cy="12" r="2.500" fill="#fff" fill-opacity=".7"/><circle cx="22" cy="12" r="2.500" fill="#fff" fill-opacity=".45"/>
+    <path d="M20 29l13 12-13 12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M41 54h18" stroke="#bfe0ff" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <circle cx="330" cy="38" r="7" fill="#22c58b"/><circle cx="330" cy="38" r="13" fill="#22c58b" fill-opacity=".18"/>
+  <circle cx="52" cy="58" r="5" fill="#7fb0ff"/>
+</svg>

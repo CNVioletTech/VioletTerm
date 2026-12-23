@@ -1,0 +1,698 @@
+//! 终端画面：画字、画光标、接输入法和键盘鼠标。
+
+use crate::{
+    ssh::Command,
+    term::{self, Shared, TermSize},
+};
+use alacritty_terminal::{
+    grid::Scroll,
+    index::{Column, Line, Point as Cell, Side},
+    selection::{Selection, SelectionType},
+    term::{TermMode, cell::Flags},
+    vte::ansi::{CursorShape, NamedColor, Rgb},
+};
+use gpui::{
+    Action, App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollEvent, ShapedLine, StrikethroughStyle, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, outline, point,
+    prelude::*, px, rgb, size,
+};
+use std::{ops::Range, sync::Arc};
+use tokio::sync::mpsc::UnboundedSender;
+use unicode_width::UnicodeWidthStr as _;
+
+pub const CONTEXT: &str = "Terminal";
+const FONT_SIZE: Pixels = px(14.);
+const LINE_HEIGHT: Pixels = px(21.);
+const SELECTION: u32 = 0xcfe0ff;
+
+actions!(terminal, [Copy, Paste]);
+
+/// 这几个键在外层有别的用途（切换焦点、复制），在终端里要原样发给服务器。
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = terminal, no_json)]
+struct SendBytes(&'static str);
+
+pub fn init(cx: &mut App) {
+    let here = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("tab", SendBytes("\t"), here),
+        KeyBinding::new("shift-tab", SendBytes("\x1b[Z"), here),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", Copy, here),
+        KeyBinding::new("cmd-v", Paste, here),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-c", SendBytes("\x03"), here),
+        KeyBinding::new("ctrl-shift-c", Copy, here),
+        KeyBinding::new("ctrl-shift-v", Paste, here),
+    ]);
+}
+
+fn font(bold: bool, italic: bool) -> Font {
+    let (family, cjk) = if cfg!(target_os = "macos") {
+        ("Menlo", "PingFang SC")
+    } else {
+        ("Consolas", "Microsoft YaHei")
+    };
+    Font {
+        family: family.into(),
+        features: FontFeatures::disable_ligatures(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec![cjk.into()])),
+        weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
+        style: if italic { FontStyle::Italic } else { FontStyle::Normal },
+    }
+}
+
+fn hsla(c: Rgb) -> Hsla {
+    rgb((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32).into()
+}
+
+/// 输入法正在拼、还没上屏的字。
+struct Composing {
+    text: String,
+    /// 输入法内部的光标，按 UTF-16 计。
+    selected: Range<usize>,
+}
+
+/// 上一次画完时的位置，给输入法和鼠标换算坐标用。
+#[derive(Clone, Copy)]
+struct Layout {
+    origin: Point<Pixels>,
+    cell: gpui::Size<Pixels>,
+    size: TermSize,
+    /// 光标在第几列、第几行（从屏幕左上角数）。
+    cursor: (usize, usize),
+}
+
+pub struct TerminalView {
+    focus: FocusHandle,
+    shared: Arc<Shared>,
+    commands: UnboundedSender<Command>,
+    composing: Option<Composing>,
+    layout: Layout,
+    scroll_rest: f32,
+}
+
+/// 一帧要画的东西。先在锁里抄出来，放了锁再画。
+#[derive(Default)]
+struct Frame {
+    backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
+    texts: Vec<(Point<Pixels>, ShapedLine)>,
+    cursor: Option<(Bounds<Pixels>, CursorShape)>,
+    cursor_text: Option<(Point<Pixels>, ShapedLine)>,
+    composing: Option<(Bounds<Pixels>, ShapedLine)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    color: Rgb,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+/// 一段样子相同、每个字占一格的文字，可以一次画完。
+struct Run {
+    row: usize,
+    col: usize,
+    cells: usize,
+    text: String,
+    look: Look,
+}
+
+impl TerminalView {
+    pub fn new(shared: Arc<Shared>, commands: UnboundedSender<Command>, cx: &mut Context<Self>) -> Self {
+        let size = shared.size();
+        Self {
+            focus: cx.focus_handle(),
+            shared,
+            commands,
+            composing: None,
+            layout: Layout {
+                origin: Point::default(),
+                cell: gpui::size(px(8.), LINE_HEIGHT),
+                size,
+                cursor: (0, 0),
+            },
+            scroll_rest: 0.,
+        }
+    }
+
+    pub fn size(&self) -> TermSize {
+        self.layout.size
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.shared.term.lock().mode()
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        let _ = self.commands.send(Command::Input(bytes));
+    }
+
+    /// 用户主动输入：回到最底下，取消选中。
+    fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        {
+            let mut term = self.shared.term.lock();
+            term.scroll_display(Scroll::Bottom);
+            term.selection = None;
+        }
+        self.send(bytes);
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        // Ctrl+L：让服务器那边的程序自己重画。
+        self.type_bytes(vec![0x0c], cx);
+    }
+
+    /// 把命令填进终端，不替用户按回车。
+    pub fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bytes = term::encode_paste(text, self.mode());
+        self.type_bytes(bytes, cx);
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = self.shared.term.lock().selection_to_string();
+        match text {
+            Some(text) if !text.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.fill_command(&text, cx);
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // 正在拼字时，回车、退格、方向键都归输入法管。
+        if self.composing.is_some() {
+            return;
+        }
+        if let Some(bytes) = term::encode_key(&event.keystroke, self.mode()) {
+            self.type_bytes(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn cell_at(&self, position: Point<Pixels>, display_offset: usize) -> (Cell, Side) {
+        let Layout { origin, cell, size, .. } = self.layout;
+        let x = ((position.x - origin.x) / cell.width).max(0.);
+        let y = ((position.y - origin.y) / cell.height).max(0.);
+        let col = (x as usize).min(size.cols - 1);
+        let row = (y as usize).min(size.rows - 1);
+        let side = if x - col as f32 > 0.5 { Side::Right } else { Side::Left };
+        (Cell::new(Line(row as i32 - display_offset as i32), Column(col)), side)
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let shared = self.shared.clone();
+        let mut term = shared.term.lock();
+        let (cell, side) = self.cell_at(event.position, term.grid().display_offset());
+        let kind = match event.click_count {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        term.selection = Some(Selection::new(kind, cell, side));
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let shared = self.shared.clone();
+        let mut term = shared.term.lock();
+        let (cell, side) = self.cell_at(event.position, term.grid().display_offset());
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(cell, side);
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mut term = self.shared.term.lock();
+        if term.selection.as_ref().is_some_and(Selection::is_empty) {
+            term.selection = None;
+            cx.notify();
+        }
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_rest += event.delta.pixel_delta(LINE_HEIGHT).y / LINE_HEIGHT;
+        let lines = self.scroll_rest.trunc();
+        self.scroll_rest -= lines;
+        let lines = lines as i32;
+        if lines == 0 {
+            return;
+        }
+        let mode = self.mode();
+        let times = lines.unsigned_abs() as usize;
+        if mode.contains(TermMode::SGR_MOUSE) && mode.intersects(TermMode::MOUSE_MODE) {
+            let (cell, _) = self.cell_at(event.position, 0);
+            let button = if lines > 0 { 64 } else { 65 };
+            let report = format!("\x1b[<{button};{};{}M", cell.column.0 + 1, cell.line.0 + 1);
+            self.send(report.repeat(times).into_bytes());
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            let arrow = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            self.send(arrow.repeat(times).into_bytes());
+        } else {
+            self.shared.term.lock().scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        }
+    }
+
+    /// 量出能放几行几列，有变化就通知服务器；再把这一帧要画的抄出来。
+    fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Frame {
+        let text_system = window.text_system().clone();
+        let font_id = text_system.resolve_font(&font(false, false));
+        let width = text_system
+            .advance(font_id, FONT_SIZE, 'm')
+            .map_or(px(8.), |advance| advance.width);
+        let cell = size(width, LINE_HEIGHT);
+        let fit = TermSize {
+            cols: ((bounds.size.width / width) as usize).max(2),
+            rows: ((bounds.size.height / LINE_HEIGHT) as usize).max(1),
+        };
+        if self.shared.resize(fit) {
+            let _ = self.commands.send(Command::Resize(fit));
+        }
+        self.layout = Layout {
+            origin: bounds.origin,
+            cell,
+            size: fit,
+            cursor: self.layout.cursor,
+        };
+
+        let at = |col: usize, row: usize| {
+            bounds.origin + point(width * col as f32, LINE_HEIGHT * row as f32)
+        };
+        // 左右都取整，相邻两块底色之间才不会露出细缝。
+        let block = |col: usize, row: usize, cells: usize| {
+            let left = at(col, row).x.floor();
+            let right = at(col + cells, row).x.floor();
+            Bounds::new(point(left, at(col, row).y), size(right - left, LINE_HEIGHT))
+        };
+        let shape = |text: String, look: Look, force: bool| {
+            let color = hsla(look.color);
+            let run = TextRun {
+                len: text.len(),
+                font: font(look.bold, look.italic),
+                color,
+                background_color: None,
+                underline: look.underline.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                strikethrough: look.strike.then_some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                }),
+            };
+            text_system.shape_line(text.into(), FONT_SIZE, &[run], force.then_some(width))
+        };
+
+        let mut frame = Frame::default();
+        let mut runs: Vec<Run> = Vec::new();
+        let mut boxes: Vec<(usize, usize, usize, Rgb)> = Vec::new();
+        let mut under_cursor = None;
+        let focused = self.focus.is_focused(window);
+        let cursor;
+        {
+            let term = self.shared.term.lock();
+            let content = term.renderable_content();
+            let offset = content.display_offset as i32;
+            let page = term::palette(NamedColor::Background as usize);
+            cursor = {
+                let row = content.cursor.point.line.0 + offset;
+                let shown = content.cursor.shape != CursorShape::Hidden
+                    && (0..fit.rows as i32).contains(&row);
+                shown.then_some((content.cursor.point.column.0, row as usize, content.cursor.shape))
+            };
+
+            for item in content.display_iter {
+                let row = (item.point.line.0 + offset) as usize;
+                let col = item.point.column.0;
+                let flags = item.cell.flags;
+                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let wide = flags.contains(Flags::WIDE_CHAR);
+                let cells = if wide { 2 } else { 1 };
+                let mut color = term::resolve(item.cell.fg, content.colors);
+                let mut back = term::resolve(item.cell.bg, content.colors);
+                if flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut color, &mut back);
+                }
+                if flags.contains(Flags::DIM) {
+                    let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16) / 3) as u8;
+                    color = Rgb {
+                        r: mix(color.r, back.r),
+                        g: mix(color.g, back.g),
+                        b: mix(color.b, back.b),
+                    };
+                }
+                if content.selection.is_some_and(|s| s.contains(item.point)) {
+                    back = Rgb {
+                        r: (SELECTION >> 16) as u8,
+                        g: (SELECTION >> 8) as u8,
+                        b: SELECTION as u8,
+                    };
+                }
+                if back != page {
+                    match boxes.last_mut() {
+                        Some((r, c, n, b)) if *r == row && *c + *n == col && *b == back => *n += cells,
+                        _ => boxes.push((row, col, cells, back)),
+                    }
+                }
+
+                let look = Look {
+                    color,
+                    bold: flags.contains(Flags::BOLD),
+                    italic: flags.contains(Flags::ITALIC),
+                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    strike: flags.contains(Flags::STRIKEOUT),
+                };
+                let hidden = flags.contains(Flags::HIDDEN);
+                let blank = matches!(item.cell.c, ' ' | '\t' | '\0') || hidden;
+                let marks = item.cell.zerowidth().filter(|_| !hidden);
+                let mut text = String::from(if blank { ' ' } else { item.cell.c });
+                text.extend(marks.into_iter().flatten());
+
+                if cursor.is_some_and(|(c, r, shape)| {
+                    (c, r) == (col, row) && shape == CursorShape::Block
+                }) {
+                    under_cursor = Some((text.clone(), Look { color: page, ..look }, cells));
+                }
+                if blank && marks.is_none() && !look.underline && !look.strike {
+                    continue;
+                }
+                // 汉字这类占两格的、带附加符号的单独画，其余连成一段画。
+                let alone = wide || marks.is_some();
+                match runs.last_mut() {
+                    Some(run)
+                        if !alone
+                            && run.cells > 0
+                            && run.row == row
+                            && run.col + run.cells == col
+                            && run.look == look =>
+                    {
+                        run.text.push_str(&text);
+                        run.cells += 1;
+                    }
+                    _ => runs.push(Run {
+                        row,
+                        col,
+                        cells: if alone { 0 } else { 1 },
+                        text,
+                        look,
+                    }),
+                }
+            }
+        }
+
+        for (row, col, cells, color) in boxes {
+            frame.backgrounds.push((block(col, row, cells), hsla(color)));
+        }
+        for run in runs {
+            let line = shape(run.text, run.look, run.cells > 0);
+            frame.texts.push((at(run.col, run.row), line));
+        }
+
+        if let Some((col, row, shape_kind)) = cursor {
+            self.layout.cursor = (col, row);
+            let cells = under_cursor.as_ref().map_or(1, |(.., cells)| *cells);
+            let mut area = block(col, row, cells);
+            match shape_kind {
+                CursorShape::Beam => area.size.width = px(2.),
+                CursorShape::Underline => {
+                    area.origin.y += LINE_HEIGHT - px(2.);
+                    area.size.height = px(2.);
+                }
+                _ => {}
+            }
+            let shape_kind = if focused { shape_kind } else { CursorShape::HollowBlock };
+            if focused && let Some((text, look, _)) = under_cursor {
+                frame.cursor_text = Some((at(col, row), shape(text, look, false)));
+            }
+            frame.cursor = Some((area, shape_kind));
+        }
+
+        if let Some(composing) = self.composing.as_ref().filter(|c| !c.text.is_empty()) {
+            let look = Look {
+                color: term::palette(NamedColor::Foreground as usize),
+                bold: false,
+                italic: false,
+                underline: true,
+                strike: false,
+            };
+            let line = shape(composing.text.replace('\n', " "), look, false);
+            let (col, row) = self.layout.cursor;
+            let mut origin = at(col, row);
+            // 靠右边放不下时往左挪，保证看得到自己拼的字。
+            let overflow = origin.x + line.width - bounds.right();
+            if overflow > px(0.) {
+                origin.x = (origin.x - overflow).max(bounds.left());
+            }
+            let area = Bounds::new(origin, size(line.width, LINE_HEIGHT));
+            frame.composing = Some((area, line));
+        }
+        frame
+    }
+}
+
+impl Frame {
+    fn paint(self, window: &mut Window, cx: &mut App) {
+        let mut draw = |origin: Point<Pixels>, line: &ShapedLine, window: &mut Window| {
+            let _ = line.paint(origin, LINE_HEIGHT, TextAlign::Left, None, window, cx);
+        };
+        for (area, color) in self.backgrounds {
+            window.paint_quad(fill(area, color));
+        }
+        for (origin, line) in &self.texts {
+            draw(*origin, line, window);
+        }
+        if let Some((area, line)) = self.composing {
+            window.paint_quad(fill(area, rgb(0xeaf1ff)));
+            draw(area.origin, &line, window);
+            return;
+        }
+        if let Some((area, kind)) = self.cursor {
+            let color = rgb(term::CURSOR);
+            if kind == CursorShape::HollowBlock {
+                window.paint_quad(outline(area, color, gpui::BorderStyle::Solid));
+            } else {
+                window.paint_quad(fill(area, color));
+            }
+        }
+        if let Some((origin, line)) = self.cursor_text {
+            draw(origin, &line, window);
+        }
+    }
+}
+
+/// 按 UTF-16 的位置截出前面那一段。
+fn before_utf16(text: &str, units: usize) -> &str {
+    let mut seen = 0;
+    for (index, c) in text.char_indices() {
+        if seen >= units {
+            return &text[..index];
+        }
+        seen += c.len_utf16();
+    }
+    text
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = &self.composing.as_ref()?.text;
+        let start = before_utf16(text, range.start).len();
+        let end = before_utf16(text, range.end).len().max(start);
+        let part = &text[start..end];
+        let from = utf16_len(&text[..start]);
+        *adjusted = Some(from..from + utf16_len(part));
+        Some(part.to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.composing.as_ref().map_or(0..0, |c| c.selected.clone()),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composing.as_ref().map(|c| 0..utf16_len(&c.text))
+    }
+
+    /// 输入法被打断（比如切走窗口）：按系统习惯，拼到一半的内容直接上屏。
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(composing) = self.composing.take() {
+            self.type_bytes(composing.text.into_bytes(), cx);
+        }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = item.text() {
+            self.fill_command(&text, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing = None;
+        if text.is_empty() {
+            cx.notify();
+        } else {
+            self.type_bytes(text.replace('\n', "\r").into_bytes(), cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing = (!text.is_empty()).then(|| {
+            let end = utf16_len(text);
+            Composing {
+                text: text.to_string(),
+                selected: selected.unwrap_or(end..end),
+            }
+        });
+        cx.notify();
+    }
+
+    /// 候选框放在哪：光标所在的格子，再往右让出已经拼好的部分。
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let Layout { origin, cell, size, cursor: (col, row) } = self.layout;
+        let ahead = self
+            .composing
+            .as_ref()
+            .map_or(0, |c| before_utf16(&c.text, range.start).width());
+        let col = (col + ahead).min(size.cols - 1);
+        let corner = origin + point(cell.width * col as f32, cell.height * row as f32);
+        Some(Bounds::new(corner, cell))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view: Entity<Self> = cx.entity();
+        let painter = view.clone();
+        div()
+            .id("terminal")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .size_full()
+            .cursor_text()
+            .bg(rgb(term::BACKGROUND))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::scroll))
+            .on_action(cx.listener(|this, SendBytes(text): &SendBytes, _, cx| {
+                if this.composing.is_none() {
+                    this.type_bytes(text.as_bytes().to_vec(), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
+            .child(
+                canvas(
+                    move |bounds, window, cx| view.update(cx, |this, _| this.prepare(bounds, window)),
+                    move |bounds, frame, window, cx| {
+                        let focus = painter.read(cx).focus.clone();
+                        let handler = ElementInputHandler::new(bounds, painter.clone());
+                        window.handle_input(&focus, handler, cx);
+                        frame.paint(window, cx);
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_positions_never_split_a_character() {
+        let text = "a你😀b";
+        assert_eq!(utf16_len(text), 5);
+        assert_eq!(before_utf16(text, 0), "");
+        assert_eq!(before_utf16(text, 2), "a你");
+        // 位置落在表情符号中间时，整个算进去。
+        assert_eq!(before_utf16(text, 3), "a你😀");
+        assert_eq!(before_utf16(text, 4), "a你😀");
+        assert_eq!(before_utf16(text, 99), text);
+    }
+}
