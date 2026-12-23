@@ -2,6 +2,8 @@
 
 mod dialogs;
 mod home;
+#[cfg(feature = "selftest")]
+pub mod selftest;
 mod session;
 
 use crate::{

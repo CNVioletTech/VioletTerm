@@ -95,6 +95,8 @@ pub struct TerminalView {
     shared: Arc<Shared>,
     commands: UnboundedSender<Command>,
     composing: Option<Composing>,
+    #[cfg(feature = "selftest")]
+    pub frames: usize,
     layout: Layout,
     scroll_rest: f32,
 }
@@ -135,6 +137,8 @@ impl TerminalView {
             shared,
             commands,
             composing: None,
+            #[cfg(feature = "selftest")]
+            frames: 0,
             layout: Layout {
                 origin: Point::default(),
                 cell: gpui::size(px(8.), LINE_HEIGHT),
@@ -147,6 +151,42 @@ impl TerminalView {
 
     pub fn size(&self) -> TermSize {
         self.layout.size
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    #[cfg(all(feature = "selftest", target_os = "macos"))]
+    pub fn cell_width(&self) -> f32 {
+        self.layout.cell.width.into()
+    }
+
+    #[cfg(all(feature = "selftest", target_os = "windows"))]
+    pub fn composing(&self) -> bool {
+        self.composing.is_some()
+    }
+
+    /// 光标那一格的左上角。拼字的时候，就是这个词开始的地方。
+    #[cfg(all(feature = "selftest", target_os = "windows"))]
+    pub fn caret(&self) -> Point<Pixels> {
+        let Layout { origin, cell, .. } = self.layout;
+        let (col, row) = self.cursor_cell();
+        origin + point(cell.width * col as f32, cell.height * row as f32)
+    }
+
+    /// 光标现在在第几列、第几行。直接问终端，不用上一次画出来的位置：
+    /// 窗口被挡住或电脑很忙时画面会落后，输入法的候选框就会摆错地方。
+    /// 程序把光标藏起来时，用最后一次显示的位置。
+    fn cursor_cell(&self) -> (usize, usize) {
+        let term = self.shared.term.lock();
+        if !term.mode().contains(TermMode::SHOW_CURSOR) {
+            return self.layout.cursor;
+        }
+        let at = term.grid().cursor.point;
+        let row = at.line.0.max(0) as usize + term.grid().display_offset();
+        (at.column.0, row.min(self.layout.size.rows - 1))
     }
 
     fn mode(&self) -> TermMode {
@@ -283,6 +323,10 @@ impl TerminalView {
 
     /// 量出能放几行几列，有变化就通知服务器；再把这一帧要画的抄出来。
     fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Frame {
+        #[cfg(feature = "selftest")]
+        {
+            self.frames += 1;
+        }
         let text_system = window.text_system().clone();
         let font_id = text_system.resolve_font(&font(false, false));
         let width = text_system
@@ -614,7 +658,8 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let Layout { origin, cell, size, cursor: (col, row) } = self.layout;
+        let Layout { origin, cell, size, .. } = self.layout;
+        let (col, row) = self.cursor_cell();
         let ahead = self
             .composing
             .as_ref()

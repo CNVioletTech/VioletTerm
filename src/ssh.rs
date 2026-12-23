@@ -126,12 +126,22 @@ pub fn connect(
     commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
 ) {
+    // 标签关掉以后，不管连到哪一步都停下，不能背着用户继续登录。
+    let watched = ui.clone();
+    let tab_closed = async move {
+        while !watched.is_closed() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
     runtime().spawn(async move {
-        let end = match run(target, password, known, shared, commands, ui.clone()).await {
+        let end = tokio::select! {
+            end = run(target, password, known, shared, commands, ui.clone()) => end,
+            _ = tab_closed => return,
+        };
+        let _ = ui.unbounded_send(match end {
             Ok(()) => Event::Closed,
             Err(why) => Event::Failed(why),
-        };
-        let _ = ui.unbounded_send(end);
+        });
     });
 }
 

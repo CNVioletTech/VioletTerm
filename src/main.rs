@@ -50,6 +50,8 @@ fn main() {
             };
             let window = cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| app::AppView::new(window, cx));
+                #[cfg(feature = "selftest")]
+                app::selftest::start(&view, window, cx);
                 cx.new(|cx| Root::new(view, window, cx))
             });
             cx.spawn(async move |cx| {
