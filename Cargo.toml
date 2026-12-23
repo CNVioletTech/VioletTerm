@@ -7,12 +7,15 @@ publish = false
 description = "SSH 桌面客户端（名字待定）"
 
 [dependencies]
+sha2 = { version = "0.11", optional = true }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 gpui-component = "=1.1.0"
 gpui-kit-assets = "=1.1.0"
 alacritty_terminal = "=0.26.0"
 russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
+# raw-string：服务器上的文件名不一定是 UTF-8，原样留着。
+russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 futures = "0.3"
 anyhow = "1"
@@ -21,19 +24,25 @@ serde_json = "1"
 dirs = "6"
 unicode-width = "0.2"
 keyring-core = "=1.1.0"
+# 把文件时间换成本地时间。russh-sftp 本来就带着它。
+jiff = "1"
 
 [features]
 # 自动验收用，正式版不带。用法见 src/app/selftest.rs。
-selftest = ["dep:objc2", "dep:objc2-foundation", "dep:raw-window-handle"]
+selftest = ["dep:raw-window-handle", "dep:sha2"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "=1.1.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
-objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true, features = ["NSString", "NSRange", "NSGeometry"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSRange", "NSGeometry", "NSFileManager", "NSURL", "NSError"] }
 raw-window-handle = { version = "0.6", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["process", "io-util"] }
 
 [profile.dev]
 debug = "line-tables-only"

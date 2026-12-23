@@ -7,7 +7,7 @@ use form::{Choice, Test, TestState};
 use gpui_component::{Sizable as _, checkbox::Checkbox, input::Input, select::Select, spinner::Spinner};
 use home::soon;
 
-fn field(label: &'static str, input: &Entity<InputState>, secret: bool) -> Div {
+pub(super) fn field(label: &'static str, input: &Entity<InputState>, secret: bool) -> Div {
     // Input 自己的 h 只管多行；单行的高度要从通用样式里设。
     let input = gpui::Styled::h(Input::new(input), px(36.)).text_size(px(13.));
     col()
@@ -27,11 +27,11 @@ fn choice(label: &'static str, choice: &Choice) -> Div {
         .child(div().h(px(36.)).child(Select::new(choice).h(px(36.)).text_size(px(13.))))
 }
 
-fn title(label: impl Into<SharedString>) -> Div {
+pub(super) fn title(label: impl Into<SharedString>) -> Div {
     text(label, 16., TEXT).font_weight(FontWeight::SEMIBOLD)
 }
 
-fn problem(error: &Option<SharedString>) -> Option<Div> {
+pub(super) fn problem(error: &Option<SharedString>) -> Option<Div> {
     let error = error.clone()?;
     Some(
         row()
@@ -48,6 +48,7 @@ impl AppView {
             Dialog::Secret(ask) => self.secret_dialog(ask, cx),
             Dialog::Group(ask) => self.group_dialog(ask, cx),
             Dialog::Delete(what) => self.delete_dialog(what, cx),
+            Dialog::File(ask) => self.file_dialog(ask, cx),
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
@@ -73,7 +74,7 @@ impl AppView {
     }
 
     /// 取消、确定两个按钮。确定按钮长什么样由外面给。
-    fn answers(
+    pub(super) fn answers(
         &self,
         yes: Button,
         cx: &mut Context<Self>,

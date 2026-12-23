@@ -1,13 +1,14 @@
 //! SSH 连接。跑在后台线程里，收到的内容直接喂给终端模型，界面只在需要重画时被叫醒。
 
 use crate::{
+    files::Trouble,
     store::{KeyCheck, KnownHosts, fingerprint},
     term::{Shared, TermSize},
 };
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use futures::channel::{mpsc as ui_mpsc, oneshot};
 use russh::{
-    ChannelMsg, Disconnect, client,
+    ChannelMsg, ChannelStream, Disconnect, client,
     keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
 };
 use std::{
@@ -52,7 +53,8 @@ pub struct PendingKey {
 pub enum Event {
     /// 没见过的服务器，等用户核对指纹。
     ConfirmKey(PendingKey),
-    Connected,
+    /// 登录好了。传文件和终端用同一条连接。
+    Connected(Arc<Link>),
     /// 终端内容变了，该重画了。
     Wakeup,
     Closed,
@@ -77,7 +79,7 @@ pub enum Failure {
     Lost(String),
 }
 
-fn runtime() -> &'static Runtime {
+pub(crate) fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -87,6 +89,43 @@ fn runtime() -> &'static Runtime {
             .build()
             .expect("后台线程起不来")
     })
+}
+
+/// 登录好的一条连接。终端、浏览文件、传文件各拿一份，都放手了才断开。
+pub struct Link(Option<client::Handle<Client>>);
+
+impl Link {
+    fn handle(&self) -> &client::Handle<Client> {
+        self.0.as_ref().expect("放手之前都在")
+    }
+
+    /// 另开一条传文件的通道。
+    pub async fn sftp(&self) -> Result<ChannelStream<client::Msg>, Trouble> {
+        let failed = |err: russh::Error| match err {
+            russh::Error::ChannelOpenFailure(_) => Trouble::NoSftp,
+            _ => Trouble::Lost,
+        };
+        let mut channel = self.handle().channel_open_session().await.map_err(failed)?;
+        channel.request_subsystem(true, "sftp").await.map_err(failed)?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(channel.into_stream()),
+                Some(ChannelMsg::Failure | ChannelMsg::Close) | None => return Err(Trouble::NoSftp),
+                Some(_) => {}
+            }
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            runtime().spawn(async move {
+                let bye = handle.disconnect(Disconnect::ByApplication, "", "en");
+                let _ = tokio::time::timeout(Duration::from_secs(5), bye).await;
+            });
+        }
+    }
 }
 
 struct Client {
@@ -158,8 +197,8 @@ pub fn connect(
 ) {
     let events = ui.clone();
     spawn(ui, async move {
-        let session = open(target, login, known, &events).await?;
-        shell(session, shared, commands, events).await
+        let link = open(target, login, known, &events).await?;
+        shell(link, shared, commands, events).await
     });
 }
 
@@ -167,9 +206,8 @@ pub fn connect(
 pub fn test(target: Target, login: Login, known: KnownHosts, ui: ui_mpsc::UnboundedSender<Event>) {
     let events = ui.clone();
     spawn(ui, async move {
-        let session = open(target, login, known, &events).await?;
-        let _ = events.unbounded_send(Event::Connected);
-        let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
+        let link = open(target, login, known, &events).await?;
+        let _ = events.unbounded_send(Event::Connected(link));
         Ok(())
     });
 }
@@ -230,7 +268,7 @@ async fn open(
     login: Login,
     known: KnownHosts,
     ui: &ui_mpsc::UnboundedSender<Event>,
-) -> Result<client::Handle<Client>, Failure> {
+) -> Result<Arc<Link>, Failure> {
     // 密钥文件有问题就别去连了。解口令很费 CPU，放到专门的线程里。
     let ready = match login {
         Login::Password(password) => Ready::Password(password),
@@ -292,7 +330,7 @@ async fn open(
         }
     };
     match refused {
-        None => Ok(session),
+        None => Ok(Arc::new(Link(Some(session)))),
         Some(why) => {
             let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
             Err(why)
@@ -301,20 +339,20 @@ async fn open(
 }
 
 async fn shell(
-    session: client::Handle<Client>,
+    link: Arc<Link>,
     shared: Arc<Shared>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
 ) -> Result<(), Failure> {
     let lost = |err: russh::Error| Failure::Lost(err.to_string());
-    let channel = session.channel_open_session().await.map_err(lost)?;
+    let channel = link.handle().channel_open_session().await.map_err(lost)?;
     let size = shared.size();
     channel
         .request_pty(true, "xterm-256color", size.cols as u32, size.rows as u32, 0, 0, &[])
         .await
         .map_err(lost)?;
     channel.request_shell(true).await.map_err(lost)?;
-    let _ = ui.unbounded_send(Event::Connected);
+    let _ = ui.unbounded_send(Event::Connected(link.clone()));
 
     // 读和写分开跑：服务器猛刷屏的时候，Ctrl+C 也要能马上发出去。
     let (mut reader, writer) = channel.split();
@@ -366,9 +404,8 @@ async fn shell(
         }
     }
     writing.abort();
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "", "en")
-        .await;
+    // 终端结束了就放手。文件那边也放手以后，连接才真的断开。
+    drop(link);
     if finished {
         Ok(())
     } else {

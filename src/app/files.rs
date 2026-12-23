@@ -1,0 +1,1356 @@
+//! 文件管理页：左边本地，右边服务器，下面是传输列表。
+//! Files 是每个会话一份的状态和画面；弹窗和菜单盖在整个窗口上，在 file_dialogs 和 menu 里。
+
+use super::*;
+use crate::{
+    copy,
+    files::{self, Entry, Kind, Lane, Leftover, Place, Side, Trouble},
+    ssh::Link,
+    transfer::{self, Answer, Job, Meter, Question, Report, Stage},
+};
+use gpui::{
+    AnyElement, ClickEvent, Div, EventEmitter, FontWeight, MouseButton, MouseDownEvent, Pixels,
+    Point, ScrollStrategy, Stateful, UniformListScrollHandle, uniform_list,
+};
+use gpui_component::{
+    Sizable as _, WindowExt as _,
+    input::Input,
+    notification::{Notification, NotificationType},
+    scroll::Scrollbar,
+    spinner::Spinner,
+};
+use std::{cell::Cell, collections::VecDeque, rc::Rc, time::Instant};
+use tokio::sync::Semaphore;
+
+/// 同时传几个，其余排队。
+const AT_ONCE: usize = 2;
+/// 多久更新一次进度。
+const TICK: Duration = Duration::from_millis(250);
+/// 速度按最近这么长时间算，不会一跳一跳的。
+const PACE: Duration = Duration::from_secs(3);
+const ROW: f32 = 30.;
+
+/// 要外面帮忙做的事。
+pub(super) enum Wish {
+    Menu(Side, Point<Pixels>),
+    NewFolder(Side),
+    Rename(Side),
+    Delete(Side),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Column {
+    Name,
+    Size,
+    Modified,
+}
+
+pub(super) struct Pane {
+    pub at: Place,
+    pub entries: Vec<Entry>,
+    picked: HashSet<Place>,
+    /// 按住 Shift 连选时从哪个算起。
+    anchor: Option<Place>,
+    /// 按哪列排，是不是倒过来。
+    sort: (Column, bool),
+    pub path: Entity<InputState>,
+    pub trouble: Option<Trouble>,
+    loaded: bool,
+    /// 用户要去别的文件夹，还没列出来。这时候列表里的还是原来那个文件夹的，不能动。
+    leaving: bool,
+    pub loading: Option<Task<()>>,
+    deleting: Option<Task<()>>,
+    /// 里面的东西变了，等着重新列一次。
+    stale: bool,
+    /// 列出来以后要选中并滚到的那个。
+    reveal: Option<Place>,
+    pub scroll: UniformListScrollHandle,
+    _path: Subscription,
+}
+
+pub(super) enum State {
+    Active,
+    Done(Report),
+    /// note 是要多说一句的：服务器上还留着没收拾的东西。
+    Failed { why: Trouble, note: Option<String> },
+}
+
+#[derive(Default)]
+struct Pace(VecDeque<(Instant, u64)>);
+
+impl Pace {
+    fn mark(&mut self, now: Instant, done: u64) {
+        self.0.push_back((now, done));
+        while self.0.len() > 2 && now - self.0[1].0 > PACE {
+            self.0.pop_front();
+        }
+    }
+
+    /// 每秒多少字节。
+    fn speed(&self) -> Option<u64> {
+        let (from, to) = (self.0.front()?, self.0.back()?);
+        let took = (to.0 - from.0).as_secs_f64();
+        (took > 0.).then(|| ((to.1 - from.1) as f64 / took) as u64)
+    }
+}
+
+pub(super) struct Row {
+    pub id: usize,
+    pub from: Entry,
+    to: Place,
+    pub meter: Arc<Meter>,
+    pub state: State,
+    pace: Pace,
+    /// 点一次“上传”的那一批共用：遇到同名的都怎么办。
+    policy: Rc<Cell<Option<Answer>>>,
+}
+
+/// 从列表里去掉、关掉标签，都会停下来。
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.meter.stop();
+    }
+}
+
+impl Row {
+    fn is_up(&self) -> bool {
+        self.from.place.side() == Side::Local
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.state, State::Active)
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(&self.state, State::Done(report) if report.failed == 0)
+    }
+
+    /// 列表里先放正在传的，再放失败的、排队的、传完的。
+    fn rank(&self) -> u8 {
+        match &self.state {
+            State::Active if self.meter.stage() != Stage::Waiting => 0,
+            State::Active => 2,
+            State::Done(report) if report.failed == 0 => 3,
+            State::Done(_) | State::Failed { .. } => 1,
+        }
+    }
+}
+
+/// 一个同名询问。编号用来认准按的是哪一个，手快连点两下也不会把下一个也答了。
+pub(super) struct Asked {
+    pub number: usize,
+    row: usize,
+    pub question: Question,
+}
+
+pub(super) struct Files {
+    focus: FocusHandle,
+    /// 服务器那一栏的标题。
+    pub title: SharedString,
+    /// 没连上时是 None。浏览和传输各走一条。
+    browse: Option<Arc<Lane>>,
+    moving: Option<Arc<Lane>>,
+    pub panes: [Pane; 2],
+    pub rows: Vec<Row>,
+    next_row: usize,
+    /// 最后点的是哪一栏，全选时用。
+    last: Side,
+    turn: Arc<Semaphore>,
+    ask: ui_mpsc::UnboundedSender<(usize, Question)>,
+    /// 等用户回答的同名文件，一个一个问。
+    pub questions: VecDeque<Asked>,
+    next_question: usize,
+    pub same_for_all: bool,
+    /// 断线时没来得及收拾、留在服务器上的，重新连上就收拾。
+    left: Vec<Leftover>,
+    ticking: bool,
+    list: UniformListScrollHandle,
+    _questions: Task<()>,
+}
+
+impl EventEmitter<Wish> for Files {}
+
+/// 出错原因换成人话。reading 表示是在读那边的东西，不是写。
+pub(super) fn explain(why: &Trouble, reading: bool) -> String {
+    match why {
+        Trouble::Denied(Side::Remote) if reading => copy::REMOTE_UNREADABLE.into(),
+        Trouble::Denied(Side::Remote) => copy::REMOTE_UNWRITABLE.into(),
+        Trouble::Denied(Side::Local) => copy::LOCAL_DENIED.into(),
+        Trouble::Missing(Side::Remote) => copy::REMOTE_MISSING.into(),
+        Trouble::Missing(Side::Local) => copy::LOCAL_MISSING.into(),
+        Trouble::Taken => copy::NAME_TAKEN.into(),
+        Trouble::Clash => copy::NAME_CLASH.into(),
+        Trouble::Full => copy::LOCAL_FULL.into(),
+        Trouble::Odd => copy::FILE_ODD.into(),
+        Trouble::NoSftp => copy::NO_SFTP.into(),
+        Trouble::Refused => copy::REMOTE_REFUSED.into(),
+        Trouble::Short => copy::FILE_SHORT.into(),
+        Trouble::Huge => copy::FOLDER_HUGE.into(),
+        Trouble::Lost => copy::TRANSFER_LOST.into(),
+        Trouble::Stopped => "已取消".into(),
+        Trouble::Other(why) => why.clone(),
+    }
+}
+
+/// `2.0 KB`、`36 KB`、`48.6 MB`、`312 MB`。
+pub(super) fn size(bytes: u64) -> String {
+    let unit = unit_of(bytes);
+    format!("{} {}", in_unit(bytes, unit), UNITS[unit])
+}
+
+const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+
+fn unit_of(bytes: u64) -> usize {
+    // 999.5 起就换大一级的单位，不出现 1000 KB。
+    let mut unit = 0;
+    let mut value = bytes as f64;
+    while value >= 999.5 && unit + 1 < UNITS.len() {
+        value /= 1024.;
+        unit += 1;
+    }
+    unit
+}
+
+fn in_unit(bytes: u64, unit: usize) -> String {
+    let value = bytes as f64 / 1024_f64.powi(unit as i32);
+    let tenth = (value * 10.).round() / 10.;
+    if unit == 0 || value >= 99.95 || tenth >= 10. && tenth.fract() == 0. {
+        format!("{value:.0}")
+    } else {
+        format!("{tenth:.1}")
+    }
+}
+
+/// 传了多少，用总大小的单位：`22.8 / 48.6 MB`。
+fn amount(done: u64, total: u64) -> String {
+    let unit = unit_of(total);
+    format!("{} / {} {}", in_unit(done.min(total), unit), in_unit(total, unit), UNITS[unit])
+}
+
+/// 今年的写 `12-23 10:12`，别的年份写 `2025-12-23`。
+pub(super) fn time(seconds: Option<i64>) -> String {
+    let zone = jiff::tz::TimeZone::system();
+    let at = seconds.and_then(|seconds| jiff::Timestamp::from_second(seconds).ok());
+    let Some(at) = at.map(|at| at.to_zoned_datetime(zone.clone())) else {
+        return "—".into();
+    };
+    let now = jiff::Timestamp::now().to_zoned_datetime(zone);
+    let form = if at.year() == now.year() { "%m-%d %H:%M" } else { "%Y-%m-%d" };
+    at.strftime(form).to_string()
+}
+
+/// 按后缀挑图标。
+pub(super) fn picture(entry: &Entry) -> (&'static str, u32) {
+    let ending = entry.name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase());
+    let name = match (entry.kind, entry.link) {
+        (Kind::Folder, true) => return ("folder-symlink", PRIMARY),
+        (Kind::Folder, false) => return ("folder", PRIMARY),
+        (_, true) => "file-symlink",
+        _ => match ending.as_deref().unwrap_or_default() {
+            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => "file-archive",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "heic" => "file-image",
+            "html" | "htm" | "css" | "js" | "ts" | "jsx" | "tsx" | "vue" | "json" | "xml" | "yml"
+            | "yaml" | "toml" | "sh" | "bash" | "zsh" | "bat" | "ps1" | "py" | "rb" | "go" | "rs"
+            | "c" | "h" | "cpp" | "java" | "php" | "lua" | "sql" => "file-code",
+            "txt" | "md" | "log" | "conf" | "cfg" | "cnf" | "ini" | "env" | "csv" | "pdf" | "doc"
+            | "docx" => "file-text",
+            _ => "file",
+        },
+    };
+    (name, TEXT_3)
+}
+
+fn find(rows: &[Row], id: usize) -> Option<usize> {
+    rows.binary_search_by_key(&id, |row| row.id).ok()
+}
+
+/// 文件夹在前，隐藏的（点开头的）在后，各自再按选的那列排。
+fn arrange(entries: &mut [Entry], (by, down): (Column, bool)) {
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+    match by {
+        Column::Name => {}
+        Column::Size => entries.sort_by_key(|entry| entry.size),
+        Column::Modified => entries.sort_by_key(|entry| entry.modified),
+    }
+    if down {
+        entries.reverse();
+    }
+    entries.sort_by_key(|entry| (entry.kind != Kind::Folder, entry.name.starts_with('.')));
+}
+
+impl Pane {
+    fn new(side: Side, window: &mut Window, cx: &mut Context<Files>) -> Self {
+        let at = match side {
+            Side::Local => Place::local_home(),
+            Side::Remote => Place::remote_home(),
+        };
+        let shown = at.shown();
+        let path = cx.new(|cx| InputState::new(window, cx).default_value(shown));
+        let _path = cx.subscribe_in(&path, window, move |this, path, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let typed = path.read(cx).value().trim().to_string();
+                let to = this.panes[side as usize].at.typed(&typed);
+                this.go(side, to, window, cx);
+            }
+        });
+        Self {
+            at,
+            entries: Vec::new(),
+            picked: HashSet::new(),
+            anchor: None,
+            sort: (Column::Name, false),
+            path,
+            trouble: None,
+            loaded: false,
+            leaving: false,
+            loading: None,
+            deleting: None,
+            stale: false,
+            reveal: None,
+            scroll: UniformListScrollHandle::new(),
+            _path,
+        }
+    }
+
+    /// 列完了，也没有等着重新列的。
+    #[cfg(feature = "selftest")]
+    pub fn is_settled(&self) -> bool {
+        self.loaded && !self.stale && self.loading.is_none() && self.deleting.is_none()
+    }
+
+    /// 列表里的就是 at 这个文件夹里的，没有正要去别处。
+    fn is_open(&self) -> bool {
+        self.loaded && !self.leaving && self.trouble.is_none()
+    }
+
+    /// 能不能在这里新建、改名、删除。
+    pub fn is_usable(&self) -> bool {
+        self.is_open() && self.deleting.is_none() && !self.at.is_drives()
+    }
+
+    /// 选中的，按列表里的顺序。
+    pub fn chosen(&self) -> Vec<Entry> {
+        self.entries.iter().filter(|entry| self.picked.contains(&entry.place)).cloned().collect()
+    }
+
+    fn pick(&mut self, index: usize, shift: bool, add: bool) {
+        let Some(place) = self.entries.get(index).map(|entry| entry.place.clone()) else {
+            return;
+        };
+        let anchor = self.anchor.as_ref();
+        let from = anchor.and_then(|a| self.entries.iter().position(|entry| entry.place == *a));
+        if let (true, Some(from)) = (shift, from) {
+            let range = from.min(index)..=from.max(index);
+            self.picked = self.entries[range].iter().map(|entry| entry.place.clone()).collect();
+            return;
+        }
+        if !add {
+            self.picked.clear();
+        }
+        if !self.picked.remove(&place) {
+            self.picked.insert(place.clone());
+        }
+        self.anchor = Some(place);
+    }
+
+    fn pick_all(&mut self) {
+        self.picked = self.entries.iter().map(|entry| entry.place.clone()).collect();
+    }
+}
+
+impl Files {
+    pub fn new(title: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (ask, mut asked) = ui_mpsc::unbounded();
+        let _questions = cx.spawn(async move |this, cx| {
+            while let Some((row, question)) = asked.next().await {
+                if this.update(cx, |this, cx| this.asked(row, question, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            focus: cx.focus_handle(),
+            title,
+            browse: None,
+            moving: None,
+            panes: [Pane::new(Side::Local, window, cx), Pane::new(Side::Remote, window, cx)],
+            rows: Vec::new(),
+            next_row: 0,
+            last: Side::Local,
+            turn: Arc::new(Semaphore::new(AT_ONCE)),
+            ask,
+            questions: VecDeque::new(),
+            next_question: 0,
+            same_for_all: false,
+            left: Vec::new(),
+            ticking: false,
+            list: UniformListScrollHandle::new(),
+            _questions,
+        }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn lane(&self) -> Option<Arc<Lane>> {
+        self.browse.clone()
+    }
+
+    pub fn pane(&self, side: Side) -> &Pane {
+        &self.panes[side as usize]
+    }
+
+    fn pane_mut(&mut self, side: Side) -> &mut Pane {
+        &mut self.panes[side as usize]
+    }
+
+    pub fn connected(&mut self, link: Arc<Link>, cx: &mut Context<Self>) {
+        self.browse = Some(Lane::new(link.clone()));
+        let moving = Lane::new(link);
+        let left = std::mem::take(&mut self.left);
+        if !left.is_empty() {
+            let moving = moving.clone();
+            let sweeping = files::background(async move { Ok(moving.sweep(left).await) });
+            cx.spawn(async move |this, cx| {
+                // 没收拾成的留着，下次连上再试。
+                if let Ok(still) = sweeping.await {
+                    let _ = this.update(cx, |this, _| this.left.extend(still));
+                }
+            })
+            .detach();
+        }
+        self.moving = Some(moving);
+        self.pane_mut(Side::Remote).loaded = false;
+    }
+
+    /// 断开了。正在传的停下来，能删的半截文件会删掉。
+    pub fn disconnected(&mut self, cx: &mut Context<Self>) {
+        self.browse = None;
+        self.moving = None;
+        self.questions.clear();
+        for pane in &mut self.panes {
+            pane.loading = None;
+            pane.deleting = None;
+            // 走到一半断了，重新连上后再列一次。
+            pane.loaded &= !std::mem::take(&mut pane.leaving);
+        }
+        for row in self.rows.iter().filter(|row| row.is_active()) {
+            row.meter.stop();
+        }
+        cx.notify();
+    }
+
+    /// 切到这一页。没列过的才列，来回切不会重新加载。
+    pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for side in [Side::Local, Side::Remote] {
+            let pane = self.pane(side);
+            if !pane.loaded && pane.loading.is_none() {
+                let to = pane.at.clone();
+                self.go(side, to, window, cx);
+            }
+        }
+    }
+
+    pub fn go(&mut self, side: Side, to: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(side, to, true, window, cx);
+    }
+
+    fn reload(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane_mut(side);
+        if pane.loading.is_some() {
+            // 用户可能正要去别的文件夹，不能抢了。等列完再说。
+            pane.stale = true;
+            return self.tick(window, cx);
+        }
+        let at = pane.at.clone();
+        self.load(side, at, false, window, cx);
+    }
+
+    fn up(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane_mut(side);
+        if let Some(up) = pane.at.parent() {
+            pane.reveal = Some(pane.at.clone());
+            self.go(side, up, window, cx);
+        }
+    }
+
+    /// travel 表示是用户要去的，路径栏跟着变；自己刷新的不动路径栏，免得冲掉正在打的字。
+    fn load(
+        &mut self,
+        side: Side,
+        to: Place,
+        travel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lane) = self.browse.clone() else {
+            return;
+        };
+        let wanted = to.clone();
+        let pane = self.pane_mut(side);
+        let sort = pane.sort;
+        // 几万个文件排一次要一会儿，也在后台做。
+        let opening = files::background(async move {
+            let (at, mut entries) = lane.open(to).await?;
+            arrange(&mut entries, sort);
+            Ok((at, entries))
+        });
+        pane.stale = false;
+        pane.leaving = travel;
+        pane.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = opening.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let pane = this.pane_mut(side);
+                pane.loading = None;
+                pane.leaving = false;
+                // 列的时候又换了一种排法。
+                let resort = pane.sort != sort;
+                this.arrived(side, wanted, found, travel, window, cx);
+                if resort {
+                    let pane = this.pane_mut(side);
+                    arrange(&mut pane.entries, pane.sort);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn arrived(
+        &mut self,
+        side: Side,
+        wanted: Place,
+        found: Result<(Place, Vec<Entry>), Trouble>,
+        travel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane_mut(side);
+        pane.loaded = true;
+        let at = match found {
+            Ok((at, entries)) => {
+                pane.entries = entries;
+                pane.trouble = None;
+                at
+            }
+            Err(why) => {
+                pane.entries.clear();
+                pane.trouble = Some(why);
+                wanted
+            }
+        };
+        if at != pane.at {
+            pane.picked.clear();
+            pane.anchor = None;
+            pane.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            pane.at = at;
+        }
+        if !pane.picked.is_empty() {
+            let here: HashSet<_> = pane.entries.iter().map(|entry| &entry.place).collect();
+            pane.picked.retain(|place| here.contains(place));
+        }
+        if let Some(place) = pane.reveal.take()
+            && let Some(index) = pane.entries.iter().position(|entry| entry.place == place)
+        {
+            pane.picked = HashSet::from([place.clone()]);
+            pane.anchor = Some(place);
+            pane.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
+        if travel {
+            let (path, shown) = (pane.path.clone(), pane.at.shown());
+            path.update(cx, |path, cx| path.set_value(shown, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 新建或改名以后：重新列一次，选中那个。
+    pub fn reveal(&mut self, side: Side, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_mut(side).reveal = Some(place);
+        self.reload(side, window, cx);
+    }
+
+    pub fn delete(
+        &mut self,
+        side: Side,
+        what: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lane) = self.browse.clone() else {
+            return;
+        };
+        let deleting = files::background(async move { lane.delete(what).await });
+        self.pane_mut(side).deleting = Some(cx.spawn_in(window, async move |this, cx| {
+            let end = deleting.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.pane_mut(side).deleting = None;
+                if let Err(why) = end {
+                    let note = Notification::new()
+                        .message(format!("没删掉：{}", explain(&why, false)))
+                        .with_type(NotificationType::Warning);
+                    window.push_notification(note, cx);
+                }
+                this.reload(side, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn can_send(&self, side: Side) -> bool {
+        let other = if side == Side::Local { Side::Remote } else { Side::Local };
+        let (from, to) = (self.pane(side), self.pane(other));
+        // “此电脑”那一层只有盘符，放不了文件。
+        let ready = |pane: &Pane| pane.is_open() && !pane.at.is_drives();
+        !from.picked.is_empty() && ready(from) && ready(to)
+    }
+
+    /// 把这一栏选中的传到另一栏正开着的文件夹里。
+    pub fn send(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send(side) {
+            return;
+        }
+        let other = if side == Side::Local { Side::Remote } else { Side::Local };
+        let to = self.pane(other).at.clone();
+        let policy = Rc::new(Cell::new(None));
+        for from in self.pane(side).chosen() {
+            let id = self.next_row;
+            self.next_row += 1;
+            self.rows.push(Row {
+                id,
+                from,
+                to: to.clone(),
+                meter: Meter::new(0),
+                state: State::Active,
+                pace: Pace::default(),
+                policy: policy.clone(),
+            });
+            self.begin(self.rows.len() - 1, window, cx);
+        }
+    }
+
+    /// 编号越来越大，去掉几行也不会乱，所以能很快找到。
+    fn find(&self, id: usize) -> Option<usize> {
+        find(&self.rows, id)
+    }
+
+    fn begin(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let lane = self.moving.clone();
+        let row = &mut self.rows[index];
+        let id = row.id;
+        let Some(lane) = lane else {
+            row.state = State::Failed { why: Trouble::Lost, note: None };
+            return;
+        };
+        let meter = Meter::new(row.from.size);
+        row.meter = meter.clone();
+        row.state = State::Active;
+        row.pace = Pace::default();
+        let to = row.to.clone();
+        let end = transfer::start(Job {
+            lane,
+            turn: self.turn.clone(),
+            from: row.from.clone(),
+            to: to.clone(),
+            meter: meter.clone(),
+            row: id,
+            ask: self.ask.clone(),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let end = end.await.unwrap_or(Err(Trouble::Lost));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finished(id, to, end, meter.take_left(), window, cx)
+            });
+        })
+        .detach();
+        self.tick(window, cx);
+        cx.notify();
+    }
+
+    fn finished(
+        &mut self,
+        id: usize,
+        to: Place,
+        end: Result<Report, Trouble>,
+        left: Vec<Leftover>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lost = self.moving.is_none();
+        self.questions.retain(|asked| asked.row != id);
+        let old = left.iter().find_map(|left| match left {
+            Leftover::Old { aside, .. } => {
+                let name = Place::Remote(aside.clone()).shown();
+                let name = name.rsplit('/').next().unwrap_or_default().to_string();
+                Some(copy::TRANSFER_ASIDE.replace("{name}", &name))
+            }
+            Leftover::Part(_) => None,
+        });
+        let note = old.or_else(|| (!left.is_empty()).then(|| copy::TRANSFER_LEFT.into()));
+        // 提问时没断，回答前断了的，也算断线。
+        if let Some(index) = self.find(id) {
+            self.rows[index].state = match end {
+                Ok(report) => State::Done(report),
+                Err(why) => {
+                    let why = if lost && why == Trouble::Stopped { Trouble::Lost } else { why };
+                    State::Failed { why, note }
+                }
+            };
+        }
+        self.left.extend(left);
+        // 目标文件夹正开着就重新列一次。很多个一起传完时，合成一次。
+        let pane = self.pane_mut(to.side());
+        pane.stale |= pane.at == to;
+        self.tick(window, cx);
+        cx.notify();
+    }
+
+    pub fn retry(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.find(id) {
+            self.rows[index].policy = Rc::default();
+            self.begin(index, window, cx);
+        }
+    }
+
+    pub fn remove(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.questions.retain(|asked| asked.row != id);
+        self.rows.retain(|row| row.id != id);
+        cx.notify();
+    }
+
+    /// 有东西在传时，每隔一会儿更新一次画面。都停了就不再动，不费电。
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.ticking, true) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let more = this.update_in(cx, |this, window, cx| {
+                    let now = Instant::now();
+                    for row in this.rows.iter_mut().filter(|row| row.is_active()) {
+                        if row.meter.stage() == Stage::Moving {
+                            row.pace.mark(now, row.meter.done());
+                        }
+                    }
+                    for side in [Side::Local, Side::Remote] {
+                        if this.pane(side).stale && this.pane(side).loading.is_none() {
+                            this.reload(side, window, cx);
+                        }
+                    }
+                    cx.notify();
+                    this.ticking = this.rows.iter().any(Row::is_active)
+                        || this.browse.is_some() && this.panes.iter().any(|pane| pane.stale);
+                    this.ticking
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn asked(&mut self, id: usize, question: Question, cx: &mut Context<Self>) {
+        // 这一行已经被去掉的，不回答就等于取消。
+        let Some(index) = self.find(id) else {
+            return;
+        };
+        match self.rows[index].policy.get() {
+            Some(answer) => _ = question.reply.send(answer),
+            None => {
+                let number = self.next_question;
+                self.next_question += 1;
+                self.questions.push_back(Asked { number, row: id, question });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 回答最前面那个，number 对不上就不理。勾了“都这样处理”，同一批里排着的也一起答了。
+    pub fn answer(&mut self, number: usize, answer: Answer, cx: &mut Context<Self>) {
+        let Some(asked) = self.questions.pop_front_if(|asked| asked.number == number) else {
+            return;
+        };
+        let _ = asked.question.reply.send(answer);
+        let rows = &self.rows;
+        let policy = |id: usize| find(rows, id).map(|index| rows[index].policy.clone());
+        if std::mem::take(&mut self.same_for_all)
+            && let Some(ours) = policy(asked.row)
+        {
+            ours.set(Some(answer));
+            let (same, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.questions)
+                .into_iter()
+                .partition(|next| policy(next.row).is_some_and(|theirs| Rc::ptr_eq(&theirs, &ours)));
+            for next in same {
+                let _ = next.question.reply.send(answer);
+            }
+            self.questions = rest.into();
+        }
+        cx.notify();
+    }
+
+    /// 同名的那个是在上传还是下载时碰到的。
+    pub fn asking_about(&self) -> Option<(&Asked, bool)> {
+        let asked = self.questions.front()?;
+        Some((asked, self.rows[self.find(asked.row)?].is_up()))
+    }
+
+    fn click(
+        &mut self,
+        side: Side,
+        index: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.last = side;
+        let modifiers = event.modifiers();
+        let add = modifiers.secondary(cx);
+        let pane = self.pane_mut(side);
+        if event.click_count() == 2 && !modifiers.shift && !add {
+            if let Some(entry) = pane.entries.get(index)
+                && entry.kind == Kind::Folder
+            {
+                let to = entry.place.clone();
+                self.go(side, to, window, cx);
+            }
+            return;
+        }
+        pane.pick(index, modifiers.shift, add);
+        cx.notify();
+    }
+
+    /// 全选刚才点过的那一栏。
+    fn pick_all(&mut self, cx: &mut Context<Self>) {
+        self.pane_mut(self.last).pick_all();
+        cx.notify();
+    }
+
+    fn sort_by(&mut self, side: Side, column: Column, cx: &mut Context<Self>) {
+        let pane = self.pane_mut(side);
+        pane.sort = (column, pane.sort.0 == column && !pane.sort.1);
+        arrange(&mut pane.entries, pane.sort);
+        cx.notify();
+    }
+
+    fn render_pane(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let pane = self.pane(side);
+        let chosen = pane.picked.len();
+        let (sign, tone, title) = match side {
+            Side::Local => ("monitor", TEXT_2, "本地文件".into()),
+            Side::Remote => ("server", PRIMARY, self.title.clone()),
+        };
+        let idle = pane.is_usable();
+        let key = side as usize;
+        let wish = |make: fn(Side) -> Wish| {
+            cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(make(side)))
+        };
+        card()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(44.))
+                    .pl(px(16.))
+                    .pr(px(10.))
+                    .gap(px(8.))
+                    .child(icon(sign, 17., tone))
+                    .child(
+                        text(title, 13.5, TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(tool(("new", key), "folder-plus", idle, wish(Wish::NewFolder)))
+                    .child(tool(("rename", key), "pencil", idle && chosen == 1, wish(Wish::Rename)))
+                    .child(tool(("trash", key), "trash", idle && chosen > 0, wish(Wish::Delete))),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(38.))
+                    .px(px(12.))
+                    .pb(px(10.))
+                    .gap(px(6.))
+                    .child(tool(
+                        ("up", key),
+                        "arrow-up",
+                        pane.loaded && pane.at.parent().is_some(),
+                        cx.listener(move |this, _, window, cx| this.up(side, window, cx)),
+                    ))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            gpui::Styled::h(Input::new(&pane.path).small(), px(28.))
+                                .bg(rgb(0xf1f5fd))
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT_2)),
+                        ),
+                    )
+                    .child(tool(
+                        ("reload", key),
+                        "refresh-cw",
+                        pane.loaded,
+                        cx.listener(move |this, _, window, cx| {
+                            let at = this.pane(side).at.clone();
+                            this.go(side, at, window, cx)
+                        }),
+                    )),
+            )
+            .child(self.render_head(side, cx))
+            .child(
+                div()
+                    .id(("body", key))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(4.))
+                    // 空白处点一下取消选择，右键是新建文件夹。
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.last = side;
+                        this.pane_mut(side).picked.clear();
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.pane_mut(side).picked.clear();
+                            cx.emit(Wish::Menu(side, event.position));
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.render_body(side, cx)),
+            )
+            .child(self.render_foot(side, cx))
+    }
+
+    fn render_head(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let (by, down) = self.pane(side).sort;
+        let head = |column: Column, label: &'static str| {
+            row()
+                .id((label, side as usize))
+                .gap(px(3.))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .child(text(label, 11.5, TEXT_3))
+                .when(by == column && (down || column != Column::Name), |this| {
+                    this.child(icon(if down { "chevron-down" } else { "chevron-up" }, 12., TEXT_3))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.sort_by(side, column, cx)))
+        };
+        columns(
+            head(Column::Name, "名称"),
+            head(Column::Size, "大小").justify_end(),
+            head(Column::Modified, "修改时间").justify_end(),
+        )
+        .flex_none()
+        .h(px(26.))
+        .mx(px(8.))
+        .border_b_1()
+        .border_color(rgb(LINE))
+    }
+
+    fn render_body(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.pane(side);
+        let say = |sign: &'static str, tone: u32, what: String| {
+            col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .px(px(24.))
+                .child(icon(sign, 26., tone))
+                .child(text(what, 12.5, TEXT_2).text_center())
+                .into_any_element()
+        };
+        if let Some(why) = &pane.trouble {
+            return say("triangle-alert", RED, explain(why, true));
+        }
+        if !pane.loaded {
+            return row()
+                .size_full()
+                .justify_center()
+                .gap(px(8.))
+                .child(Spinner::new().small())
+                .child(text("正在打开", 12.5, TEXT_2))
+                .into_any_element();
+        }
+        if pane.entries.is_empty() {
+            return say("folder-open", TEXT_3, copy::FOLDER_EMPTY.into());
+        }
+        let list = uniform_list(
+            ("list", side as usize),
+            pane.entries.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range.map(|index| this.render_entry(side, index, cx)).collect()
+            }),
+        )
+        .size_full()
+        .track_scroll(&pane.scroll);
+        div()
+            .size_full()
+            .child(list)
+            .child(Scrollbar::vertical(&pane.scroll).viewport_from_layout())
+            .into_any_element()
+    }
+
+    fn render_entry(&self, side: Side, index: usize, cx: &mut Context<Self>) -> Div {
+        let pane = self.pane(side);
+        let entry = &pane.entries[index];
+        let on = |index: Option<usize>| {
+            index
+                .and_then(|index| pane.entries.get(index))
+                .is_some_and(|entry| pane.picked.contains(&entry.place))
+        };
+        let picked = on(Some(index));
+        let tone = if picked { TEXT_2 } else { TEXT_3 };
+        let (sign, color) = picture(entry);
+        let bytes = if entry.kind == Kind::File { size(entry.size) } else { "—".into() };
+        let line = columns(
+            row()
+                .gap(px(9.))
+                .min_w_0()
+                .child(icon(sign, 16., color))
+                .child(text(entry.name.clone(), 13., TEXT).flex_1().min_w_0().truncate()),
+            text(bytes, 12., tone).text_right(),
+            text(time(entry.modified), 12., tone).text_right(),
+        )
+        .id(("entry", index))
+        .h(px(ROW))
+        .map(|this| match picked {
+            // 连着选中的几行拼成一整块，只有两头是圆角。
+            true => this
+                .bg(rgb(ACTIVE))
+                .when(!on(index.checked_sub(1)), |this| this.rounded_t(px(6.)))
+                .when(!on(Some(index + 1)), |this| this.rounded_b(px(6.))),
+            false => this.rounded(px(6.)).hover(|style| style.bg(rgb(TILE))),
+        })
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.click(side, index, event, window, cx)
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let pane = this.pane_mut(side);
+                let Some(place) = pane.entries.get(index).map(|entry| entry.place.clone()) else {
+                    return;
+                };
+                if !pane.picked.contains(&place) {
+                    pane.pick(index, false, false);
+                }
+                cx.emit(Wish::Menu(side, event.position));
+                cx.notify();
+            }),
+        );
+        div().w_full().px(px(8.)).child(line)
+    }
+
+    fn render_foot(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let pane = self.pane(side);
+        // 每次刷新都会算，只数，不把清单复制一遍。
+        let (mut files, mut bytes) = (0, 0);
+        if !pane.picked.is_empty() {
+            for entry in &pane.entries {
+                if entry.kind == Kind::File && pane.picked.contains(&entry.place) {
+                    files += 1;
+                    bytes += entry.size;
+                }
+            }
+        }
+        let (count, tone) = match pane.picked.len() {
+            _ if pane.deleting.is_some() => ("正在删除".into(), TEXT_2),
+            _ if pane.trouble.is_some() || !pane.loaded => (String::new(), TEXT_3),
+            0 => (format!("共 {} 项", pane.entries.len()), TEXT_3),
+            // 只选了文件夹时不知道多大，不写。
+            some if files == 0 => (format!("选中 {some} 项"), TEXT_2),
+            some => (format!("选中 {some} 项，共 {}", size(bytes)), TEXT_2),
+        };
+        let (label, sign) = match side {
+            Side::Local => ("上传", "upload"),
+            Side::Remote => ("下载", "download"),
+        };
+        let send = button((label, side as usize), label).icon(sign).primary().small();
+        let send = match self.can_send(side) {
+            true => send.on_click(cx.listener(move |this, _, window, cx| this.send(side, window, cx))),
+            false => send,
+        };
+        row()
+            .flex_none()
+            .h(px(44.))
+            .pl(px(18.))
+            .pr(px(12.))
+            .justify_between()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(text(count, 12., tone))
+            .child(send.build())
+    }
+
+    fn render_transfers(&self, cx: &mut Context<Self>) -> Div {
+        let mut order: Vec<_> = (0..self.rows.len()).collect();
+        order.sort_by_key(|index| self.rows[*index].rank());
+        let done = self.rows.iter().any(Row::is_done);
+        let list = uniform_list(
+            "transfers",
+            order.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                // 排好序以后列表可能又短了，取不到就不画。
+                let at = |line: usize| Some((line, this.rows.get(*order.get(line)?)?));
+                range.filter_map(at).map(|(line, row)| this.render_row(line, row, cx)).collect()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.list);
+        card()
+            .flex_none()
+            .h(px(196.))
+            .overflow_hidden()
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(40.))
+                    .pl(px(16.))
+                    .pr(px(12.))
+                    .gap(px(8.))
+                    .child(icon("arrow-up-down", 16., PRIMARY))
+                    .child(text("传输列表", 13.5, TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(badge(self.rows.len().to_string(), false))
+                    .child(div().flex_1())
+                    .when(done, |this| {
+                        this.child(
+                            clickable(row().id("tidy").h(px(26.)).px(px(8.)).rounded(px(6.)))
+                                .child(text("清除已完成", 12., TEXT_2))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rows.retain(|row| !row.is_done());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(Scrollbar::vertical(&self.list).viewport_from_layout()),
+            )
+    }
+
+    fn render_row(&self, line: usize, item: &Row, cx: &mut Context<Self>) -> Div {
+        let id = item.id;
+        let (sign, way) = if item.is_up() { ("arrow-up", "上传") } else { ("arrow-down", "下载") };
+        let wide = |sign: Option<&'static str>, tone: u32, what: String| {
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(7.))
+                .children(sign.map(|sign| icon(sign, 15., tone)))
+                .child(text(what, 12., tone).flex_1().min_w_0().truncate())
+        };
+        let failed = |why: String| wide(Some("triangle-alert"), RED, format!("失败：{why}"));
+        // 失败原因可能比较长，鼠标停上去看全。
+        let mut full = None;
+        let waiting = self.questions.iter().any(|asked| asked.row == id);
+        let body = match &item.state {
+            State::Active if waiting => wide(None, TEXT_2, "有同名文件，等你选".into()),
+            State::Active => match item.meter.stage() {
+                Stage::Waiting => wide(None, TEXT_3, "排队中".into()),
+                Stage::Counting => wide(None, TEXT_3, "正在清点".into()),
+                Stage::Moving => self.render_progress(item),
+            },
+            State::Done(report) => match &report.first {
+                Some((name, why)) => {
+                    let why = explain(why, !item.is_up());
+                    let why = format!("{} 个没传成，{name}：{why}", report.failed);
+                    full = Some(why.clone());
+                    failed(why)
+                }
+                None if report.sent == 0 && report.skipped > 0 => {
+                    wide(None, TEXT_3, "已跳过".into())
+                }
+                None => {
+                    let mut what = String::from("已完成");
+                    if report.skipped > 0 {
+                        what += &format!("，跳过 {} 个同名的", report.skipped);
+                    }
+                    if report.odd > 0 {
+                        what += &copy::FILES_ODD.replace("{n}", &report.odd.to_string());
+                    }
+                    wide(Some("circle-check"), GREEN_TEXT, what)
+                }
+            },
+            State::Failed { note: Some(note), .. } => {
+                full = Some(note.clone());
+                failed(note.clone())
+            }
+            State::Failed { why, .. } => {
+                let why = explain(why, !item.is_up());
+                full = Some(why.clone());
+                failed(why)
+            }
+        };
+        let again = matches!(item.rank(), 1);
+        let line = row()
+            .id(("row", id))
+            .h(px(ROW))
+            .pl(px(10.))
+            .pr(px(4.))
+            .gap(px(12.))
+            .rounded(px(6.))
+            .when(line % 2 == 1, |this| this.bg(rgb(0xf6f9ff)))
+            .when_some(full, |this, full| {
+                this.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                })
+            })
+            .child(
+                row()
+                    .flex_none()
+                    .w(px(58.))
+                    .gap(px(5.))
+                    .child(icon(sign, 14., PRIMARY))
+                    .child(text(way, 12., TEXT_2)),
+            )
+            .child(text(item.from.name.clone(), 12.5, TEXT).flex_none().w(px(190.)).truncate())
+            .child(body)
+            .child(
+                row()
+                    .flex_none()
+                    .w(px(56.))
+                    .justify_end()
+                    .when(again, |this| {
+                        this.child(tool(
+                            ("again", id),
+                            "rotate-cw",
+                            true,
+                            cx.listener(move |this, _, window, cx| this.retry(id, window, cx)),
+                        ))
+                    })
+                    .child(tool(
+                        ("drop", id),
+                        "x",
+                        true,
+                        cx.listener(move |this, _, _, cx| this.remove(id, cx)),
+                    )),
+            );
+        div().w_full().px(px(8.)).child(line)
+    }
+
+    fn render_progress(&self, item: &Row) -> Div {
+        let (done, total) = (item.meter.done(), item.meter.total());
+        // 空文件一眨眼就传完，不用算。
+        let part = if total == 0 { 1. } else { (done as f32 / total as f32).min(1.) };
+        let speed = item.pace.speed().map(|speed| format!("{}/s", size(speed)));
+        let number = |width: f32, what: String, tone: u32| {
+            text(what, 12., tone).flex_none().w(px(width)).text_right()
+        };
+        row()
+            .flex_1()
+            .min_w_0()
+            .gap(px(12.))
+            .child(
+                div().flex_1().h(px(6.)).rounded(px(3.)).bg(rgb(0xdfeaff)).child(
+                    div().h_full().rounded(px(3.)).bg(rgb(0x2f74f6)).w(gpui::relative(part)),
+                ),
+            )
+            // 没真传完就不写 100%。
+            .child(number(44., format!("{:.0}%", (part * 100.).floor()), TEXT_2))
+            .child(number(124., amount(done, total), TEXT_3))
+            .child(number(78., speed.unwrap_or_default(), TEXT_2))
+    }
+}
+
+const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
+
+/// 三列：名字占剩下的，大小和时间定宽。
+fn columns(name: impl IntoElement, size: impl IntoElement, time: impl IntoElement) -> Div {
+    row()
+        .px(px(10.))
+        .gap(px(10.))
+        .child(div().flex_1().min_w_0().child(name))
+        .child(div().flex_none().w(px(74.)).child(size))
+        .child(div().flex_none().w(px(92.)).child(time))
+}
+
+/// 小图标按钮，现在不能用就变灰。
+fn tool(
+    id: impl Into<gpui::ElementId>,
+    name: &str,
+    on: bool,
+    go: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let this = icon_button(id, name, 16.);
+    if on { clickable(this).on_click(go) } else { this.opacity(0.4).cursor_not_allowed() }
+}
+
+impl Render for Files {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        col()
+            .track_focus(&self.focus)
+            .key_context("SshFiles")
+            .on_action(cx.listener(|this, _: &PickAll, _, cx| this.pick_all(cx)))
+            .size_full()
+            .gap(px(12.))
+            .p(px(12.))
+            .bg(rgb(PAGE))
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .gap(px(12.))
+                    .child(self.render_pane(Side::Local, cx))
+                    .child(self.render_pane(Side::Remote, cx)),
+            )
+            .when(!self.rows.is_empty(), |this| this.child(self.render_transfers(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_like_the_drafts() {
+        const KB: f64 = 1024.;
+        const MB: f64 = 1024. * KB;
+        for (bytes, want) in [
+            (0., "0 B"),
+            (999., "999 B"),
+            (1023., "1.0 KB"),
+            (2. * KB, "2.0 KB"),
+            (8.2 * KB, "8.2 KB"),
+            (36. * KB, "36 KB"),
+            (999.6 * KB, "1.0 MB"),
+            (48.6 * MB, "48.6 MB"),
+            (99.97 * MB, "100 MB"),
+            (312. * MB, "312 MB"),
+            (1024. * MB, "1.0 GB"),
+        ] {
+            assert_eq!(size(bytes as u64), want);
+        }
+        assert_eq!(amount((22.8 * MB) as u64, (48.6 * MB) as u64), "22.8 / 48.6 MB");
+        assert_eq!(amount((193. * MB) as u64, (312. * MB) as u64), "193 / 312 MB");
+        assert_eq!(amount(9, 5), "5 / 5 B");
+    }
+
+    #[test]
+    fn speed_follows_the_last_few_seconds() {
+        let start = Instant::now();
+        let mut pace = Pace::default();
+        assert_eq!(pace.speed(), None);
+        for second in 0..10 {
+            // 前 5 秒每秒 100，后面停住了。
+            pace.mark(start + Duration::from_secs(second), second.min(5) * 100);
+        }
+        assert_eq!(pace.speed(), Some(0));
+    }
+}

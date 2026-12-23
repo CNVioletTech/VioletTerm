@@ -594,13 +594,14 @@ impl AppView {
                                         this.open_form(None, window, cx)
                                     })),
                             )
-                            .child(soon(quick(
-                                "q-files",
-                                "folder",
-                                (0x4f94ff, 0x1c55f0),
-                                "文件管理",
-                                copy::QUICK_FILES,
-                            ))),
+                            .child(
+                                quick("q-files", "folder", (0x4f94ff, 0x1c55f0), "文件管理", copy::QUICK_FILES)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(ACTIVE)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_files(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
                         row()

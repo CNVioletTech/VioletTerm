@@ -1,7 +1,7 @@
-//! 会话页：终端、右上角工具、快捷命令和状态栏。
+//! 会话页：终端和文件管理两个页签、右上角工具、快捷命令和状态栏。
 
 use super::*;
-use gpui::{AnyElement, FontWeight};
+use gpui::{AnyElement, Div, FontWeight, Stateful};
 use home::soon;
 
 const SHORTCUTS: [&str; 4] = ["df -h", "free -h", "uptime", "ls -lah"];
@@ -11,6 +11,7 @@ impl AppView {
         let id = session.id;
         let view = session.view.clone();
         let finding = session.find.is_some();
+        let on_files = session.tab == Tab::Files;
         let tab = |id: &'static str, name: &str, label: &'static str, active: bool| {
             let tone = if active { PRIMARY } else { TEXT_2 };
             row()
@@ -30,31 +31,16 @@ impl AppView {
             .gap(px(6.))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(tab("t-term", "square-terminal", "终端", true))
-            .child(soon(tab("t-files", "folder", "文件管理", false)))
+            .child(clickable(tab("t-term", "square-terminal", "终端", !on_files)).on_click(
+                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx)),
+            ))
+            .child(clickable(tab("t-files", "folder", "文件管理", on_files)).on_click(
+                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Files, window, cx)),
+            ))
             .child(soon(tab("t-monitor", "activity", "监控", false)))
             .child(div().flex_1())
-            .child(
-                clickable(icon_button_in("find", "search", 16., finding)).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        if finding {
-                            this.close_find(window, cx)
-                        } else {
-                            this.open_find(window, cx)
-                        }
-                    },
-                )),
-            )
-            .child(clickable(icon_button("copy", "copy", 16.)).on_click(cx.listener({
-                let view = view.clone();
-                move |_, _, _, cx| {
-                    view.update(cx, |view, cx| view.copy_selection(cx));
-                }
-            })))
-            .child(clickable(icon_button("clear", "eraser", 16.)).on_click(cx.listener({
-                let view = view.clone();
-                move |_, _, _, cx| view.update(cx, |view, cx| view.clear(cx))
-            })))
+            // 这几个是终端的工具，看文件时收起来。
+            .when(!on_files, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
             .child(soon(tab("ai", "message-square", "AI 助手", false)))
             .child(clickable(icon_button("full", "maximize", 16.)).on_click(cx.listener(
                 |this, _, _, cx| {
@@ -112,28 +98,29 @@ impl AppView {
                     .child(text(state, 11., tone)),
             )
             .child(small(format!("{}@{}:{}", host.user, host.addr, host.port)).flex_1())
-            .child(small(format!("{} × {}", size.cols, size.rows)))
-            .child(small("UTF-8".into()))
-            .child(small("xterm-256color".into()));
+            .when(!on_files, |this| {
+                this.child(small(format!("{} × {}", size.cols, size.rows)))
+                    .child(small("UTF-8".into()))
+                    .child(small("xterm-256color".into()))
+            });
+        let body = div().relative().flex_1().min_h_0();
+        let body = match session.tab {
+            Tab::Terminal => body
+                .pt(px(8.))
+                .pl(px(14.))
+                .pr(px(6.))
+                .child(view)
+                .children(self.find_bar(session, cx)),
+            Tab::Files => body.child(session.files.clone()),
+        };
 
         col()
             .flex_1()
             .min_h_0()
             .bg(rgb(0xffffff))
             .child(tools)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(8.))
-                    .pl(px(14.))
-                    .pr(px(6.))
-                    .child(view)
-                    .children(self.find_bar(session, cx))
-                    .children(self.notice(session, cx)),
-            )
-            .child(commands)
+            .child(body.children(self.notice(session, cx)))
+            .when(!on_files, |this| this.child(commands))
             .child(status)
             .children(session.pending_key.as_ref().map(|pending| {
                 let server = format!("{}:{}", session.host.addr, session.host.port);
@@ -141,6 +128,35 @@ impl AppView {
                     this.answer_key(id, trust, cx)
                 })
             }))
+    }
+
+    fn terminal_tools(
+        &self,
+        id: usize,
+        finding: bool,
+        view: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) -> [Stateful<Div>; 3] {
+        let find = clickable(icon_button_in("find", "search", 16., finding)).on_click(cx.listener(
+            move |this, _, window, cx| {
+                if finding {
+                    this.close_find(window, cx)
+                } else {
+                    this.open_find(window, cx)
+                }
+            },
+        ));
+        let from = view.clone();
+        let copy = clickable(icon_button(("copy", id), "copy", 16.)).on_click(cx.listener(
+            move |_, _, _, cx| {
+                from.update(cx, |view, cx| view.copy_selection(cx));
+            },
+        ));
+        let from = view.clone();
+        let clear = clickable(icon_button(("clear", id), "eraser", 16.)).on_click(cx.listener(
+            move |_, _, _, cx| from.update(cx, |view, cx| view.clear(cx)),
+        ));
+        [find, copy, clear]
     }
 
     /// 没连上或断开时，盖在终端上的说明。断开后的屏幕内容还看得见。

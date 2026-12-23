@@ -2,11 +2,14 @@
 
 mod app;
 mod copy;
+mod files;
 mod secret;
 mod ssh;
 mod store;
 mod term;
 mod term_view;
+mod transfer;
+mod trash;
 mod ui;
 
 use gpui::{

@@ -28,7 +28,9 @@ gpui_kit_assets::icon_assets!(
         SquareTerminal, ChevronDown, ChevronRight, Ellipsis, ShieldCheck, Activity, Bot, Lock, X,
         Copy, Eraser, MessageSquare, Maximize, Palette, PanelLeft, Monitor, Cable, Waypoints,
         Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus, ChevronUp, RefreshCw,
-        CircleCheck, Pencil, CopyPlus, Trash, FolderX
+        CircleCheck, Pencil, CopyPlus, Trash, FolderX, ArrowUp, ArrowDown, ArrowUpDown, RotateCw,
+        Download, File, FileText, FileCode, FileArchive, FileImage, FileSymlink, FolderSymlink,
+        Files
     ]
 );
 
@@ -154,6 +156,7 @@ pub struct Button {
     icon: Option<&'static str>,
     kind: Kind,
     height: Pixels,
+    small: bool,
     click: Option<Click>,
 }
 
@@ -164,6 +167,7 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
         icon: None,
         kind: Kind::Plain,
         height: px(36.),
+        small: false,
         click: None,
     }
 }
@@ -185,6 +189,12 @@ impl Button {
         self.height = px(height);
         self
     }
+    /// 放在列表下面的小号按钮。
+    pub fn small(mut self) -> Self {
+        self.height = px(28.);
+        self.small = true;
+        self
+    }
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.click = Some(Box::new(f));
         self
@@ -202,10 +212,10 @@ impl Button {
             .id(self.id)
             .flex_none()
             .justify_center()
-            .gap(px(8.))
+            .gap(px(if self.small { 6. } else { 8. }))
             .h(self.height)
-            .px(px(16.))
-            .rounded(px(8.))
+            .px(px(if self.small { 12. } else { 16. }))
+            .rounded(px(if self.small { 7. } else { 8. }))
             .map(|this| match kind {
                 Kind::Primary => this
                     .bg(gradient(90., 0x2b6df2, 0x1c55f0))
@@ -214,7 +224,7 @@ impl Button {
                 Kind::Plain => this.bg(rgb(0xffffff)).border_1().border_color(rgb(0xd9e3f3)),
             })
             .when_some(self.icon, |this, name| this.child(icon(name, 16., front)))
-            .child(text(self.label, 13., front).font_weight(gpui::FontWeight::MEDIUM))
+            .child(text(self.label, if self.small { 12.5 } else { 13. }, front).font_weight(gpui::FontWeight::MEDIUM))
             .map(|this| match self.click {
                 Some(click) => this
                     .cursor_pointer()

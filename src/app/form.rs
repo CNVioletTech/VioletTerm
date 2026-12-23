@@ -303,7 +303,7 @@ impl AppView {
                         let Some(test) = &mut form.test else { return };
                         match event {
                             Event::ConfirmKey(pending) => test.pending_key = Some(pending),
-                            Event::Connected => test.state = TestState::Passed(test.since.elapsed()),
+                            Event::Connected(_) => test.state = TestState::Passed(test.since.elapsed()),
                             Event::Failed(why) => {
                                 let (title, detail) = explain(&why);
                                 test.pending_key = None;

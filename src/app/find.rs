@@ -16,7 +16,8 @@ impl AppView {
         let Some(id) = self.active.filter(|_| self.dialog.is_none()) else {
             return;
         };
-        let Some(session) = self.session(id) else {
+        // 查找条是终端的，看着文件时不出来。
+        let Some(session) = self.session(id).filter(|s| s.tab == Tab::Terminal) else {
             return;
         };
         if let Some(find) = &session.find {

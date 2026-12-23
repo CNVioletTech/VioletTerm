@@ -1,7 +1,8 @@
 //! 主机和分组的“⋯”菜单，还有菜单里的复制和删除。编辑和改名的弹窗在 form 里。
 
 use super::*;
-use crate::secret::Slot;
+use crate::{files::Side, secret::Slot};
+use files::Wish;
 use gpui::{Anchor, AnyElement, Pixels, Point, WeakEntity, anchored, point};
 use gpui_component::{
     Icon, Sizable as _, WindowExt as _,
@@ -14,6 +15,8 @@ use gpui_component::{
 pub(super) enum Owner {
     Host(u64),
     Group(String),
+    /// 文件管理里的一栏，管的是选中的那些。
+    Files(Entity<Files>, Side),
 }
 
 pub(super) struct OpenMenu {
@@ -106,6 +109,39 @@ impl AppView {
                         .item(item(&app, "trash", "删除分组", true, move |this, window, cx| {
                             this.ask_delete(Doomed::Group(doomed.clone()), window, cx)
                         }))
+                })
+            }
+            Owner::Files(files, side) => {
+                let side = *side;
+                let state = files.read(cx);
+                let chosen = state.pane(side).chosen().len();
+                let (some, one) = (state.can_send(side), chosen == 1);
+                let (send, sign) = match side {
+                    Side::Local => ("上传", "upload"),
+                    Side::Remote => ("下载", "download"),
+                };
+                let ask = |icon, label, danger, wish: fn(Side) -> Wish| {
+                    let files = files.clone();
+                    item(&app, icon, label, danger, move |this, window, cx| {
+                        this.grant(&files, &wish(side), window, cx)
+                    })
+                };
+                let sending = files.clone();
+                let sending = item(&app, sign, send, false, move |_, window, cx| {
+                    sending.update(cx, |files, cx| files.send(side, window, cx))
+                });
+                let make = ask("folder-plus", "新建文件夹", false, Wish::NewFolder);
+                let rename = ask("pencil", "改名", false, Wish::Rename);
+                let delete = ask("trash", "删除", true, Wish::Delete);
+                let usable = state.pane(side).is_usable();
+                PopupMenu::build(window, cx, move |menu, _, _| {
+                    menu.min_w(px(166.))
+                        .item(sending.disabled(!some))
+                        .separator()
+                        .item(make.disabled(!usable))
+                        .item(rename.disabled(!one || !usable))
+                        .separator()
+                        .item(delete.disabled(chosen == 0 || !usable))
                 })
             }
         };

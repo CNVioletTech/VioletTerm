@@ -1,9 +1,12 @@
 //! 主窗口的状态。动作在 connect（连接）和 form（填表）里，
 //! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里；
-//! menu 是“⋯”菜单，find 是终端的查找条，动作和画面都在自己文件里。
+//! menu 是“⋯”和右键菜单，find 是终端的查找条，files 和 file_dialogs 是文件管理，
+//! 动作和画面都在自己文件里。
 
 mod connect;
 mod dialogs;
+mod file_dialogs;
+mod files;
 mod find;
 mod form;
 mod home;
@@ -20,6 +23,8 @@ use crate::{
     ui::*,
 };
 use connect::AskSecret;
+use file_dialogs::FileDialog;
+use files::Files;
 use find::FindBar;
 use form::{AskGroup, Form};
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
@@ -34,7 +39,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 actions!(
     app,
-    [FocusSearch, NewConnection, CloseDialog, Find, CloseFind, ZoomIn, ZoomOut, ZoomReset]
+    [FocusSearch, NewConnection, CloseDialog, Find, CloseFind, ZoomIn, ZoomOut, ZoomReset, PickAll]
 );
 
 pub fn init(cx: &mut App) {
@@ -47,6 +52,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("cmd--", ZoomOut, Some("SshTool")),
         KeyBinding::new("cmd-0", ZoomReset, Some("SshTool")),
+        KeyBinding::new("cmd-a", PickAll, Some("SshFiles")),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -57,6 +63,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("ctrl--", ZoomOut, Some("SshTool")),
         KeyBinding::new("ctrl-0", ZoomReset, Some("SshTool")),
+        KeyBinding::new("ctrl-a", PickAll, Some("SshFiles")),
     ]);
     cx.bind_keys([
         KeyBinding::new("escape", CloseDialog, Some("SshDialog")),
@@ -71,6 +78,13 @@ enum Status {
     Failed(Failure),
 }
 
+/// 会话页上面的几个页签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Terminal,
+    Files,
+}
+
 struct Session {
     id: usize,
     host: Host,
@@ -81,6 +95,9 @@ struct Session {
     commands: UnboundedSender<Command>,
     view: Entity<TerminalView>,
     find: Option<FindBar>,
+    tab: Tab,
+    files: Entity<Files>,
+    _wishes: Subscription,
     _events: Task<()>,
 }
 
@@ -95,6 +112,7 @@ enum Dialog {
     Secret(AskSecret),
     Group(AskGroup),
     Delete(Doomed),
+    File(FileDialog),
 }
 
 /// 首页列表里看哪些主机。
@@ -192,10 +210,37 @@ impl AppView {
     fn show(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
         match id.and_then(|id| self.session(id)) {
-            Some(session) => window.focus(&session.view.focus_handle(cx), cx),
+            Some(session) => {
+                let to = match session.tab {
+                    Tab::Terminal => session.view.focus_handle(cx),
+                    Tab::Files => session.files.read(cx).focus_handle(),
+                };
+                window.focus(&to, cx);
+            }
             None => window.focus(&self.focus, cx),
         }
         cx.notify();
+    }
+
+    /// 在终端和文件管理之间切换。
+    fn switch(&mut self, id: usize, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        session.tab = tab;
+        if tab == Tab::Files {
+            session.files.clone().update(cx, |files, cx| files.shown(window, cx));
+        }
+        self.show(Some(id), window, cx);
+    }
+
+    /// 首页的“文件管理”：去最近打开的那个连着的会话。
+    fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = |s: &&Session| matches!(s.status, Status::Connected);
+        match self.sessions.iter().rfind(on).map(|s| s.id) {
+            Some(id) => self.switch(id, Tab::Files, window, cx),
+            None => self.warn(crate::copy::FILES_NEED_HOST, window, cx),
+        }
     }
 
     fn input(
@@ -424,6 +469,7 @@ impl Render for AppView {
                     .child(self.top_bar(cx))
                     .child(page),
             )
+            .children(self.question_dialog(cx))
             .children(self.render_dialog(cx))
             .children(self.render_menu())
     }

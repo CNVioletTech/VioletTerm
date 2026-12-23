@@ -6,7 +6,11 @@
 //!   SSH_TOOL_SELFTEST_HOLD  停在哪一屏给人看。测完再停：shell、vim、top、ime、key、changed；
 //!                           只连上一个终端就停：idle（量空闲内存）、home、recent、group、form、
 //!                           form-key、form-test、secret、find、host-menu、group-menu、
-//!                           delete-host、delete-group
+//!                           delete-host、delete-group；文件管理的 files、files-menu、
+//!                           files-delete、files-same、files-name、files-empty。
+//!                           还有两个不停下来的：filing 只跑文件管理那几项，big 只传 1 GB
+
+mod filing;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -682,6 +686,11 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     close(&app, cx, blocked)?;
     app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
+    // 文件管理。1 GB 的单独跑
+    if hold.is_empty() {
+        return filing::check(&app, cx, id, &host, password).await;
+    }
+
     // 10. 停在指定画面，给人截图看
     press(cx, "ctrl-l")?;
     match hold.as_str() {
@@ -707,8 +716,12 @@ async fn show(
     host: &Host,
     password: &str,
 ) -> anyhow::Result<()> {
-    if matches!(hold, "idle") {
-        return Ok(());
+    match hold {
+        "idle" => return Ok(()),
+        "filing" => return filing::check(app, cx, id, host, password).await,
+        "big" => return filing::big(app, cx, id).await,
+        _ if hold.starts_with("files") => return filing::pose(app, cx, id, hold).await,
+        _ => {}
     }
     app.update(cx, |app, _| {
         for (name, addr, group) in [
