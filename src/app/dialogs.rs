@@ -58,6 +58,7 @@ impl AppView {
             Dialog::Group(ask) => self.group_dialog(ask, cx),
             Dialog::ManageGroups(mg) => self.manage_groups_dialog(mg, cx),
             Dialog::Import(state) => self.import_dialog(state, cx),
+            Dialog::Forwards(mgr) => self.forwards_dialog(mgr, cx),
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
@@ -78,6 +79,13 @@ impl AppView {
             }
             _ => None,
         };
+        let forward_overlay = match self.dialog.as_ref()? {
+            Dialog::Forwards(mgr) => mgr
+                .modal
+                .as_ref()
+                .map(|modal| self.forward_modal_overlay(modal, cx)),
+            _ => None,
+        };
         Some(
             div()
                 .key_context("SshDialog")
@@ -90,6 +98,7 @@ impl AppView {
                 .child(overlay(p, content))
                 .children(checking)
                 .children(proxy_overlay)
+                .children(forward_overlay)
                 .into_any_element(),
         )
     }
@@ -475,21 +484,32 @@ impl AppView {
     fn delete_dialog(&self, what: &Doomed, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let (sign, head, note, about) = match what {
-            Doomed::Host(host) => (
-                "trash",
-                format!("删除「{}」？", host.name),
-                copy::DELETE_HOST,
-                format!("{}@{}:{}", host.user, host.addr, host.port),
-            ),
+            Doomed::Host(host) => {
+                let fwd_n = self.hosts.forwards_using_host(host.id);
+                let note = if fwd_n > 0 {
+                    format!(
+                        "{} 同时会停掉并删除绑定在这台主机上的 {fwd_n} 条端口转发规则。",
+                        copy::DELETE_HOST
+                    )
+                } else {
+                    copy::DELETE_HOST.into()
+                };
+                (
+                    "trash",
+                    format!("删除「{}」？", host.name),
+                    note,
+                    format!("{}@{}:{}", host.user, host.addr, host.port),
+                )
+            }
             Doomed::Group(name) => {
                 let inside = self.hosts.hosts().iter().filter(|host| host.group == *name);
                 let names: Vec<_> = inside.map(|host| host.name.as_str()).collect();
                 let head = format!("删除分组「{name}」？");
-                ("folder-x", head, copy::DELETE_GROUP, names.join("、"))
+                ("folder-x", head, copy::DELETE_GROUP.into(), names.join("、"))
             }
             Doomed::Shortcut(shortcut) => {
                 let head = format!("删除「{}」？", shortcut.label());
-                ("trash", head, copy::DELETE_SHORTCUT, shortcut.line())
+                ("trash", head, copy::DELETE_SHORTCUT.into(), shortcut.line())
             }
         };
         dialog(p, 440.)
@@ -569,34 +589,120 @@ impl AppView {
                 );
         }
         let left = self.unfinished_all(cx);
-        let head = match left {
-            0 => copy::QUIT_OVER_TITLE.to_string(),
-            left => copy::QUIT_BUSY_TITLE.replace("{n}", &left.to_string()),
+        let active_fwds = self.active_forward_rules();
+        let fwd_n = active_fwds.len();
+        let any_busy = left > 0 || fwd_n > 0;
+        let (head, body, icon_name, icon_color, cancel_lbl, go_lbl) = match (left, fwd_n) {
+            (0, 0) => (
+                copy::QUIT_OVER_TITLE.to_string(),
+                None,
+                "arrow-up-down",
+                p.primary,
+                "取消",
+                "退出",
+            ),
+            (n, 0) => (
+                copy::QUIT_BUSY_TITLE.replace("{n}", &n.to_string()),
+                Some(copy::QUIT_BUSY_BODY),
+                "arrow-up-down",
+                p.primary,
+                "取消",
+                "退出",
+            ),
+            (0, f) => (
+                format!("还有 {f} 条端口转发正在运行"),
+                Some(copy::FORWARD_QUIT_BODY),
+                "triangle-alert",
+                p.warn_text,
+                "留着软件",
+                "停止转发并退出",
+            ),
+            (n, f) => (
+                format!("还有 {n} 个文件正在传输、{f} 条转发正在运行"),
+                Some("退出软件会立刻停止未完成的传输并断开所有端口转发。"),
+                "triangle-alert",
+                p.warn_text,
+                "取消",
+                "全部停止并退出",
+            ),
         };
-        let confirm = button("quit-confirm", "退出");
+        let confirm = button("quit-confirm", go_lbl);
         dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))
             .child(
                 row()
                     .gap(px(10.))
-                    .child(icon("arrow-up-down", 20., p.primary))
+                    .child(icon(icon_name, 20., icon_color))
                     .child(title(p, head).flex_1().min_w_0()),
             )
-            .when(left > 0, |this| this.child(text(copy::QUIT_BUSY_BODY, 13., p.text_2)))
+            .when_some(body, |this, body| this.child(text(body, 13., p.text_2)))
+            .when(fwd_n > 0, |this| {
+                this.child(
+                    col()
+                        .gap(px(6.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(9.))
+                        .bg(rgb(p.tile))
+                        .children(active_fwds.iter().take(3).map(|rule| {
+                            let (bg, fg) = match rule.kind {
+                                crate::store::ForwardKind::Local => p.tint_blue,
+                                crate::store::ForwardKind::Remote => p.tint_orange,
+                                crate::store::ForwardKind::Dynamic => p.tint_purple,
+                            };
+                            let route = match rule.kind {
+                                crate::store::ForwardKind::Dynamic => {
+                                    format!("{}:{}", rule.bind_addr, rule.bind_port)
+                                }
+                                _ => format!(
+                                    "{}:{} → {}",
+                                    rule.bind_addr, rule.bind_port, rule.target_port
+                                ),
+                            };
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    row()
+                                        .flex_none()
+                                        .h(px(18.))
+                                        .px(px(6.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(bg))
+                                        .child(
+                                            text(rule.kind.label(), 10.5, fg)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                                .child(
+                                    text(rule.name.clone(), 12., p.text)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(route, 11.5, p.text_3)
+                                        .font_family(MONO)
+                                        .truncate(),
+                                )
+                        }))
+                        .when(fwd_n > 3, |this| {
+                            this.child(text(format!("以及另外 {} 条转发…", fwd_n - 3), 11.5, p.text_3))
+                        }),
+                )
+            })
             .child(
                 row()
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        button("quit-cancel", "取消")
+                        button("quit-cancel", cancel_lbl)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_quit_dialog(window, cx)
                             }))
                             .build(p),
                     )
                     .child(
-                        if left > 0 { confirm.danger() } else { confirm.primary() }
+                        if any_busy { confirm.danger() } else { confirm.primary() }
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_quit(window, cx)
                             }))

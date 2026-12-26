@@ -70,6 +70,17 @@ impl AppView {
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
             .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
+            .when(!local && !sftp, |this| {
+                let host_id = session.host().map(|h| h.id);
+                let active_on = host_id.is_some_and(|hid| self.active_forwards_for_host(hid) > 0);
+                this.child(
+                    clickable(p, icon_button_in(p, "t-forward", "waypoints", 16., active_on))
+                        .tooltip(|window, cx| Tooltip::new("端口转发").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_forwards(host_id, window, cx)
+                        })),
+                )
+            })
             .child(soon(tab("ai", "message-square", "AI 助手", false)))
             .child(clickable(p, icon_button(p, "full", "maximize", 16.)).on_click(cx.listener(
                 |this, _, _, cx| {

@@ -309,6 +309,16 @@ impl AppView {
         let Some(Dialog::Delete(what)) = self.dialog.take() else {
             return;
         };
+        let doomed_host_forwards: Vec<u64> = match &what {
+            Doomed::Host(host) => self
+                .hosts
+                .forwards()
+                .iter()
+                .filter(|r| r.host_id == host.id)
+                .map(|r| r.id)
+                .collect(),
+            _ => Vec::new(),
+        };
         let done = match &what {
             Doomed::Host(host) => self.hosts.remove(host.id),
             Doomed::Group(name) => self.hosts.remove_group(name),
@@ -318,6 +328,9 @@ impl AppView {
             (Err(err), _) => self.warn(format!("没删掉：{err:#}"), window, cx),
             (Ok(()), Doomed::Shortcut(_)) => {}
             (Ok(()), Doomed::Host(host)) => {
+                for rule_id in doomed_host_forwards {
+                    self.forwards.remove(&rule_id);
+                }
                 // 主机没了，正在连的那次就算成功也不再存密码。
                 for session in self.sessions.iter_mut() {
                     if let SessionKind::Ssh(h) = &mut session.kind

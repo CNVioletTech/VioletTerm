@@ -3,6 +3,7 @@
 mod app;
 mod copy;
 mod files;
+mod forward;
 mod monitor;
 mod proxy;
 mod pty;
@@ -109,6 +110,9 @@ fn main() {
                         .unwrap_or(false);
                     if !forced && !transfer::is_idle() {
                         transfer::wait_idle(Duration::from_secs(3));
+                    }
+                    if !forced && !forward::is_idle() {
+                        forward::wait_idle(Duration::from_secs(2));
                     }
                     async {}
                 })

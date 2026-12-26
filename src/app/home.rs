@@ -657,13 +657,44 @@ impl AppView {
                     .child(
                         row()
                             .gap(px(10.))
-                            .child(soon(quick(
-                                "q-forward",
-                                "waypoints",
-                                CHIP_PURPLE,
-                                "端口转发",
-                                copy::QUICK_FORWARD,
-                            )))
+                            .child({
+                                let active = self.active_forwards_count();
+                                let sub_text: SharedString = if active > 0 {
+                                    format!("{active} 条转发运行中").into()
+                                } else {
+                                    copy::QUICK_FORWARD.into()
+                                };
+                                clickable(
+                                    p,
+                                    tile(p, "q-forward")
+                                        .h(px(70.))
+                                        .px(px(16.))
+                                        .gap(px(14.))
+                                        .when(active > 0, |this| this.border_color(rgb(p.primary)))
+                                        .child(chip("waypoints", 32., CHIP_PURPLE))
+                                        .child(
+                                            col()
+                                                .min_w_0()
+                                                .gap(px(1.))
+                                                .child(
+                                                    text("端口转发", 13., p.text)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate(),
+                                                )
+                                                .child(
+                                                    text(
+                                                        sub_text,
+                                                        11.5,
+                                                        if active > 0 { p.ok_text } else { p.text_3 },
+                                                    )
+                                                    .truncate(),
+                                                ),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_forwards(None, window, cx)
+                                }))
+                            })
                             .child(
                                 clickable(p, quick(
                                     "q-settings",

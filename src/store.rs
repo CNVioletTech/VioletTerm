@@ -8,6 +8,10 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// 数据目录。测试时用环境变量指到临时目录，免得动到真数据。
@@ -92,6 +96,47 @@ pub enum Auth {
     Key(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardKind {
+    #[default]
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl ForwardKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "本地 -L",
+            Self::Remote => "远程 -R",
+            Self::Dynamic => "动态 -D",
+        }
+    }
+}
+
+/// 一条可保存的 SSH 端口转发规则。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardRule {
+    /// 保存时由 HostStore 编号，0 表示还没保存过。
+    pub id: u64,
+    pub name: String,
+    pub host_id: u64,
+    #[serde(default)]
+    pub kind: ForwardKind,
+    /// Local / Dynamic 是本机监听地址；Remote 是服务器监听地址。默认 127.0.0.1。
+    #[serde(default)]
+    pub bind_addr: String,
+    /// Local / Dynamic 是本地端口；Remote 是服务器监听端口。
+    pub bind_port: u16,
+    /// Local 是远程目标地址；Remote 是本机目标地址；Dynamic 留空。
+    #[serde(default)]
+    pub target_addr: String,
+    /// Local 是远程目标端口；Remote 是本机目标端口；Dynamic 为 0。
+    #[serde(default)]
+    pub target_port: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     /// 保存时由 HostStore 编号，0 表示还没保存过。
@@ -115,17 +160,24 @@ pub struct Host {
     pub last: Option<u64>,
 }
 
-/// 先写到旁边的临时文件再改名，写到一半断电也不会弄坏原文件。
+/// 先写到旁边的唯一临时文件再改名，写到一半断电也不会弄坏原文件，并发写也不互撞。
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+    let tmp = path.with_file_name(format!("{base}.{pid}.{seq}.tmp"));
     let mut file = fs::File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -139,6 +191,10 @@ struct Saved {
     next_proxy_id: u64,
     #[serde(default)]
     proxies: Vec<Proxy>,
+    #[serde(default)]
+    next_forward_id: u64,
+    #[serde(default)]
+    forwards: Vec<ForwardRule>,
 }
 
 /// 把 `[::1]` 这样的方括号 IPv6 规范成裸地址 `::1`，其它地址只去首尾空白。
@@ -150,6 +206,23 @@ pub fn normalize_addr(raw: &str) -> String {
         return inner.to_string();
     }
     s.to_string()
+}
+
+/// 校验监听/目标主机地址（接受合法 IPv4/IPv6 或干净域名，拒绝带端口、空格、控制字符或 Shell 特殊符号）。
+pub fn is_valid_host_addr(raw: &str) -> bool {
+    let s = normalize_addr(raw);
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    !s.chars().any(|c| {
+        matches!(
+            c,
+            ':' | '/' | '[' | ']' | '\\' | '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '<' | '>' | '*'
+        )
+    })
 }
 
 /// 主机、分组和代理。每次改动都先写进文件，写成了才算数。
@@ -199,6 +272,42 @@ impl HostStore {
                 && !seen_proxies.contains(&pid)
             {
                 host.proxy_id = None;
+            }
+        }
+        let valid_hosts: std::collections::HashSet<u64> =
+            saved.hosts.iter().map(|h| h.id).collect();
+        saved.forwards.retain(|f| {
+            let bind_ok = f.bind_addr.trim().is_empty() || is_valid_host_addr(&f.bind_addr);
+            let target_ok = match f.kind {
+                ForwardKind::Dynamic => true,
+                ForwardKind::Local | ForwardKind::Remote => {
+                    f.target_port > 0 && is_valid_host_addr(&f.target_addr)
+                }
+            };
+            valid_hosts.contains(&f.host_id) && f.bind_port > 0 && bind_ok && target_ok
+        });
+        let max_forward = saved.forwards.iter().map(|f| f.id).max().unwrap_or(0);
+        saved.next_forward_id = saved.next_forward_id.max(max_forward);
+        let mut seen_forwards = std::collections::HashSet::new();
+        for rule in &mut saved.forwards {
+            let bind = normalize_addr(&rule.bind_addr);
+            rule.bind_addr = if bind.is_empty() { "127.0.0.1".into() } else { bind };
+            if rule.kind == ForwardKind::Dynamic {
+                rule.target_addr.clear();
+                rule.target_port = 0;
+            } else {
+                rule.target_addr = normalize_addr(&rule.target_addr);
+            }
+            if rule.name.trim().is_empty() {
+                rule.name = match rule.kind {
+                    ForwardKind::Dynamic => format!("SOCKS5 :{}", rule.bind_port),
+                    _ => format!(":{} → :{}", rule.bind_port, rule.target_port),
+                };
+            }
+            if rule.id == 0 || !seen_forwards.insert(rule.id) {
+                saved.next_forward_id += 1;
+                rule.id = saved.next_forward_id;
+                seen_forwards.insert(rule.id);
             }
         }
         Ok(Self { path, saved })
@@ -304,7 +413,10 @@ impl HostStore {
     }
 
     pub fn remove(&mut self, id: u64) -> Result<()> {
-        self.change(|saved| saved.hosts.retain(|host| host.id != id))
+        self.change(|saved| {
+            saved.hosts.retain(|host| host.id != id);
+            saved.forwards.retain(|rule| rule.host_id != id);
+        })
     }
 
     pub fn touch(&mut self, id: u64, now: u64) -> Result<()> {
@@ -384,6 +496,37 @@ impl HostStore {
                 host.proxy_id = None;
             }
         })
+    }
+
+    pub fn forwards(&self) -> &[ForwardRule] {
+        &self.saved.forwards
+    }
+
+    pub fn forward(&self, id: u64) -> Option<&ForwardRule> {
+        self.saved.forwards.iter().find(|rule| rule.id == id)
+    }
+
+    pub fn forwards_using_host(&self, host_id: u64) -> usize {
+        self.saved.forwards.iter().filter(|rule| rule.host_id == host_id).count()
+    }
+
+    pub fn put_forward(&mut self, mut rule: ForwardRule) -> Result<ForwardRule> {
+        self.change(|saved| {
+            if rule.id != 0
+                && let Some(slot) = saved.forwards.iter_mut().find(|r| r.id == rule.id)
+            {
+                *slot = rule.clone();
+                return rule;
+            }
+            saved.next_forward_id += 1;
+            rule.id = saved.next_forward_id;
+            saved.forwards.push(rule.clone());
+            rule
+        })
+    }
+
+    pub fn remove_forward(&mut self, id: u64) -> Result<()> {
+        self.change(|saved| saved.forwards.retain(|rule| rule.id != id))
     }
 }
 
@@ -625,6 +768,8 @@ impl KnownHosts {
     }
 
     pub fn remember(&self, addr: &str, port: u16, key: &PublicKey) -> Result<()> {
+        static KNOWN_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = KNOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -814,6 +959,48 @@ mod tests {
         assert_eq!(first.name, "::1:1080");
         assert!(!first.has_password);
         assert_eq!(store.get(1).unwrap().proxy_id, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forwards_survive_reopening_and_clean_with_host() {
+        let dir = temp("forwards");
+        let mut store = HostStore::open(&dir).unwrap();
+        let h = store.put(host("Web", DEFAULT_GROUP)).unwrap();
+        let r1 = store
+            .put_forward(ForwardRule {
+                id: 0,
+                name: "MySQL".into(),
+                host_id: h.id,
+                kind: ForwardKind::Local,
+                bind_addr: "127.0.0.1".into(),
+                bind_port: 13306,
+                target_addr: "127.0.0.1".into(),
+                target_port: 3306,
+            })
+            .unwrap();
+        let r2 = store
+            .put_forward(ForwardRule {
+                id: 0,
+                name: "SOCKS5".into(),
+                host_id: h.id,
+                kind: ForwardKind::Dynamic,
+                bind_addr: "127.0.0.1".into(),
+                bind_port: 10808,
+                target_addr: String::new(),
+                target_port: 0,
+            })
+            .unwrap();
+        assert_ne!(r1.id, r2.id);
+
+        let mut reopened = HostStore::open(&dir).unwrap();
+        assert_eq!(reopened.forwards().len(), 2);
+        assert_eq!(reopened.forward(r1.id), Some(&r1));
+        assert_eq!(reopened.forward(r2.id), Some(&r2));
+
+        // 删掉主机时顺带清掉绑定它的转发规则。
+        reopened.remove(h.id).unwrap();
+        assert!(reopened.forwards().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

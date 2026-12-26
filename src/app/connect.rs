@@ -204,6 +204,7 @@ impl AppView {
             id,
             kind: SessionKind::Local { shell: String::new() },
             status: Status::Connecting,
+            link: None,
             pending_key: None,
             keep: None,
             commands,
@@ -375,6 +376,7 @@ impl AppView {
             id,
             kind: SessionKind::Ssh(host),
             status: Status::Connecting,
+            link: None,
             pending_key: None,
             keep,
             commands,
@@ -407,6 +409,7 @@ impl AppView {
             }
             Event::Connected(link) => {
                 session.status = Status::Connected;
+                session.link = Some(link.clone());
                 let tab = session.tab;
                 let files = session.files.clone();
                 let monitor = session.monitor.clone();

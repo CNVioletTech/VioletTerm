@@ -254,6 +254,16 @@ impl AppView {
             Err(problem) => return self.edit_form(cx, |form| form.error = Some(problem.into())),
         };
         self.dialog = None;
+        let endpoint_changed = old.as_ref().is_some_and(|old| {
+            old.protocol != host.protocol
+                || old.addr != host.addr
+                || old.port != host.port
+                || old.user != host.user
+                || old.proxy_id != host.proxy_id
+        });
+        if host.protocol == Protocol::Sftp || endpoint_changed {
+            self.stop_forwards_for_host(host.id, cx);
+        }
         // 改了地址、用户名或者不再记住：旧的那份密码没用了。
         if let Some(old) = old.filter(|old| old.remember)
             && (!host.remember || Slot::of(&old) != Slot::of(&host))

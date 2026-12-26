@@ -3,7 +3,7 @@
 use crate::{
     files::Trouble,
     proxy::{self, ProxyError, ProxyTarget},
-    store::{KeyCheck, KnownHosts, Protocol, fingerprint},
+    store::{Host, KeyCheck, KnownHosts, Protocol, Proxy, ProxyKind, fingerprint, normalize_addr},
     term::{Shared, TermSize},
 };
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -13,11 +13,20 @@ use russh::{
     keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key},
 };
 use std::{
+    collections::HashMap,
+    net::Ipv6Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
-use tokio::{runtime::Runtime, sync::mpsc, time::Instant};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, watch},
+    time::Instant,
+};
 
 /// 等服务器回应最多等几秒。用户核对指纹的时间不算在里面。
 const PATIENCE: u64 = if cfg!(test) { 2 } else { 15 };
@@ -103,12 +112,230 @@ pub(crate) fn runtime() -> &'static Runtime {
     })
 }
 
-/// 登录好的一条连接。终端、浏览文件、传文件各拿一份，都放手了才断开。
-pub struct Link(Option<client::Handle<Client>>);
+/// 远程转发（-R）路由项：带唯一令牌防不同规则或快速启停误删彼此，
+/// 并把 ChannelOpenHandle 交给活跃转发任务确认，任务已停时自动拒绝通道。
+struct RemoteEntry {
+    token: u64,
+    tx: mpsc::UnboundedSender<(Channel<client::Msg>, client::ChannelOpenHandle)>,
+}
+
+type RemoteMap = Arc<Mutex<HashMap<(String, u16), RemoteEntry>>>;
+
+/// 已开启的远程转发租约，记录唯一令牌和服务器实际绑定端口。
+pub struct RemoteForwardLease {
+    pub token: u64,
+    pub bind_addr: String,
+    pub actual_port: u16,
+    pub incoming: mpsc::UnboundedReceiver<(Channel<client::Msg>, client::ChannelOpenHandle)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinkEndpoint {
+    addr: String,
+    port: u16,
+    user: String,
+    proxy: Option<(ProxyKind, String, u16, Option<String>)>,
+}
+
+impl LinkEndpoint {
+    fn from_target(target: &Target) -> Self {
+        Self {
+            addr: normalize_addr(&target.addr).to_ascii_lowercase(),
+            port: target.port,
+            user: target.user.clone(),
+            proxy: target.proxy.as_ref().map(|p| {
+                (
+                    p.kind,
+                    normalize_addr(&p.addr).to_ascii_lowercase(),
+                    p.port,
+                    p.auth.as_ref().map(|(u, _)| u.clone()),
+                )
+            }),
+        }
+    }
+
+    fn matches_host(&self, host: &Host, proxy: Option<&Proxy>) -> bool {
+        let host_proxy = proxy.map(|p| {
+            (
+                p.kind,
+                normalize_addr(&p.addr).to_ascii_lowercase(),
+                p.port,
+                (!p.user.is_empty()).then(|| p.user.clone()),
+            )
+        });
+        self.addr == normalize_addr(&host.addr).to_ascii_lowercase()
+            && self.port == host.port
+            && self.user == host.user
+            && self.proxy == host_proxy
+    }
+}
+
+fn normalize_bind(addr: &str) -> String {
+    let s = normalize_addr(addr).to_ascii_lowercase();
+    if s.is_empty() || s == "*" { "0.0.0.0".into() } else { s }
+}
+
+fn is_ipv6_bind(addr: &str) -> bool {
+    addr.parse::<Ipv6Addr>().is_ok()
+}
+
+fn remote_binds_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_wild = matches!(a, "0.0.0.0" | "::");
+    let b_wild = matches!(b, "0.0.0.0" | "::");
+    let a_v6 = is_ipv6_bind(a);
+    let b_v6 = is_ipv6_bind(b);
+    if (a_wild && (a_v6 == b_v6 || b == "localhost"))
+        || (b_wild && (a_v6 == b_v6 || a == "localhost"))
+    {
+        return true;
+    }
+    matches!(
+        (a, b),
+        ("127.0.0.1", "localhost")
+            | ("localhost", "127.0.0.1")
+            | ("::1", "localhost")
+            | ("localhost", "::1")
+    )
+}
+
+/// 登录好的一条连接。终端、浏览文件、传文件、端口转发各拿一份，都放手了才断开。
+pub struct Link {
+    handle: Option<client::Handle<Client>>,
+    endpoint: LinkEndpoint,
+    remote_forwards: RemoteMap,
+    closed: watch::Receiver<Option<Option<String>>>,
+}
 
 impl Link {
     fn handle(&self) -> &client::Handle<Client> {
-        self.0.as_ref().expect("放手之前都在")
+        self.handle.as_ref().expect("放手之前都在")
+    }
+
+    /// 检查这条连接的真实端点（地址、端口、用户、代理）是否与当前主机配置一致，防复用旧连接连错机器。
+    pub fn matches_host(&self, host: &Host, proxy: Option<&Proxy>) -> bool {
+        self.endpoint.matches_host(host, proxy)
+    }
+
+    /// 订阅这条 SSH 连接的断开通知（None 表示仍在线，Some(None) 正常断开，Some(Some(err)) 异常断开）。
+    pub fn subscribe_closed(&self) -> watch::Receiver<Option<Option<String>>> {
+        self.closed.clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.borrow().is_some() || self.handle().is_closed()
+    }
+
+    /// 打开一条直连目标地址的 TCP 转发通道（用于本地转发 -L 和动态代理 -D）。
+    pub async fn open_direct_tcpip(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        origin_host: &str,
+        origin_port: u16,
+    ) -> Result<ChannelStream<client::Msg>, russh::Error> {
+        let ch = self
+            .handle()
+            .channel_open_direct_tcpip(
+                target_host,
+                target_port as u32,
+                origin_host,
+                origin_port as u32,
+            )
+            .await?;
+        Ok(ch.into_stream())
+    }
+
+    /// 向服务器请求开启远程端口转发（-R），防重叠冲突且支持超时/取消安全清理。
+    pub async fn start_remote_forward(
+        &self,
+        bind_addr: &str,
+        bind_port: u16,
+    ) -> Result<RemoteForwardLease, russh::Error> {
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let key_addr = normalize_bind(bind_addr);
+        let server_addr = if bind_addr.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            key_addr.clone()
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        if bind_port > 0 {
+            let mut map = self.remote_forwards.lock().unwrap();
+            // 清理掉接收端已关的陈旧项，再检查是否与仍在运行的同端口规则冲突。
+            map.retain(|_, entry| !entry.tx.is_closed());
+            if map
+                .keys()
+                .any(|(addr, port)| *port == bind_port && remote_binds_overlap(addr, &key_addr))
+            {
+                return Err(russh::Error::RequestDenied);
+            }
+            map.insert((key_addr.clone(), bind_port), RemoteEntry { token, tx: tx.clone() });
+        }
+
+        // 如果外层 timeout 或 stop_rx 在 tcpip_forward 期间取消本 Future，自动移除未提交的令牌。
+        struct PendingGuard {
+            map: RemoteMap,
+            key: Option<(String, u16)>,
+            token: u64,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take() {
+                    let mut map = self.map.lock().unwrap();
+                    if map.get(&key).is_some_and(|e| e.token == self.token) {
+                        map.remove(&key);
+                    }
+                }
+            }
+        }
+        let mut guard = PendingGuard {
+            map: self.remote_forwards.clone(),
+            key: (bind_port > 0).then(|| (key_addr.clone(), bind_port)),
+            token,
+        };
+
+        let bound = self.handle().tcpip_forward(&server_addr, bind_port as u32).await?;
+        let actual = if bound > 0 { bound as u16 } else { bind_port };
+        guard.key = None;
+        if actual != bind_port {
+            let mut map = self.remote_forwards.lock().unwrap();
+            if bind_port > 0
+                && map
+                    .get(&(key_addr.clone(), bind_port))
+                    .is_some_and(|e| e.token == token)
+            {
+                map.remove(&(key_addr.clone(), bind_port));
+            }
+            map.insert((key_addr, actual), RemoteEntry { token, tx });
+        }
+        Ok(RemoteForwardLease { token, bind_addr: server_addr, actual_port: actual, incoming: rx })
+    }
+
+    /// 取消服务器上的远程端口转发（-R），仅当令牌仍归自己所有时才移除路由并通知服务器。
+    pub async fn stop_remote_forward(&self, token: u64, bind_addr: &str, bind_port: u16) {
+        let key_addr = normalize_bind(bind_addr);
+        let owned = {
+            let mut map = self.remote_forwards.lock().unwrap();
+            if map.get(&(key_addr.clone(), bind_port)).is_some_and(|e| e.token == token) {
+                map.remove(&(key_addr.clone(), bind_port));
+                true
+            } else {
+                false
+            }
+        };
+        if !owned || self.is_closed() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.handle().cancel_tcpip_forward(&key_addr, bind_port as u32),
+        )
+        .await;
     }
 
     /// 另开一条传文件的通道。
@@ -167,7 +394,7 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
             runtime().spawn(async move {
                 let bye = handle.disconnect(Disconnect::ByApplication, "", "en");
                 let _ = tokio::time::timeout(Duration::from_secs(5), bye).await;
@@ -183,14 +410,61 @@ struct Client {
     refused: Arc<Mutex<Option<Failure>>>,
     /// 正在等用户核对指纹。
     asking: Arc<AtomicBool>,
-    /// 连接真正断开时通知（给不开终端的 SFTP 连接感知断线用）。
-    disconnected: Arc<Mutex<Option<oneshot::Sender<Option<String>>>>>,
+    /// 连接断开时广播给所有共享此 Link 的 SFTP / 端口转发任务。
+    closed_tx: watch::Sender<Option<Option<String>>>,
+    remote_forwards: RemoteMap,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // russh 在底层 socket shutdown 报 ENOTCONN 时可能跳过 disconnected() 直接丢弃 Client，
+        // 这里兜底发出断线信号，确保 Link::is_closed() 和所有共享转发都能立刻感知。
+        if self.closed_tx.borrow().is_none() {
+            let _ = self.closed_tx.send(Some(Some("连接意外断开".into())));
+        }
+    }
 }
 
 impl Client {
     fn refuse(&self, why: Failure) -> bool {
         *self.refused.lock().unwrap() = Some(why);
         false
+    }
+
+    fn lookup_remote_forward(
+        &self,
+        connected_address: &str,
+        connected_port: u16,
+    ) -> Option<mpsc::UnboundedSender<(Channel<client::Msg>, client::ChannelOpenHandle)>> {
+        let map = self.remote_forwards.lock().unwrap();
+        let norm = normalize_bind(connected_address);
+        if let Some(entry) = map.get(&(norm.clone(), connected_port))
+            && !entry.tx.is_closed()
+        {
+            return Some(entry.tx.clone());
+        }
+        // 仅在同协议族内匹配回环别名（不跨 IPv4/IPv6 串台）。
+        let loopback_aliases: &[&str] = match norm.as_str() {
+            "127.0.0.1" => &["localhost"],
+            "::1" => &["localhost"],
+            "localhost" => &["127.0.0.1", "::1"],
+            _ => &[],
+        };
+        for alias in loopback_aliases {
+            if let Some(entry) = map.get(&(alias.to_string(), connected_port))
+                && !entry.tx.is_closed()
+            {
+                return Some(entry.tx.clone());
+            }
+        }
+        // 通配监听按协议族匹配：IPv6 对应 ::，IPv4/域名对应 0.0.0.0。
+        let wild = if is_ipv6_bind(&norm) { "::" } else { "0.0.0.0" };
+        if let Some(entry) = map.get(&(wild.to_string(), connected_port))
+            && !entry.tx.is_closed()
+        {
+            return Some(entry.tx.clone());
+        }
+        None
     }
 }
 
@@ -205,13 +479,30 @@ impl client::Handler for Client {
             client::DisconnectReason::ReceivedDisconnect(_) => None,
             client::DisconnectReason::Error(err) => Some(err.to_string()),
         };
-        if let Some(tx) = self.disconnected.lock().unwrap().take() {
-            let _ = tx.send(why);
-        }
+        let _ = self.closed_tx.send(Some(why));
         match reason {
             client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
             client::DisconnectReason::Error(err) => Err(err),
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Ok(port) = u16::try_from(connected_port)
+            && let Some(tx) = self.lookup_remote_forward(connected_address, port)
+        {
+            // 把 reply 一起交给活跃转发任务，只有任务确实存活接收时才 accept；发送失败则 drop(reply) 自动拒绝。
+            let _ = tx.send((channel, reply));
+        }
+        Ok(())
     }
 
     // 之后重新协商密钥时，russh 默认只接受同一把服务器密钥，不用另写。
@@ -264,8 +555,30 @@ pub fn connect(
 ) {
     let events = ui.clone();
     spawn(ui, async move {
-        let (link, _) = open(target, login, known, &events).await?;
+        let link = open(target, login, known, &events).await?;
         shell(link, shared, commands, events).await
+    });
+}
+
+/// 打开一条只用于端口转发的后台 SSH 连接（不开终端也不探测 SFTP）。
+pub fn connect_tunnel(
+    target: Target,
+    login: Login,
+    known: KnownHosts,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    let events = ui.clone();
+    spawn(ui, async move {
+        let link = open(target, login, known, &events).await?;
+        let mut closed = link.subscribe_closed();
+        let _ = events.unbounded_send(Event::Connected(link));
+        match closed.wait_for(|v| v.is_some()).await {
+            Ok(v) => match v.clone().flatten() {
+                Some(why) => Err(Failure::Lost(why)),
+                None => Ok(()),
+            },
+            Err(_) => Err(Failure::Lost("连接意外断开".into())),
+        }
     });
 }
 
@@ -279,7 +592,7 @@ pub fn connect_sftp(
 ) {
     let events = ui.clone();
     spawn(ui, async move {
-        let (link, closed_rx) = open(target, login, known, &events).await?;
+        let link = open(target, login, known, &events).await?;
         // 登录成功后立即验证 SFTP 子系统能打开，避免连上后才发现服务器没开 SFTP。
         match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
             Ok(Ok(())) => {}
@@ -287,12 +600,13 @@ pub fn connect_sftp(
             Ok(Err(_)) => return Err(Failure::Connect("服务器断开了连接".into())),
             Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
         }
+        let mut closed = link.subscribe_closed();
         let _ = events.unbounded_send(Event::Connected(link.clone()));
 
         let end = tokio::select! {
-            reason = closed_rx => match reason {
-                Ok(None) | Err(_) => Ok(()),
-                Ok(Some(why)) => Err(Failure::Lost(why)),
+            res = closed.wait_for(|v| v.is_some()) => match res.ok().and_then(|v| v.clone().flatten()) {
+                None => Ok(()),
+                Some(why) => Err(Failure::Lost(why)),
             },
             cmd = async {
                 while let Some(cmd) = commands.recv().await {
@@ -320,7 +634,7 @@ pub fn test(
 ) {
     let events = ui.clone();
     spawn(ui, async move {
-        let (link, _) = open(target, login, known, &events).await?;
+        let link = open(target, login, known, &events).await?;
         if protocol == Protocol::Sftp {
             match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
                 Ok(Ok(())) => {}
@@ -390,7 +704,7 @@ async fn open(
     login: Login,
     known: KnownHosts,
     ui: &ui_mpsc::UnboundedSender<Event>,
-) -> Result<(Arc<Link>, oneshot::Receiver<Option<String>>), Failure> {
+) -> Result<Arc<Link>, Failure> {
     // 密钥文件有问题就别去连了。解口令很费 CPU，放到专门的线程里。
     let ready = match login {
         Login::Password(password) => Ready::Password(password),
@@ -407,16 +721,19 @@ async fn open(
     config.nodelay = true;
     config.keepalive_interval = Some(Duration::from_secs(30));
     let config = Arc::new(config);
+    let endpoint = LinkEndpoint::from_target(&target);
     let refused = Arc::new(Mutex::new(None));
     let asking = Arc::new(AtomicBool::new(false));
-    let (closed_tx, closed_rx) = oneshot::channel();
+    let (closed_tx, closed_rx) = watch::channel(None);
+    let remote_forwards: RemoteMap = Arc::new(Mutex::new(HashMap::new()));
     let handler = Client {
         target: target.clone(),
         known,
         ui: ui.clone(),
         refused: refused.clone(),
         asking: asking.clone(),
-        disconnected: Arc::new(Mutex::new(Some(closed_tx))),
+        closed_tx,
+        remote_forwards: remote_forwards.clone(),
     };
 
     // 光看“网络通不通”不够：开着代理软件时，什么地址都能马上接通，然后没有下文。
@@ -477,7 +794,12 @@ async fn open(
         }
     };
     match refused {
-        None => Ok((Arc::new(Link(Some(session))), closed_rx)),
+        None => Ok(Arc::new(Link {
+            handle: Some(session),
+            endpoint,
+            remote_forwards,
+            closed: closed_rx,
+        })),
         Some(why) => {
             let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
             Err(why)

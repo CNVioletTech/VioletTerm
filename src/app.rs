@@ -9,6 +9,7 @@ mod file_dialogs;
 mod files;
 mod find;
 mod form;
+mod forward;
 mod groups;
 mod home;
 mod import;
@@ -22,7 +23,7 @@ mod settings;
 mod shortcuts;
 
 use crate::{
-    ssh::{self, Command, Event, Failure, PendingKey, Target},
+    ssh::{self, Command, Event, Failure, Link, PendingKey, Target},
     store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Protocol, Settings, ShortcutStore},
     term::{Shared, TermSize},
     term_view::{FontSize, TerminalView},
@@ -34,6 +35,7 @@ use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
 use find::FindBar;
 use form::{AskGroup, Form};
+use forward::{ForwardManager, ForwardState};
 use groups::ManageGroups;
 use import::ImportState;
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
@@ -129,6 +131,7 @@ struct Session {
     id: usize,
     kind: SessionKind,
     status: Status,
+    link: Option<Arc<Link>>,
     pending_key: Option<PendingKey>,
     /// 登录成功后要存进钥匙串的密码。
     keep: Option<String>,
@@ -181,7 +184,8 @@ impl Session {
     }
 
     /// 断开了：文件和监控都放手，连接才真的关掉。
-    fn let_go(&self, cx: &mut App) {
+    fn let_go(&mut self, cx: &mut App) {
+        self.link = None;
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.disconnected(cx));
         }
@@ -203,6 +207,7 @@ enum Dialog {
     Group(AskGroup),
     ManageGroups(ManageGroups),
     Import(ImportState),
+    Forwards(ForwardManager),
     Delete(Doomed),
     File(FileDialog),
     Shortcut(AskShortcut),
@@ -226,6 +231,12 @@ pub struct AppView {
     shortcuts: ShortcutStore,
     /// 每台服务器上没来得及收拾的，按地址、端口、用户名和代理分开。
     leftovers: HashMap<(String, u16, String, Option<u64>), Leftovers>,
+    /// 正在后台运行或启动中的端口转发（按规则编号索引）。
+    forwards: HashMap<u64, ForwardState>,
+    /// 等待同一台主机首条后台 SSH 连接完成的后续转发规则编号。
+    forward_waiters: HashMap<u64, Vec<u64>>,
+    /// 后台端口转发触发服务器指纹确认时的独立焦点（不依赖 dialog 是否打开）。
+    forward_key_focus: FocusHandle,
     /// 启动时读不出主机列表的原因。这时不允许保存，免得盖掉原文件。
     broken: Option<SharedString>,
     sessions: Vec<Session>,
@@ -309,6 +320,9 @@ impl AppView {
             known: KnownHosts::open(&dir),
             shortcuts: ShortcutStore::open(&dir),
             leftovers: HashMap::new(),
+            forwards: HashMap::new(),
+            forward_waiters: HashMap::new(),
+            forward_key_focus: cx.focus_handle(),
             broken,
             sessions: Vec::new(),
             active: None,
@@ -334,17 +348,19 @@ impl AppView {
         }
     }
 
-    /// 供进程强退前兜底：把所有还在传的停下来，让服务器上的半截文件有机会删掉。
+    /// 供进程强退前兜底：把所有还在传的停下来，让服务器上的半截文件有机会删掉，并停掉端口转发。
     pub fn has_unfinished(&self, cx: &App) -> bool {
-        self.unfinished_all(cx) > 0
+        self.unfinished_all(cx) > 0 || self.active_forwards_count() > 0
     }
 
     pub fn is_force_quitting(&self) -> bool {
         self.force_quit
     }
 
-    pub fn stop_all_transfers(&self, cx: &mut App) {
-        for session in &self.sessions {
+    pub fn stop_all_transfers(&mut self, cx: &mut App) {
+        self.forward_waiters.clear();
+        self.forwards.clear();
+        for session in &mut self.sessions {
             session.let_go(cx);
         }
     }
@@ -354,11 +370,15 @@ impl AppView {
     }
 
     pub(super) fn has_modal(&self) -> bool {
-        self.dialog.is_some() || self.quitting.is_some()
+        self.dialog.is_some() || self.quitting.is_some() || self.pending_forward_key().is_some()
     }
 
     fn unfinished_all(&self, cx: &App) -> usize {
         self.sessions.iter().map(|session| session.unfinished(cx)).sum()
+    }
+
+    fn has_busy_work(&self, cx: &App) -> bool {
+        self.unfinished_all(cx) > 0 || self.active_forwards_count() > 0
     }
 
     fn session(&self, id: usize) -> Option<&Session> {
@@ -455,6 +475,14 @@ impl AppView {
 
     /// 按 Esc 时先退弹窗里的子层（管理分组的原地改名/删除确认、测试连接的核对指纹），再关整个弹窗。
     pub(super) fn escape_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((rule_id, _, _)) = self.pending_forward_key() {
+            return self.answer_forward_key(rule_id, false, window, cx);
+        }
+        if let Some(Dialog::Forwards(mgr)) = &self.dialog
+            && mgr.modal.is_some()
+        {
+            return self.close_forward_modal(window, cx);
+        }
         if let Some(Dialog::ManageGroups(mg)) = &self.dialog
             && (mg.editing.is_some() || mg.confirming_delete.is_some())
         {
@@ -523,7 +551,8 @@ impl AppView {
 
     /// 点了窗口的关闭按钮（Mac 红点、Windows 右上角叉、任务栏关闭）。返回 true 才真的关。
     pub fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.allow_close || self.unfinished_all(cx) == 0 {
+        if self.allow_close || !self.has_busy_work(cx) {
+            self.stop_all_forwards(cx);
             return true;
         }
         if self.quitting == Some(true) {
@@ -538,7 +567,7 @@ impl AppView {
         if self.quitting == Some(true) {
             return self.quit_now(true, window, cx);
         }
-        if self.unfinished_all(cx) == 0 {
+        if !self.has_busy_work(cx) {
             return self.quit_now(false, window, cx);
         }
         self.ask_close_window(window, cx);
@@ -573,25 +602,34 @@ impl AppView {
     }
 
     pub(super) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unfinished_all(cx) == 0 && crate::transfer::is_idle() {
+        self.stop_all_forwards(cx);
+        if self.unfinished_all(cx) == 0
+            && crate::transfer::is_idle()
+            && crate::forward::is_idle()
+        {
             self.quit_now(false, window, cx);
         } else {
             self.stop_and_quit(window, cx);
         }
     }
 
-    /// 确认退出且还有传输在进行：先停下所有传输，给后台最多 5.5 秒把服务器上的 .part 删干净，再关窗口。
+    /// 确认退出且还有传输或远程转发在收尾：先停下全部任务，给后台短暂时间把服务器上的 .part 和 -R 远程端口清理干净，再关窗口。
     fn stop_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_transfers = self.unfinished_all(cx) > 0 || !crate::transfer::is_idle();
         self.quitting = Some(true);
-        for session in &self.sessions {
+        self.stop_all_forwards(cx);
+        for session in &mut self.sessions {
             session.let_go(cx);
         }
-        let deadline = Instant::now() + Duration::from_millis(5500);
+        let limit = if had_transfers { 5500 } else { 2500 };
+        let deadline = Instant::now() + Duration::from_millis(limit);
         self.stopping = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 let done = this
                     .update(cx, |this, cx| {
-                        this.unfinished_all(cx) == 0 && crate::transfer::is_idle()
+                        this.unfinished_all(cx) == 0
+                            && crate::transfer::is_idle()
+                            && crate::forward::is_idle()
                     })
                     .unwrap_or(true);
                 if done || Instant::now() >= deadline {
@@ -609,7 +647,8 @@ impl AppView {
         self.allow_close = true;
         self.force_quit = force;
         self.quitting = None;
-        for session in &self.sessions {
+        self.stop_all_forwards(cx);
+        for session in &mut self.sessions {
             session.let_go(cx);
         }
         window.remove_window();
@@ -917,6 +956,7 @@ impl Render for AppView {
             )
             .children(self.question_dialog(cx))
             .children(self.render_dialog(cx))
+            .children(self.render_forward_key_dialog(cx))
             .children(self.render_quit_dialog(cx))
             .children(self.render_menu())
     }
