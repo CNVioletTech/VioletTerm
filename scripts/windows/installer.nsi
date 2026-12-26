@@ -1,0 +1,83 @@
+; SSH Tool Windows 安装包脚本（NSIS 3 Unicode，免管理员权限、装在当前用户目录）。
+Unicode true
+!include "MUI2.nsh"
+
+!ifndef VERSION
+  !define VERSION "0.0.1"
+!endif
+!ifndef EXE_PATH
+  !define EXE_PATH "..\..\target\release\ssh-tool.exe"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "SSH-Tool-${VERSION}-x64-setup.exe"
+!endif
+
+!define APP_NAME "SSH Tool"
+!define EXE_NAME "ssh-tool.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SSH Tool"
+
+Name "${APP_NAME} ${VERSION}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\SSH Tool"
+InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+
+!define MUI_ICON "..\..\assets\icon.ico"
+!define MUI_UNICON "..\..\assets\icon.ico"
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Section "${APP_NAME}（必选）" SecCore
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  File "/oname=${EXE_NAME}" "${EXE_PATH}"
+  File "..\..\LICENSE"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" "" "$INSTDIR\${EXE_NAME}" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${EXE_NAME},0"
+  WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+SectionEnd
+
+Section "桌面快捷方式" SecDesktop
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" "" "$INSTDIR\${EXE_NAME}" 0
+SectionEnd
+
+Section "Uninstall"
+  ClearErrors
+  Delete "$INSTDIR\${EXE_NAME}"
+  IfErrors 0 +3
+    MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出 ${APP_NAME} 后再卸载。" /SD IDOK
+    Abort
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "${UNINST_KEY}"
+SectionEnd

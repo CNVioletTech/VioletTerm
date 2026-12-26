@@ -20,10 +20,10 @@ use std::{
     io::{self, Read as _, Write as _},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -153,10 +153,60 @@ pub struct Job {
     pub ask: ui_mpsc::UnboundedSender<(usize, Question)>,
 }
 
+fn active_jobs() -> &'static (Mutex<usize>, Condvar) {
+    static JOBS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+    JOBS.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct ActiveJob;
+
+impl ActiveJob {
+    fn enter() -> Self {
+        let (count, _) = active_jobs();
+        *count.lock().unwrap() += 1;
+        Self
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        let (count, wake) = active_jobs();
+        let mut n = count.lock().unwrap();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            wake.notify_all();
+        }
+    }
+}
+
+/// 后台还有没有未收尾的传输（包括删 .part）。
+pub fn is_idle() -> bool {
+    *active_jobs().0.lock().unwrap() == 0
+}
+
+/// 等正在跑的传输任务全部收尾（包括删掉服务器上的 .part 文件），最多等 timeout。
+pub fn wait_idle(timeout: Duration) {
+    let (count, wake) = active_jobs();
+    let deadline = Instant::now() + timeout;
+    let mut n = count.lock().unwrap();
+    while *n > 0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let (guard, wait) = wake.wait_timeout(n, left).unwrap();
+        n = guard;
+        if wait.timed_out() {
+            break;
+        }
+    }
+}
+
 /// 开始传。不等结果也会传完；要停就叫 meter 停，停之前会把半截文件删掉。
 pub fn start(job: Job) -> oneshot::Receiver<Result<Report, Trouble>> {
     let (tell, end) = oneshot::channel();
+    let active = ActiveJob::enter();
     runtime().spawn(async move {
+        let _active = active;
         let _ = tell.send(job.run().await);
     });
     end

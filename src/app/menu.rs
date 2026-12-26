@@ -5,6 +5,7 @@ use crate::{
     files::Side,
     secret::Slot,
     store::Shortcut,
+    theme::{self, ThemeId},
 };
 use files::Wish;
 use gpui::{Anchor, AnyElement, Pixels, Point, WeakEntity, anchored, point};
@@ -25,6 +26,8 @@ pub(super) enum Owner {
     Shortcut(u64),
     /// 全部快捷命令，点了填进这个会话的终端。
     Shortcuts(usize),
+    /// 顶栏的主题快切菜单。
+    Theme,
 }
 
 pub(super) struct OpenMenu {
@@ -61,13 +64,14 @@ fn item(
     let app = app.clone();
     let label: SharedString = label.into();
     let shown = label.clone();
-    PopupMenuItem::element(move |_, _| {
+    PopupMenuItem::element(move |_, cx| {
+        let p = theme::current(cx);
         // 图标不写颜色，跟着这一行的字变。
         row()
             .h(px(30.))
             .gap(px(10.))
             .text_size(px(13.))
-            .when(danger, |this| this.text_color(rgb(RED)))
+            .when(danger, |this| this.text_color(rgb(p.danger_text)))
             .child(Icon::empty().path(format!("icons/{icon}.svg")).with_size(px(15.)))
             .child(div().max_w(px(320.)).truncate().child(shown.clone()))
     })
@@ -158,6 +162,53 @@ impl AppView {
                     }))
                 })
             }
+            Owner::Theme => {
+                let follow = self.settings.follow_system;
+                let active = self.settings.resolved_theme(self.system_dark);
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let follow_app = app.clone();
+                    let follow_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(10.))
+                            .text_size(px(13.))
+                            .child(Icon::empty().path("icons/monitor-cog.svg").with_size(px(15.)))
+                            .child(div().flex_1().child("跟随系统"))
+                            .when(follow, |this| this.child(icon("check", 14., p.primary)))
+                    })
+                    .accessibility_label("跟随系统")
+                    .on_click(move |_, window, cx| {
+                        let _ = follow_app.update(cx, |this, cx| this.quick_follow_system(window, cx));
+                    });
+                    let mut menu = menu.min_w(px(184.)).item(follow_item).separator();
+                    for id in ThemeId::ALL {
+                        let on = !follow && active == id;
+                        let pick_app = app.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                let p = theme::current(cx);
+                                row()
+                                    .w_full()
+                                    .h(px(30.))
+                                    .gap(px(10.))
+                                    .text_size(px(13.))
+                                    .child(swatch(id, 24., 16.))
+                                    .child(div().flex_1().child(id.label()))
+                                    .when(on, |this| this.child(icon("check", 14., p.primary)))
+                            })
+                            .accessibility_label(id.label())
+                            .on_click(move |_, window, cx| {
+                                let _ = pick_app.update(cx, |this, cx| this.quick_theme(id, window, cx));
+                            }),
+                        );
+                    }
+                    menu.separator().item(item(&app, "settings", "偏好设置…", false, |this, window, cx| {
+                        this.open_settings(window, cx)
+                    }))
+                })
+            }
             Owner::Files(files, side) => {
                 let side = *side;
                 let state = files.read(cx);
@@ -179,8 +230,8 @@ impl AppView {
                 });
                 let make = ask("folder-plus", "新建文件夹", false, Wish::NewFolder);
                 let rename = ask("pencil", "改名", false, Wish::Rename);
-                let delete = ask("trash", "删除", true, Wish::Delete);
                 let usable = state.pane(side).is_usable();
+                let delete = ask("trash", "删除", chosen > 0 && usable, Wish::Delete);
                 PopupMenu::build(window, cx, move |menu, _, _| {
                     menu.min_w(px(166.))
                         .item(sending.disabled(!some))

@@ -1,25 +1,26 @@
 //! 会话页：终端、文件管理、监控三个页签，右上角工具和状态栏。快捷命令那一排在 shortcuts 里。
 
 use super::*;
-use crate::{copy, monitor::Trouble};
+use crate::{copy, monitor::Trouble, theme};
 use gpui::{AnyElement, Div, FontWeight, Stateful};
 use home::soon;
 
 impl AppView {
     pub(super) fn session_page(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let id = session.id;
         let view = session.view.clone();
         let finding = session.find.is_some();
         let in_terminal = session.tab == Tab::Terminal;
         let tab = |id: &'static str, name: &str, label: &'static str, active: bool| {
-            let tone = if active { PRIMARY } else { TEXT_2 };
+            let tone = if active { p.primary } else { p.text_2 };
             row()
                 .id(id)
                 .h(px(30.))
                 .px(px(10.))
                 .gap(px(6.))
                 .rounded(px(7.))
-                .when(active, |this| this.bg(rgb(ACTIVE)))
+                .when(active, |this| this.bg(rgb(p.active)))
                 .child(icon(name, 16., tone))
                 .child(text(label, 13., tone))
         };
@@ -29,21 +30,21 @@ impl AppView {
             .px(px(14.))
             .gap(px(6.))
             .border_b_1()
-            .border_color(rgb(LINE))
-            .child(clickable(tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
+            .border_color(rgb(p.line))
+            .child(clickable(p, tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx)),
             ))
-            .child(clickable(tab("t-files", "folder", "文件管理", session.tab == Tab::Files)).on_click(
+            .child(clickable(p, tab("t-files", "folder", "文件管理", session.tab == Tab::Files)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Files, window, cx)),
             ))
-            .child(clickable(tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor)).on_click(
+            .child(clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Monitor, window, cx)),
             ))
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
             .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
             .child(soon(tab("ai", "message-square", "AI 助手", false)))
-            .child(clickable(icon_button("full", "maximize", 16.)).on_click(cx.listener(
+            .child(clickable(p, icon_button(p, "full", "maximize", 16.)).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.sidebar = !this.sidebar;
                     cx.notify();
@@ -51,22 +52,22 @@ impl AppView {
             )));
 
         let (state, tone, back) = match &session.status {
-            Status::Connected => ("已连接", GREEN_TEXT, 0xdff6ec),
-            Status::Connecting => ("正在连接", 0x8a5b00, 0xfdf1d6),
-            Status::Closed => ("已断开", TEXT_3, 0xedf2fb),
-            Status::Failed(_) => ("没连上", RED, 0xfdecef),
+            Status::Connected => ("已连接", p.ok_text, p.ok_soft),
+            Status::Connecting => ("正在连接", p.warn_text, p.warn_soft),
+            Status::Closed => ("已断开", p.text_3, p.badge),
+            Status::Failed(_) => ("没连上", p.danger_text, p.danger_soft),
         };
         let host = &session.host;
         let size = view.read(cx).size();
-        let small = |content: String| text(content, 11.5, TEXT_3);
+        let small = |content: String| text(content, 11.5, p.text_3);
         let status = row()
             .flex_none()
             .h(px(28.))
             .px(px(16.))
             .gap(px(14.))
             .border_t_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SIDE))
+            .border_color(rgb(p.line))
+            .bg(rgb(p.side))
             .child(
                 row()
                     .h(px(18.))
@@ -84,6 +85,7 @@ impl AppView {
         let body = div().relative().flex_1().min_h_0();
         let body = match session.tab {
             Tab::Terminal => body
+                .bg(rgb(p.term_bg))
                 .pt(px(8.))
                 .pl(px(14.))
                 .pr(px(6.))
@@ -99,7 +101,7 @@ impl AppView {
         col()
             .flex_1()
             .min_h_0()
-            .bg(rgb(0xffffff))
+            .bg(rgb(p.card))
             .child(tools)
             .child(body.children(self.notice(session, cx)))
             .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
@@ -114,6 +116,7 @@ impl AppView {
 
     /// 看不了监控时的说明。
     fn no_monitor(&self, session: &Session, why: Trouble, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let id = session.id;
         let (title, detail) = match why {
             Trouble::NotLinux => (copy::NOT_LINUX_TITLE, copy::NOT_LINUX_BODY),
@@ -132,15 +135,15 @@ impl AppView {
                 .items_center()
                 .gap(px(8.))
                 .pb(px(30.))
-                .child(icon("monitor-off", 38., 0xa9bfe6))
-                .child(text(title, 16., TEXT).mt(px(6.)).font_weight(FontWeight::SEMIBOLD))
-                .child(text(detail, 13., TEXT_2).w_full().text_center())
+                .child(icon("monitor-off", 38., p.empty_icon))
+                .child(text(title, 16., p.text).mt(px(6.)).font_weight(FontWeight::SEMIBOLD))
+                .child(text(detail, 13., p.text_2).w_full().text_center())
                 .child(
                     row()
                         .mt(px(10.))
                         .gap(px(10.))
-                        .when(why != Trouble::NotLinux, |this| this.child(again.build()))
-                        .child(back.build()),
+                        .when(why != Trouble::NotLinux, |this| this.child(again.build(p)))
+                        .child(back.build(p)),
                 ),
         )
     }
@@ -152,7 +155,8 @@ impl AppView {
         view: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> [Stateful<Div>; 3] {
-        let find = clickable(icon_button_in("find", "search", 16., finding)).on_click(cx.listener(
+        let p = theme::current(cx);
+        let find = clickable(p, icon_button_in(p, "find", "search", 16., finding)).on_click(cx.listener(
             move |this, _, window, cx| {
                 if finding {
                     this.close_find(window, cx)
@@ -162,13 +166,13 @@ impl AppView {
             },
         ));
         let from = view.clone();
-        let copy = clickable(icon_button(("copy", id), "copy", 16.)).on_click(cx.listener(
+        let copy = clickable(p, icon_button(p, ("copy", id), "copy", 16.)).on_click(cx.listener(
             move |_, _, _, cx| {
                 from.update(cx, |view, cx| view.copy_selection(cx));
             },
         ));
         let from = view.clone();
-        let clear = clickable(icon_button(("clear", id), "eraser", 16.)).on_click(cx.listener(
+        let clear = clickable(p, icon_button(p, ("clear", id), "eraser", 16.)).on_click(cx.listener(
             move |_, _, _, cx| from.update(cx, |view, cx| view.clear(cx)),
         ));
         [find, copy, clear]
@@ -176,6 +180,7 @@ impl AppView {
 
     /// 没连上或断开时，盖在终端上的说明。断开后的屏幕内容还看得见。
     fn notice(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = theme::current(cx);
         let id = session.id;
         let retry = button("retry", "重新连接")
             .icon("terminal")
@@ -183,7 +188,7 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.retry(id, window, cx)
             }))
-            .build();
+            .build(p);
         let bottom = |content: String, retry: gpui::Stateful<gpui::Div>| {
             row()
                 .absolute()
@@ -193,12 +198,12 @@ impl AppView {
                 .p(px(12.))
                 .gap(px(10.))
                 .rounded(px(10.))
-                .bg(rgb(0xffffff))
+                .bg(rgb(p.pop))
                 .border_1()
-                .border_color(rgb(LINE))
-                .shadow(shadow(0x2b51961f, 3., 14.))
-                .child(icon("cable", 17., TEXT_2))
-                .child(text(content, 13., TEXT).flex_1())
+                .border_color(rgb(p.pop_line))
+                .shadow(shadow(p.shadow_menu, 3., 14.))
+                .child(icon("cable", 17., p.text_2))
+                .child(text(content, 13., p.text).flex_1())
                 .child(retry)
                 .into_any_element()
         };
@@ -223,7 +228,7 @@ impl AppView {
                 .inset_0()
                 .items_center()
                 .justify_center()
-                .bg(rgb(0xffffff))
+                .bg(rgb(p.card))
                 .child(
                     col()
                         .w(px(470.))
@@ -232,10 +237,10 @@ impl AppView {
                         .child(icon(
                             if danger { "triangle-alert" } else { "cable" },
                             34.,
-                            if danger { RED } else { PRIMARY },
+                            if danger { p.danger } else { p.primary },
                         ))
-                        .child(text(title, 17., TEXT).font_weight(FontWeight::SEMIBOLD))
-                        .child(text(detail, 13., TEXT_2).w_full().text_center())
+                        .child(text(title, 17., p.text).font_weight(FontWeight::SEMIBOLD))
+                        .child(text(detail, 13., p.text_2).w_full().text_center())
                         .children(retry.map(|retry| div().mt(px(10.)).child(retry))),
                 )
                 .into_any_element(),

@@ -1,48 +1,57 @@
-//! 新建连接、输入密码、新建分组、确认删除几个弹窗，和核对指纹的提示。
+//! 新建连接、输入密码、新建分组、确认删除、关标签/退出确认几个弹窗，和核对指纹的提示。
 
 use super::*;
-use crate::copy;
-use gpui::{AnyElement, Div, FontWeight, img};
+use crate::{
+    copy,
+    theme::{self, Palette},
+};
 use form::{Choice, Test, TestState};
+use gpui::{AnyElement, Div, FontWeight, img};
 use gpui_component::{Sizable as _, checkbox::Checkbox, input::Input, select::Select, spinner::Spinner};
 use home::soon;
 
-pub(super) fn field(label: &'static str, input: &Entity<InputState>, secret: bool) -> Div {
+pub(super) fn field(
+    p: &Palette,
+    label: &'static str,
+    input: &Entity<InputState>,
+    secret: bool,
+) -> Div {
     // Input 自己的 h 只管多行；单行的高度要从通用样式里设。
     let input = gpui::Styled::h(Input::new(input), px(36.)).text_size(px(13.));
     col()
         .flex_1()
         .min_w_0()
         .gap(px(6.))
-        .child(text(label, 12.5, TEXT))
+        .child(text(label, 12.5, p.text))
         .child(if secret { input.mask_toggle() } else { input })
 }
 
-fn choice(label: &'static str, choice: &Choice) -> Div {
+fn choice(p: &Palette, label: &'static str, choice: &Choice) -> Div {
     col()
         .flex_1()
         .min_w_0()
         .gap(px(6.))
-        .child(text(label, 12.5, TEXT))
+        .child(text(label, 12.5, p.text))
         .child(div().h(px(36.)).child(Select::new(choice).h(px(36.)).text_size(px(13.))))
 }
 
-pub(super) fn title(label: impl Into<SharedString>) -> Div {
-    text(label, 16., TEXT).font_weight(FontWeight::SEMIBOLD)
+pub(super) fn title(p: &Palette, label: impl Into<SharedString>) -> Div {
+    text(label, 16., p.text).font_weight(FontWeight::SEMIBOLD)
 }
 
-pub(super) fn problem(error: &Option<SharedString>) -> Option<Div> {
+pub(super) fn problem(p: &Palette, error: &Option<SharedString>) -> Option<Div> {
     let error = error.clone()?;
     Some(
         row()
             .gap(px(7.))
-            .child(icon("triangle-alert", 15., RED))
-            .child(text(error, 12.5, RED)),
+            .child(icon("triangle-alert", 15., p.danger))
+            .child(text(error, 12.5, p.danger_text)),
     )
 }
 
 impl AppView {
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = theme::current(cx);
         let content = match self.dialog.as_ref()? {
             Dialog::Form(form) => self.form_dialog(form, cx),
             Dialog::Secret(ask) => self.secret_dialog(ask, cx),
@@ -50,7 +59,8 @@ impl AppView {
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
-            Dialog::Close(id) => self.busy_dialog(*id, cx),
+            Dialog::Settings(prefs) => self.settings_dialog(prefs, cx),
+            Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
@@ -69,8 +79,26 @@ impl AppView {
                 .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
                     this.close_dialog(window, cx)
                 }))
-                .child(overlay(content))
+                .child(overlay(p, content))
                 .children(checking)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stopping = self.quitting?;
+        let p = theme::current(cx);
+        let content = self.busy_quit_dialog(stopping, cx);
+        Some(
+            div()
+                .key_context("SshDialog")
+                .track_focus(&self.quit_focus)
+                .absolute()
+                .inset_0()
+                .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
+                    this.close_quit_dialog(window, cx)
+                }))
+                .child(overlay(p, content))
                 .into_any_element(),
         )
     }
@@ -82,34 +110,36 @@ impl AppView {
         cx: &mut Context<Self>,
         go: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> Div {
+        let p = theme::current(cx);
         row()
             .justify_end()
             .gap(px(10.))
             .child(
                 button("cancel", "取消")
                     .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
-                    .build(),
+                    .build(p),
             )
             .child(
                 yes.on_click(cx.listener(move |this, _, window, cx| go(this, window, cx)))
-                    .build(),
+                    .build(p),
             )
     }
 
     fn form_dialog(&self, form: &Form, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let kind = |id: &'static str, name: &str, label: &'static str, active: bool| {
-            let tone = if active { PRIMARY } else { TEXT_2 };
+            let tone = if active { p.primary } else { p.text_2 };
             row()
                 .id(id)
                 .h(px(46.))
                 .px(px(13.))
                 .gap(px(12.))
                 .rounded(px(8.))
-                .when(active, |this| this.bg(rgb(ACTIVE)))
+                .when(active, |this| this.bg(rgb(p.active)))
                 .child(icon(name, 18., tone))
                 .child(text(label, 13.5, tone))
         };
-        dialog(720.)
+        dialog(p, 720.)
             .h(px(620.))
             .child(
                 row()
@@ -118,11 +148,11 @@ impl AppView {
                     .px(px(22.))
                     .justify_between()
                     .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(title(if form.editing() { "编辑连接" } else { "新建连接" }))
-                    .child(clickable(icon_button("close-dialog", "x", 17.)).on_click(cx.listener(
-                        |this, _, window, cx| this.close_dialog(window, cx),
-                    ))),
+                    .border_color(rgb(p.line))
+                    .child(title(p, if form.editing() { "编辑连接" } else { "新建连接" }))
+                    .child(clickable(p, icon_button(p, "close-dialog", "x", 17.)).on_click(
+                        cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
+                    )),
             )
             .child(
                 div()
@@ -136,16 +166,22 @@ impl AppView {
                             .px(px(12.))
                             .pt(px(18.))
                             .gap(px(2.))
-                            .bg(gradient(180., 0xf3f7ff, 0xf9fbff))
+                            .bg(gradient(180., p.side_end, p.side))
                             .border_r_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.line))
                             .child(kind("k-ssh", "hard-drive", "SSH 连接", true))
                             .child(soon(kind("k-telnet", "square-terminal", "Telnet 连接", false)))
                             .child(soon(kind("k-rdp", "monitor", "RDP 连接", false)))
                             .child(soon(kind("k-sftp", "folder", "SFTP 连接", false)))
                             .child(soon(kind("k-serial", "cable", "串口连接", false)))
                             .child(div().flex_1())
-                            .child(img("images/banner.svg").w(px(160.)).h(px(89.)).mb(px(20.))),
+                            .child(
+                                img("images/banner.svg")
+                                    .w(px(160.))
+                                    .h(px(89.))
+                                    .mb(px(20.))
+                                    .opacity(p.banner_art),
+                            ),
                     )
                     .child(
                         col()
@@ -162,16 +198,16 @@ impl AppView {
                                     .pt(px(22.))
                                     .pb(px(12.))
                                     .gap(px(14.))
-                                    .child(field("服务器名称", &form.name, false).flex_none())
-                                    .child(field("服务器地址", &form.addr, false).flex_none())
+                                    .child(field(p, "服务器名称", &form.name, false).flex_none())
+                                    .child(field(p, "服务器地址", &form.addr, false).flex_none())
                                     .child(
                                         row()
                                             .flex_none()
                                             .gap(px(18.))
-                                            .child(field("端口", &form.port, false))
-                                            .child(choice("所属分组", &form.group)),
+                                            .child(field(p, "端口", &form.port, false))
+                                            .child(choice(p, "所属分组", &form.group)),
                                     )
-                                    .child(field("用户名", &form.user, false).flex_none())
+                                    .child(field(p, "用户名", &form.user, false).flex_none())
                                     .children(self.secret_fields(form, cx))
                                     .child(self.advanced(form, cx)),
                             )
@@ -180,7 +216,7 @@ impl AppView {
                                     .flex_none()
                                     .px(px(28.))
                                     .pb(px(10.))
-                                    .children(problem(&form.error)),
+                                    .children(problem(p, &form.error)),
                             )
                             .child(
                                 row()
@@ -189,7 +225,7 @@ impl AppView {
                                     .pt(px(14.))
                                     .pb(px(20.))
                                     .border_t_1()
-                                    .border_color(rgb(LINE))
+                                    .border_color(rgb(p.line))
                                     .justify_end()
                                     .gap(px(12.))
                                     .child(
@@ -198,7 +234,7 @@ impl AppView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close_dialog(window, cx)
                                             }))
-                                            .build(),
+                                            .build(p),
                                     )
                                     .child(
                                         button("save", "仅保存")
@@ -206,7 +242,7 @@ impl AppView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_form(false, window, cx)
                                             }))
-                                            .build(),
+                                            .build(p),
                                     )
                                     .child(
                                         button("save-connect", "保存并连接")
@@ -215,7 +251,7 @@ impl AppView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_form(true, window, cx)
                                             }))
-                                            .build(),
+                                            .build(p),
                                     ),
                             ),
                     ),
@@ -224,8 +260,10 @@ impl AppView {
 
     /// 密码，或者密钥文件和它的口令；下面跟着“记住”。
     fn secret_fields(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Div> {
+        let p = theme::current(cx);
         let key = form.uses_key(cx);
         let remember = remember(
+            p,
             "remember",
             key,
             form.remember,
@@ -235,7 +273,7 @@ impl AppView {
             }),
         );
         if !key {
-            return vec![field("密码", &form.password, true).flex_none().child(remember)];
+            return vec![field(p, "密码", &form.password, true).flex_none().child(remember)];
         }
         vec![
             col()
@@ -245,36 +283,37 @@ impl AppView {
                     row()
                         .items_end()
                         .gap(px(10.))
-                        .child(field("密钥文件", &form.key_file, false))
+                        .child(field(p, "密钥文件", &form.key_file, false))
                         .child(
                             button("choose-key", "选择文件")
                                 .icon("folder-open")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.choose_key_file(window, cx)
                                 }))
-                                .build(),
+                                .build(p),
                         ),
                 )
-                .child(text(copy::KEY_FILE_NOTE, 12., TEXT_3)),
-            field("密钥口令", &form.passphrase, true).flex_none().child(remember),
+                .child(text(copy::KEY_FILE_NOTE, 12., p.text_3)),
+            field(p, "密钥口令", &form.passphrase, true).flex_none().child(remember),
         ]
     }
 
     fn advanced(&self, form: &Form, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let arrow = if form.advanced { "chevron-up" } else { "chevron-down" };
         col()
             .flex_none()
             .pt(px(12.))
             .gap(px(14.))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.line))
             .child(
                 row()
                     .id("advanced")
                     .gap(px(6.))
                     .cursor_pointer()
-                    .child(text("高级设置", 12.5, TEXT_2))
-                    .child(icon(arrow, 15., TEXT_2))
+                    .child(text("高级设置", 12.5, p.text_2))
+                    .child(icon(arrow, 15., p.text_2))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.edit_form(cx, |form| {
                             form.advanced = !form.advanced;
@@ -283,7 +322,7 @@ impl AppView {
                     })),
             )
             .when(form.advanced, |this| {
-                this.child(row().gap(px(18.)).child(choice("认证方式", &form.auth)).child(div().flex_1()))
+                this.child(row().gap(px(18.)).child(choice(p, "认证方式", &form.auth)).child(div().flex_1()))
                     .child(
                         row()
                             .gap(px(12.))
@@ -294,18 +333,20 @@ impl AppView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.run_test(window, cx)
                                     }))
-                                    .build(),
+                                    .build(p),
                             )
-                            .children(form.test.as_ref().map(test_result)),
+                            .children(form.test.as_ref().map(|test| test_result(p, test))),
                     )
             })
     }
 
     fn secret_dialog(&self, ask: &AskSecret, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let host = &ask.host;
         let key = matches!(host.auth, store::Auth::Key(_));
         let label = if key { "密钥口令" } else { "密码" };
         let remember = remember(
+            p,
             "remember",
             key,
             ask.remember,
@@ -316,31 +357,33 @@ impl AppView {
                 cx.notify();
             }),
         );
-        dialog(440.)
+        dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(format!("连接 {}", host.name)))
+            .child(title(p, format!("连接 {}", host.name)))
             .child(text(
                 format!("{}@{}:{}", host.user, host.addr, host.port),
                 12.5,
-                TEXT_3,
+                p.text_3,
             ))
-            .child(field(label, &ask.secret, true).flex_none().child(remember))
-            .children(problem(&ask.error))
+            .child(field(p, label, &ask.secret, true).flex_none().child(remember))
+            .children(problem(p, &ask.error))
             .child(self.answers(button("go", "连接").primary(), cx, Self::submit_secret))
     }
 
     fn group_dialog(&self, ask: &AskGroup, cx: &mut Context<Self>) -> Div {
-        dialog(400.)
+        let p = theme::current(cx);
+        dialog(p, 400.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(if ask.old.is_some() { "分组改名" } else { "新建分组" }))
-            .child(field("分组名称", &ask.name, false).flex_none())
-            .children(problem(&ask.error))
+            .child(title(p, if ask.old.is_some() { "分组改名" } else { "新建分组" }))
+            .child(field(p, "分组名称", &ask.name, false).flex_none())
+            .children(problem(p, &ask.error))
             .child(self.answers(button("go", "确定").primary(), cx, Self::submit_group))
     }
 
     fn delete_dialog(&self, what: &Doomed, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let (sign, head, note, about) = match what {
             Doomed::Host(host) => (
                 "trash",
@@ -359,16 +402,16 @@ impl AppView {
                 ("trash", head, copy::DELETE_SHORTCUT, shortcut.line())
             }
         };
-        dialog(440.)
+        dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))
             .child(
                 row()
                     .gap(px(10.))
-                    .child(icon(sign, 20., RED))
-                    .child(title(head).flex_1().min_w_0()),
+                    .child(icon(sign, 20., p.danger))
+                    .child(title(p, head).flex_1().min_w_0()),
             )
-            .child(text(note, 13., TEXT_2))
+            .child(text(note, 13., p.text_2))
             // 空分组没什么可列的。
             .when(!about.is_empty(), |this| {
                 this.child(
@@ -376,37 +419,100 @@ impl AppView {
                         .px(px(14.))
                         .py(px(12.))
                         .rounded(px(9.))
-                        .bg(rgb(TILE))
-                        .child(text(about, 12.5, TEXT).line_clamp(4)),
+                        .bg(rgb(p.tile))
+                        .child(text(about, 12.5, p.text).line_clamp(4)),
                 )
             })
             .child(self.answers(button("go", "删除").danger(), cx, Self::delete).mt(px(2.)))
     }
 
-    /// 关标签时还有东西在传。弹窗开着的时候数目会跟着变，可能刚好都结束了，
-    /// 也许传完了，也许没传成，所以标题不说“传完了”。
-    fn busy_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
+    /// 关标签时还有东西在传。弹窗开着的时候数目会跟着变，
+    /// 可能刚好都结束了，也许传完了，也许没传成，所以标题不说“传完了”。
+    fn busy_tab_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let left = self.session(id).map_or(0, |session| session.files.read(cx).unfinished());
         let head = match left {
             0 => copy::CLOSE_OVER_TITLE.to_string(),
             left => copy::CLOSE_BUSY_TITLE.replace("{n}", &left.to_string()),
         };
         let close = button("go", "关掉标签");
-        dialog(440.)
+        dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))
             .child(
                 row()
                     .gap(px(10.))
-                    .child(icon("arrow-up-down", 20., PRIMARY))
-                    .child(title(head).flex_1().min_w_0()),
+                    .child(icon("arrow-up-down", 20., p.primary))
+                    .child(title(p, head).flex_1().min_w_0()),
             )
-            .when(left > 0, |this| this.child(text(copy::CLOSE_BUSY_BODY, 13., TEXT_2)))
+            .when(left > 0, |this| this.child(text(copy::CLOSE_BUSY_BODY, 13., p.text_2)))
             .child(self.answers(
                 if left > 0 { close.danger() } else { close.primary() },
                 cx,
                 Self::close_anyway,
             ))
+    }
+
+    /// 关整个窗口或退出软件时还有东西在传，或者正在等半截文件删完。
+    fn busy_quit_dialog(&self, stopping: bool, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
+        if stopping {
+            return dialog(p, 440.)
+                .p(px(24.))
+                .gap(px(14.))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .child(Spinner::new().small())
+                        .child(title(p, "正在退出").flex_1().min_w_0()),
+                )
+                .child(text(copy::QUIT_STOPPING, 13., p.text_2))
+                .child(
+                    row().justify_end().child(
+                        button("quit-now", "立即退出")
+                            .danger()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quit_now(true, window, cx)
+                            }))
+                            .build(p),
+                    ),
+                );
+        }
+        let left = self.unfinished_all(cx);
+        let head = match left {
+            0 => copy::QUIT_OVER_TITLE.to_string(),
+            left => copy::QUIT_BUSY_TITLE.replace("{n}", &left.to_string()),
+        };
+        let confirm = button("quit-confirm", "退出");
+        dialog(p, 440.)
+            .p(px(24.))
+            .gap(px(14.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(icon("arrow-up-down", 20., p.primary))
+                    .child(title(p, head).flex_1().min_w_0()),
+            )
+            .when(left > 0, |this| this.child(text(copy::QUIT_BUSY_BODY, 13., p.text_2)))
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        button("quit-cancel", "取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_quit_dialog(window, cx)
+                            }))
+                            .build(p),
+                    )
+                    .child(
+                        if left > 0 { confirm.danger() } else { confirm.primary() }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_quit(window, cx)
+                            }))
+                            .build(p),
+                    ),
+            )
     }
 
     pub(super) fn key_dialog(
@@ -416,31 +522,33 @@ impl AppView {
         cx: &mut Context<Self>,
         answer: impl Fn(&mut Self, bool, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
+        let p = theme::current(cx);
         let line = |label: &'static str, value: String| {
             row()
                 .items_start()
                 .gap(px(12.))
-                .child(text(label, 12.5, TEXT_3).w(px(64.)).flex_none())
-                .child(text(value, 12.5, TEXT).flex_1().min_w_0())
+                .child(text(label, 12.5, p.text_3).w(px(64.)).flex_none())
+                .child(text(value, 12.5, p.text).flex_1().min_w_0())
         };
         let no = answer.clone();
         overlay(
-            dialog(500.)
+            p,
+            dialog(p, 500.)
                 .p(px(24.))
                 .gap(px(14.))
                 .child(
                     row()
                         .gap(px(10.))
-                        .child(icon("key-round", 20., PRIMARY))
-                        .child(title(copy::KEY_NEW_TITLE)),
+                        .child(icon("key-round", 20., p.primary))
+                        .child(title(p, copy::KEY_NEW_TITLE)),
                 )
-                .child(text(copy::KEY_NEW_BODY, 13., TEXT_2))
+                .child(text(copy::KEY_NEW_BODY, 13., p.text_2))
                 .child(
                     col()
                         .gap(px(6.))
                         .p(px(14.))
                         .rounded(px(9.))
-                        .bg(rgb(TILE))
+                        .bg(rgb(p.tile))
                         .child(line("服务器", server))
                         .child(line("算法", pending.algorithm.clone()))
                         .child(line("指纹", pending.fingerprint.clone())),
@@ -452,13 +560,13 @@ impl AppView {
                         .child(
                             button("key-no", "取消连接")
                                 .on_click(cx.listener(move |this, _, _, cx| no(this, false, cx)))
-                                .build(),
+                                .build(p),
                         )
                         .child(
                             button("key-yes", "指纹一致，继续")
                                 .primary()
                                 .on_click(cx.listener(move |this, _, _, cx| answer(this, true, cx)))
-                                .build(),
+                                .build(p),
                         ),
                 ),
         )
@@ -467,6 +575,7 @@ impl AppView {
 
 /// key 表示记的是密钥的口令，不是密码。
 fn remember(
+    p: &Palette,
     id: &'static str,
     key: bool,
     on: bool,
@@ -486,10 +595,10 @@ fn remember(
                 .text_size(px(12.5))
                 .on_click(change),
         )
-        .child(text(note, 12., TEXT_3))
+        .child(text(note, 12., p.text_3))
 }
 
-fn test_result(test: &Test) -> Div {
+fn test_result(p: &Palette, test: &Test) -> Div {
     let line = |name: &str, content: SharedString, color: u32| {
         row()
             .flex_1()
@@ -502,11 +611,11 @@ fn test_result(test: &Test) -> Div {
         TestState::Running => row()
             .gap(px(7.))
             .child(Spinner::new().small())
-            .child(text("正在测试", 12.5, TEXT_2)),
+            .child(text("正在测试", 12.5, p.text_2)),
         TestState::Passed(took) => {
             let took = format!("{}，耗时 {} 毫秒", copy::TEST_PASSED, took.as_millis());
-            line("circle-check", took.into(), GREEN_TEXT)
+            line("circle-check", took.into(), p.ok_text)
         }
-        TestState::Failed(why) => line("triangle-alert", why.clone(), RED),
+        TestState::Failed(why) => line("triangle-alert", why.clone(), p.danger_text),
     }
 }

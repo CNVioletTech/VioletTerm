@@ -9,33 +9,109 @@ mod ssh;
 mod store;
 mod term;
 mod term_view;
+mod theme;
 mod transfer;
 mod trash;
 mod ui;
 
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions,
-    actions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
+    WindowOptions, point, px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode};
-
-actions!(ssh_tool, [Quit]);
+use gpui_component::Root;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 fn main() {
     gpui_platform::application()
         .with_assets(ui::Assets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
-            Theme::change(ThemeMode::Light, None, cx);
-            ui::paint_library(cx);
+            ui::apply_theme(theme::ThemeId::Cloud, cx);
             term_view::init(cx);
             app::init(cx);
 
-            cx.on_action(|_: &Quit, cx| cx.quit());
             #[cfg(target_os = "macos")]
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            #[cfg(not(target_os = "macos"))]
-            cx.bind_keys([KeyBinding::new("alt-f4", Quit, None)]);
+            cx.set_menus(vec![gpui::Menu {
+                name: copy::APP_NAME.into(),
+                items: vec![
+                    gpui::MenuItem::action("偏好设置…", app::OpenSettings),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action(format!("退出 {}", copy::APP_NAME), app::Quit),
+                ],
+                disabled: false,
+            }]);
+
+            let main_slot: Rc<RefCell<Option<(AnyWindowHandle, WeakEntity<app::AppView>)>>> =
+                Rc::default();
+
+            {
+                let main_slot = main_slot.clone();
+                cx.on_action(move |_: &app::Quit, cx| {
+                    let target = main_slot.borrow().clone();
+                    if let Some((handle, view)) = target {
+                        // 菜单栏或全局快捷键触发时当前窗口正被 GPUI 借走，推到这一拍末尾再改窗口状态。
+                        cx.defer(move |cx| {
+                            if handle
+                                .update(cx, |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.request_quit(window, cx)
+                                    });
+                                })
+                                .is_err()
+                            {
+                                cx.quit();
+                            }
+                        });
+                        return;
+                    }
+                    cx.quit();
+                });
+            }
+
+            {
+                let main_slot = main_slot.clone();
+                cx.on_action(move |_: &app::OpenSettings, cx| {
+                    let target = main_slot.borrow().clone();
+                    if let Some((handle, view)) = target {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.open_preferences(window, cx)
+                                });
+                            });
+                        });
+                    }
+                });
+            }
+
+            // 兜底：如果用户从 Mac 程序坞右键直接退出（绕过 Cmd+Q 和窗口关闭按钮），
+            // 还是停下传输并把服务器上的半截文件删干净。
+            // GPUI 只给 on_app_quit 的异步收尾留 200 毫秒，这里直接同步等，最多 3 秒。
+            {
+                let main_slot = main_slot.clone();
+                cx.on_app_quit(move |cx| {
+                    let view = main_slot.borrow().as_ref().map(|(_, view)| view.clone());
+                    let forced = view
+                        .as_ref()
+                        .and_then(|view| {
+                            view.update(cx, |this, cx| {
+                                let forced = this.is_force_quitting();
+                                if !forced && this.has_unfinished(cx) {
+                                    this.stop_all_transfers(cx);
+                                }
+                                forced
+                            })
+                            .ok()
+                        })
+                        .unwrap_or(false);
+                    if !forced && !transfer::is_idle() {
+                        transfer::wait_idle(Duration::from_secs(3));
+                    }
+                    async {}
+                })
+                .detach();
+            }
+
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -49,13 +125,15 @@ fn main() {
                 window_min_size: Some(size(px(960.), px(620.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(copy::APP_NAME.into()),
-                    appears_transparent: cfg!(target_os = "macos"),
+                    appears_transparent: true,
                     traffic_light_position: Some(point(px(10.), px(10.))),
                 }),
                 ..Default::default()
             };
-            let window = cx.open_window(options, |window, cx| {
+            let slot = main_slot.clone();
+            let window = cx.open_window(options, move |window, cx| {
                 let view = cx.new(|cx| app::AppView::new(window, cx));
+                *slot.borrow_mut() = Some((window.window_handle(), view.downgrade()));
                 #[cfg(feature = "selftest")]
                 app::selftest::start(&view, window, cx);
                 cx.new(|cx| Root::new(view, window, cx))

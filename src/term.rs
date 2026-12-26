@@ -1,6 +1,9 @@
 //! 终端模型：alacritty_terminal 负责记住屏幕内容，这里管颜色、按键编码和线程间共享。
 
-use crate::ssh::{Command, Event as UiEvent};
+use crate::{
+    ssh::{Command, Event as UiEvent},
+    theme::{self, Palette},
+};
 use alacritty_terminal::{
     Term,
     event::{Event as TermEvent, EventListener},
@@ -152,20 +155,10 @@ pub const fn hex(value: u32) -> Rgb {
     }
 }
 
-pub const FOREGROUND: u32 = 0x1f2a44;
-pub const BACKGROUND: u32 = 0xffffff;
-pub const CURSOR: u32 = 0x1f5bff;
-
-/// 白底上用的 16 色，都压暗过，保证看得清。
-const ANSI: [u32; 16] = [
-    0x24324a, 0xb4233f, 0x0f7a55, 0x96600a, 0x1f56cc, 0x7b35ac, 0x0a7283, 0x64748b, //
-    0x55637a, 0xd0304f, 0x12845d, 0xa16710, 0x2f6bf0, 0x9147c8, 0x0c7f91, 0x8592a6,
-];
-
 /// 颜色编号 → 颜色：0-15 基本色，16-231 色块，232-255 灰阶，256 以后是默认前景背景等。
-pub fn palette(index: usize) -> Rgb {
+pub fn palette_for(p: &Palette, index: usize) -> Rgb {
     match index {
-        0..=15 => hex(ANSI[index]),
+        0..=15 => hex(p.term_ansi[index]),
         16..=231 => {
             let level = |n: usize| if n == 0 { 0 } else { (55 + n * 40) as u8 };
             let index = index - 16;
@@ -183,22 +176,55 @@ pub fn palette(index: usize) -> Rgb {
                 b: grey,
             }
         }
-        i if i == NamedColor::Background as usize => hex(BACKGROUND),
-        i if i == NamedColor::Cursor as usize => hex(CURSOR),
+        i if i == NamedColor::Background as usize => hex(p.term_bg),
+        i if i == NamedColor::Cursor as usize => hex(p.term_cursor),
         i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
-            hex(ANSI[i - NamedColor::DimBlack as usize])
+            hex(p.term_ansi[i - NamedColor::DimBlack as usize])
         }
-        _ => hex(FOREGROUND),
+        _ => hex(p.term_fg),
     }
 }
 
-pub fn resolve(color: Color, overrides: &Colors) -> Rgb {
+pub fn palette(index: usize) -> Rgb {
+    palette_for(theme::live(), index)
+}
+
+pub fn resolve_for(p: &Palette, color: Color, overrides: &Colors) -> Rgb {
     let index = match color {
         Color::Spec(rgb) => return rgb,
         Color::Named(name) => name as usize,
         Color::Indexed(index) => index as usize,
     };
-    overrides[index].unwrap_or_else(|| palette(index))
+    overrides[index].unwrap_or_else(|| palette_for(p, index))
+}
+
+/// 算出一个格子的前景色和背景色。
+/// 深色主题里，0 号黑字直接落在默认底色上会看不清，改用 8 号来画；落在彩色底上时保持 0 号黑。
+/// 反色（INVERSE，比如 vim 选中、tmux 复制模式）之前先换好，免得反色后变成黑底黑字。
+pub fn cell_colors(
+    p: &Palette,
+    fg: Color,
+    bg: Color,
+    inverse: bool,
+    overrides: &Colors,
+) -> (Rgb, Rgb) {
+    let is_ansi_black = matches!(
+        fg,
+        Color::Named(NamedColor::Black | NamedColor::DimBlack) | Color::Indexed(0)
+    );
+    let is_default_bg = matches!(bg, Color::Named(NamedColor::Background));
+    let fg = if p.is_dark
+        && is_ansi_black
+        && is_default_bg
+        && overrides[0].is_none()
+        && overrides[NamedColor::Background as usize].is_none()
+    {
+        Color::Named(NamedColor::BrightBlack)
+    } else {
+        fg
+    };
+    let (fg, bg) = if inverse { (bg, fg) } else { (fg, bg) };
+    (resolve_for(p, fg, overrides), resolve_for(p, bg, overrides))
 }
 
 /// 功能键和组合键 → 发给服务器的字节。
@@ -373,10 +399,56 @@ mod tests {
 
     #[test]
     fn palette_corners() {
-        assert_eq!(palette(16), hex(0x000000));
-        assert_eq!(palette(231), hex(0xffffff));
-        assert_eq!(palette(196), hex(0xff0000));
-        assert_eq!(palette(255), hex(0xeeeeee));
-        assert_eq!(palette(NamedColor::Background as usize), hex(BACKGROUND));
+        let cloud = &theme::CLOUD;
+        assert_eq!(palette_for(cloud, 16), hex(0x000000));
+        assert_eq!(palette_for(cloud, 231), hex(0xffffff));
+        assert_eq!(palette_for(cloud, 196), hex(0xff0000));
+        assert_eq!(palette_for(cloud, 255), hex(0xeeeeee));
+        assert_eq!(palette_for(cloud, NamedColor::Background as usize), hex(cloud.term_bg));
+    }
+
+    #[test]
+    fn dark_theme_lifts_black_text_only_on_default_background() {
+        let overrides = Colors::default();
+        let dark = &theme::DEEPSEA;
+        // 0 号黑落在默认底色上：改用 8 号，才看得清。
+        let (fg, bg) = cell_colors(
+            dark,
+            Color::Named(NamedColor::Black),
+            Color::Named(NamedColor::Background),
+            false,
+            &overrides,
+        );
+        assert_eq!(fg, hex(dark.term_ansi[8]));
+        assert_eq!(bg, hex(dark.term_bg));
+        // 落在彩色底上（比如 htop / mc）：保留 0 号黑。
+        let (fg, _) = cell_colors(
+            dark,
+            Color::Indexed(0),
+            Color::Named(NamedColor::Green),
+            false,
+            &overrides,
+        );
+        assert_eq!(fg, hex(dark.term_ansi[0]));
+        // 浅色主题不改。
+        let light = &theme::CLOUD;
+        let (fg, _) = cell_colors(
+            light,
+            Color::Named(NamedColor::Black),
+            Color::Named(NamedColor::Background),
+            false,
+            &overrides,
+        );
+        assert_eq!(fg, hex(light.term_ansi[0]));
+        // 反色（比如选中 0 号黑字）也要先抬亮再反色，才不会变成深底深字。
+        let (fg, bg) = cell_colors(
+            dark,
+            Color::Indexed(0),
+            Color::Named(NamedColor::Background),
+            true,
+            &overrides,
+        );
+        assert_eq!(fg, hex(dark.term_bg));
+        assert_eq!(bg, hex(dark.term_ansi[8]));
     }
 }

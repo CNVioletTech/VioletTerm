@@ -4,7 +4,7 @@ use super::{
     dialogs::{field, problem, title},
     *,
 };
-use crate::{copy, store::Shortcut};
+use crate::{copy, store::Shortcut, theme};
 use gpui::{ClickEvent, Div, MouseButton, MouseDownEvent, point};
 use gpui_component::tooltip::Tooltip;
 
@@ -62,19 +62,20 @@ impl AppView {
     }
 
     pub(super) fn shortcut_dialog(&self, ask: &AskShortcut, cx: &mut Context<Self>) -> Div {
-        dialog(460.)
+        let p = theme::current(cx);
+        dialog(p, 460.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(if ask.id == 0 { "新建快捷命令" } else { "编辑快捷命令" }))
-            .child(field("名称", &ask.name, false).flex_none())
-            .child(field("命令", &ask.command, false).flex_none())
+            .child(title(p, if ask.id == 0 { "新建快捷命令" } else { "编辑快捷命令" }))
+            .child(field(p, "名称", &ask.name, false).flex_none())
+            .child(field(p, "命令", &ask.command, false).flex_none())
             .child(
                 col()
                     .gap(px(2.))
-                    .child(text(copy::SHORTCUT_NOTE, 12., TEXT_3))
-                    .child(text(copy::SHORTCUT_PLAIN, 12., TEXT_3)),
+                    .child(text(copy::SHORTCUT_NOTE, 12., p.text_3))
+                    .child(text(copy::SHORTCUT_PLAIN, 12., p.text_3)),
             )
-            .children(problem(&ask.error))
+            .children(problem(p, &ask.error))
             .child(self.answers(button("go", "保存").primary(), cx, Self::submit_shortcut))
     }
 
@@ -94,9 +95,10 @@ impl AppView {
     }
 
     pub(super) fn shortcut_bar(&self, session: usize, cx: &mut Context<Self>) -> Div {
-        let all = clickable(row().id("shortcuts").flex_none().h(px(26.)).px(px(6.)).gap(px(4.)).rounded(px(6.)))
-            .child(text("快捷命令", 12., TEXT_3))
-            .child(icon("chevron-down", 13., TEXT_3))
+        let p = theme::current(cx);
+        let all = clickable(p, row().id("shortcuts").flex_none().h(px(26.)).px(px(6.)).gap(px(4.)).rounded(px(6.)))
+            .child(text("快捷命令", 12., p.text_3))
+            .child(icon("chevron-down", 13., p.text_3))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let at = At::Above(event.position() - point(px(12.), px(16.)));
                 this.open_menu(Owner::Shortcuts(session), at, window, cx)
@@ -104,19 +106,20 @@ impl AppView {
         let one = |shortcut: &Shortcut| {
             let id = shortcut.id;
             let whole: SharedString = shortcut.line().into();
-            clickable(row().id(("shortcut", id)).flex_none().h(px(26.)).px(px(9.)).rounded(px(6.)))
+            clickable(p, row().id(("shortcut", id)).flex_none().h(px(26.)).px(px(9.)).rounded(px(6.)))
                 .max_w(px(200.))
-                .child(text(shortcut.label().to_string(), 12., TEXT_2).font_family(MONO).truncate())
+                .child(text(shortcut.label().to_string(), 12., p.text_2).font_family(MONO).truncate())
                 // 菜单开着就不提示，免得盖住菜单。
                 .when(self.menu.is_none(), |this| {
                     this.tooltip(move |window, cx| {
                         let whole = whole.clone();
-                        Tooltip::element(move |_, _| {
+                        Tooltip::element(move |_, cx| {
+                            let p = theme::current(cx);
                             col()
                                 .max_w(px(420.))
                                 .gap(px(2.))
-                                .child(text(whole.clone(), 12., TEXT).font_family(MONO))
-                                .child(text(copy::SHORTCUT_HINT, 11.5, TEXT_3))
+                                .child(text(whole.clone(), 12., p.text).font_family(MONO))
+                                .child(text(copy::SHORTCUT_HINT, 11.5, p.text_3))
                         })
                         .build(window, cx)
                     })
@@ -137,7 +140,7 @@ impl AppView {
             .px(px(10.))
             .gap(px(4.))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.line))
             .child(all)
             .child(
                 // 太多放不下时，这一段可以左右滚。
@@ -148,7 +151,7 @@ impl AppView {
                     .overflow_x_scroll()
                     .children(self.shortcuts.list().iter().map(one)),
             )
-            .child(clickable(icon_button("add-command", "plus", 15.)).on_click(
+            .child(clickable(p, icon_button(p, "add-command", "plus", 15.)).on_click(
                 cx.listener(|this, _, window, cx| this.ask_shortcut(None, window, cx)),
             ))
     }

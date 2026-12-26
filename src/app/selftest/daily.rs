@@ -48,7 +48,7 @@ async fn reading(
 }
 
 /// 在终端里跑一条命令，拿回 `名字=` 后面的东西。
-async fn ask(app: &App_, cx: &mut Cx, id: usize, command: &str) -> anyhow::Result<String> {
+pub(super) async fn ask(app: &App_, cx: &mut Cx, id: usize, command: &str) -> anyhow::Result<String> {
     switch(app, cx, id, Tab::Terminal)?;
     pause(cx, 200).await;
     press(cx, "ctrl-l")?;

@@ -16,6 +16,7 @@
 
 mod daily;
 mod filing;
+mod polish;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -691,10 +692,11 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     close(&app, cx, blocked)?;
     app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
-    // 监控、快捷命令、关标签，再到文件管理。1 GB 的单独跑
+    // 监控、快捷命令、关标签、文件管理，最后测主题、偏好设置和退出先问（会停掉当前传输通道）。1 GB 的单独跑
     if hold.is_empty() {
         daily::check(&app, cx, id, &host, password).await?;
-        return filing::check(&app, cx, id, &host, password).await;
+        filing::check(&app, cx, id, &host, password).await?;
+        return polish::check(&app, cx, id, &host, password).await;
     }
 
     // 10. 停在指定画面，给人截图看
@@ -727,6 +729,10 @@ async fn show(
         "filing" => return filing::check(app, cx, id, host, password).await,
         "big" => return filing::big(app, cx, id).await,
         "daily" => return daily::check(app, cx, id, host, password).await,
+        "polish" => return polish::check(app, cx, id, host, password).await,
+        _ if ["prefs", "theme", "quit", "win-home"].iter().any(|start| hold.starts_with(start)) => {
+            return polish::pose(app, cx, id, hold, host).await;
+        }
         _ if ["monitor", "shortcut", "close"].iter().any(|start| hold.starts_with(start)) => {
             return daily::pose(app, cx, id, hold, host, password).await;
         }

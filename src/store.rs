@@ -1,5 +1,6 @@
 //! 本机保存的东西：主机、分组和服务器指纹。密码不在这里，在系统钥匙串里（见 secret.rs）。
 
+use crate::theme::ThemeId;
 use anyhow::{Context as _, Result};
 use russh::keys::{HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -321,20 +322,78 @@ impl ShortcutStore {
 }
 
 /// 用户自己调的东西。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 终端字号，没调过就是空。
     pub font_size: Option<u8>,
+    /// 是否跟随系统明暗自动换主题。
+    pub follow_system: bool,
+    /// 不跟随系统时用的主题。
+    #[serde(deserialize_with = "theme_or_cloud")]
+    pub theme: ThemeId,
+    /// 跟随系统时，系统浅色用的主题。
+    #[serde(deserialize_with = "theme_or_cloud")]
+    pub light_theme: ThemeId,
+    /// 跟随系统时，系统深色用的主题。
+    #[serde(deserialize_with = "theme_or_deepsea")]
+    pub dark_theme: ThemeId,
+}
+
+fn theme_or_cloud<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeId, D::Error> {
+    Ok(serde_json::Value::deserialize(d)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or(ThemeId::Cloud))
+}
+
+fn theme_or_deepsea<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeId, D::Error> {
+    Ok(serde_json::Value::deserialize(d)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or(ThemeId::Deepsea))
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: None,
+            follow_system: false,
+            theme: ThemeId::Cloud,
+            light_theme: ThemeId::Cloud,
+            dark_theme: ThemeId::Deepsea,
+        }
+    }
 }
 
 impl Settings {
     /// 读不出来就用默认的，不为这个打扰用户。
     pub fn open(dir: &Path) -> Self {
-        fs::read(dir.join("settings.json"))
+        let mut settings: Self = fs::read(dir.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.sanitize();
+        settings
+    }
+
+    /// 文件可能被人手改过：浅色槽只留浅色，深色槽只留深色，字号夹在 10 到 28 之间。
+    fn sanitize(&mut self) {
+        self.font_size = self.font_size.map(|size| size.clamp(10, 28));
+        if self.light_theme.is_dark() {
+            self.light_theme = ThemeId::Cloud;
+        }
+        if !self.dark_theme.is_dark() {
+            self.dark_theme = ThemeId::Deepsea;
+        }
+    }
+
+    pub fn resolved_theme(&self, system_dark: bool) -> ThemeId {
+        if self.follow_system {
+            if system_dark { self.dark_theme } else { self.light_theme }
+        } else {
+            self.theme
+        }
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -585,5 +644,48 @@ mod tests {
 
         let sly = Shortcut { command: "ls\nrm x\r".into(), ..Default::default() };
         assert_eq!(sly.line(), "ls rm x ");
+    }
+
+    #[test]
+    fn settings_keep_themes_and_handle_old_or_edited_files() {
+        let dir = temp("settings");
+        fs::create_dir_all(&dir).unwrap();
+        // 旧版文件只有 font_size，主题应回落到默认值。
+        fs::write(dir.join("settings.json"), r#"{"font_size": 16}"#).unwrap();
+        let old = Settings::open(&dir);
+        assert_eq!(old.font_size, Some(16));
+        assert!(!old.follow_system);
+        assert_eq!(old.theme, ThemeId::Cloud);
+        assert_eq!(old.light_theme, ThemeId::Cloud);
+        assert_eq!(old.dark_theme, ThemeId::Deepsea);
+        assert_eq!(old.resolved_theme(false), ThemeId::Cloud);
+        assert_eq!(old.resolved_theme(true), ThemeId::Cloud);
+
+        // 跟随系统并挑一套浅色、一套深色。
+        let custom = Settings {
+            font_size: Some(15),
+            follow_system: true,
+            theme: ThemeId::Sand,
+            light_theme: ThemeId::Sand,
+            dark_theme: ThemeId::Mint,
+        };
+        custom.save(&dir).unwrap();
+        let loaded = Settings::open(&dir);
+        assert_eq!(loaded, custom);
+        assert_eq!(loaded.resolved_theme(false), ThemeId::Sand);
+        assert_eq!(loaded.resolved_theme(true), ThemeId::Mint);
+
+        // 手改错乱的浅/深色槽、不认识的主题名、越界字号都会被兜底纠正，不会连累其他字段。
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"font_size": 200, "follow_system": true, "theme": "typo", "light_theme": "mint", "dark_theme": "sand"}"#,
+        )
+        .unwrap();
+        let fixed = Settings::open(&dir);
+        assert_eq!(fixed.font_size, Some(28));
+        assert_eq!(fixed.theme, ThemeId::Cloud);
+        assert_eq!(fixed.light_theme, ThemeId::Cloud);
+        assert_eq!(fixed.dark_theme, ThemeId::Deepsea);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

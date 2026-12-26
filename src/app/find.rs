@@ -3,7 +3,7 @@
 use super::*;
 use gpui::Div;
 use gpui_component::input::Input;
-use crate::{copy, term::MAX_MATCHES};
+use crate::{copy, term::MAX_MATCHES, theme};
 
 pub(super) struct FindBar {
     pub input: Entity<InputState>,
@@ -13,7 +13,7 @@ pub(super) struct FindBar {
 impl AppView {
     /// 打开查找条；已经开着就把光标放回去，选中里面的字，方便直接换一个。
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active.filter(|_| self.dialog.is_none()) else {
+        let Some(id) = self.active.filter(|_| !self.has_modal()) else {
             return;
         };
         // 查找条是终端的，看着文件时不出来。
@@ -68,6 +68,7 @@ impl AppView {
     }
 
     pub(super) fn find_bar(&self, session: &Session, cx: &mut Context<Self>) -> Option<Div> {
+        let p = theme::current(cx);
         let find = session.find.as_ref()?;
         let (current, count) = session.view.read(cx).found();
         let result = match count {
@@ -78,15 +79,15 @@ impl AppView {
         };
         let step = |id: &'static str, name: &str, down: bool| {
             let view = session.view.clone();
-            clickable(icon_button(id, name, 16.)).on_click(cx.listener(move |_, _, _, cx| {
+            clickable(p, icon_button(p, id, name, 16.)).on_click(cx.listener(move |_, _, _, cx| {
                 view.update(cx, |view, cx| view.find_step(down, cx));
                 cx.notify();
             }))
         };
         let (up, down) = (step("find-up", "chevron-up", false), step("find-down", "chevron-down", true));
         let input = Input::new(&find.input)
-            .prefix(icon("search", 14., TEXT_3))
-            .suffix(text(result, 12., TEXT_3).flex_none());
+            .prefix(icon("search", 14., p.text_3))
+            .suffix(text(result, 12., p.text_3).flex_none());
         Some(
             row()
                 .key_context("SshFind")
@@ -102,15 +103,15 @@ impl AppView {
                 .px(px(7.))
                 .gap(px(2.))
                 .rounded(px(10.))
-                .bg(rgb(0xffffff))
+                .bg(rgb(p.pop))
                 .border_1()
-                .border_color(rgb(LINE))
-                .shadow(shadow(0x2b519633, 6., 22.))
+                .border_color(rgb(p.pop_line))
+                .shadow(shadow(p.shadow_menu, 6., 22.))
                 // Input 自己的 h 只管多行；单行的高度要从通用样式里设。
                 .child(gpui::Styled::h(input, px(28.)).flex_1().min_w_0().mr(px(4.)).text_size(px(12.5)))
                 .child(up)
                 .child(down)
-                .child(clickable(icon_button("find-close", "x", 16.)).on_click(
+                .child(clickable(p, icon_button(p, "find-close", "x", 16.)).on_click(
                     cx.listener(|this, _, window, cx| this.close_find(window, cx)),
                 )),
         )

@@ -1,9 +1,13 @@
 //! 左栏和首页。
 
 use super::*;
-use crate::copy;
+use crate::{
+    copy,
+    theme::{self, CHIP_BLUE, CHIP_FOLDER, CHIP_GREEN, CHIP_ORANGE, CHIP_PURPLE, ON_PRIMARY, Palette},
+};
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, MouseButton, MouseDownEvent, Stateful, img, relative,
+    AnyElement, ClickEvent, Div, FontWeight, MouseButton, MouseDownEvent, Stateful,
+    WindowControlArea, img, relative,
 };
 use gpui_component::{input::Input, tooltip::Tooltip};
 
@@ -14,11 +18,11 @@ pub fn soon(this: Stateful<Div>) -> Stateful<Div> {
         .tooltip(|window, cx| Tooltip::new(copy::COMING).build(window, cx))
 }
 
-fn title(name: &str, label: impl Into<SharedString>, color: u32) -> Div {
+fn title(p: &Palette, name: &str, label: impl Into<SharedString>, color: u32) -> Div {
     row()
         .gap(px(9.))
         .child(icon(name, 18., color))
-        .child(text(label, 15., TEXT).font_weight(FontWeight::SEMIBOLD))
+        .child(text(label, 15., p.text).font_weight(FontWeight::SEMIBOLD))
 }
 
 fn heading(left: Div, right: impl IntoElement) -> Div {
@@ -31,45 +35,45 @@ fn heading(left: Div, right: impl IntoElement) -> Div {
         .child(right)
 }
 
-fn more(id: &'static str, label: &'static str) -> Stateful<Div> {
+fn more(p: &Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
     row()
         .id(id)
         .gap(px(4.))
         .px(px(6.))
         .py(px(3.))
         .rounded(px(6.))
-        .child(text(label, 12., TEXT_2))
-        .child(icon("chevron-right", 14., TEXT_2))
+        .child(text(label, 12., p.text_2))
+        .child(icon("chevron-right", 14., p.text_2))
 }
 
 /// 彩色圆角小方块，里面一个白图标。
-fn chip(name: &str, size: f32, from: u32, to: u32) -> Div {
+fn chip(name: &str, size: f32, colors: (u32, u32)) -> Div {
     row()
         .flex_none()
         .justify_center()
         .size(px(size))
         .rounded(px(size * 0.25))
-        .bg(gradient(135., from, to))
-        .child(icon(name, size * 0.55, 0xffffff))
+        .bg(gradient(135., colors.0, colors.1))
+        .child(icon(name, size * 0.55, ON_PRIMARY))
 }
 
-fn tile(id: &'static str) -> Stateful<Div> {
+fn tile(p: &Palette, id: &'static str) -> Stateful<Div> {
     row()
         .id(id)
         .flex_1()
         .min_w_0()
         .rounded(px(10.))
         .border_1()
-        .border_color(rgb(0xe6edfa))
-        .bg(rgb(TILE))
+        .border_color(rgb(p.tile_line))
+        .bg(rgb(p.tile))
 }
 
-fn two_lines(top: impl Into<SharedString>, bottom: impl Into<SharedString>) -> Div {
+fn two_lines(p: &Palette, top: impl Into<SharedString>, bottom: impl Into<SharedString>) -> Div {
     col()
         .min_w_0()
         .gap(px(1.))
-        .child(text(top, 13., TEXT).font_weight(FontWeight::MEDIUM).truncate())
-        .child(text(bottom, 11.5, TEXT_3).truncate())
+        .child(text(top, 13., p.text).font_weight(FontWeight::MEDIUM).truncate())
+        .child(text(bottom, 11.5, p.text_3).truncate())
 }
 
 /// 左栏里的一行。
@@ -133,11 +137,12 @@ impl AppView {
         extra: Extra,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = theme::current(cx);
         let active = self.filter == to;
-        let tone = |other: u32| if active { PRIMARY } else { other };
-        clickable(line(format!("{name}-{label}").into()))
+        let tone = |other: u32| if active { p.primary } else { other };
+        clickable(p, line(format!("{name}-{label}").into()))
             .when(active, |this| {
-                this.bg(rgb(ACTIVE)).child(
+                this.bg(rgb(p.active)).child(
                     div()
                         .absolute()
                         .left(px(0.))
@@ -145,25 +150,26 @@ impl AppView {
                         .w(px(3.))
                         .h(px(22.))
                         .rounded(px(2.))
-                        .bg(rgb(PRIMARY)),
+                        .bg(rgb(p.primary)),
                 )
             })
             .children(extra.arrow)
-            .child(icon(name, 17., tone(TEXT_2)))
+            .child(icon(name, 17., tone(p.text_2)))
             .child(
-                text(label, 13., tone(TEXT))
+                text(label, 13., tone(p.text))
                     .flex_1()
                     .truncate()
                     .when(active, |this| this.font_weight(FontWeight::MEDIUM)),
             )
             .children(extra.more)
-            .child(badge(count.to_string(), active))
+            .child(badge(p, count.to_string(), active))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.filter(to.clone(), window, cx)
             }))
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let mac = cfg!(target_os = "macos");
         let mut groups: Vec<AnyElement> = Vec::new();
         for (name, count) in self.hosts.groups() {
@@ -178,7 +184,7 @@ impl AppView {
             let owner = Owner::Group(name.clone());
             groups.push(
                 line.group(id)
-                    .when(self.menu_open_for(&owner), |this| this.bg(rgb(ACTIVE)))
+                    .when(self.menu_open_for(&owner), |this| this.bg(rgb(p.active)))
                     .on_mouse_down(MouseButton::Right, open_menu(owner, cx))
                     .into_any_element(),
             );
@@ -192,24 +198,37 @@ impl AppView {
             .flex_none()
             .w(px(222.))
             .h_full()
-            .bg(gradient(180., SIDE, 0xf3f7ff))
+            .bg(gradient(180., p.side, p.side_end))
             .border_r_1()
-            .border_color(rgb(LINE))
-            .pt(px(if mac { 46. } else { 16. }))
+            .border_color(rgb(p.line))
+            .child(
+                // 顶部留空，在 Windows 上也能按住这里拖窗口。
+                div()
+                    .flex_none()
+                    .h(px(if mac { 46. } else { 16. }))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(
                 row()
                     .px(px(16.))
                     .gap(px(9.))
-                    .child(img("images/logo.svg").size(px(36.)).flex_none())
                     .child(
-                        col()
+                        row()
                             .flex_1()
                             .min_w_0()
-                            .child(text(copy::APP_NAME, 16., TEXT).font_weight(FontWeight::BOLD))
-                            .child(text("开源 SSH 客户端", 11.5, TEXT_3)),
+                            .gap(px(9.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(img("images/logo.svg").size(px(36.)).flex_none())
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(text(copy::APP_NAME, 16., p.text).font_weight(FontWeight::BOLD))
+                                    .child(text("开源 SSH 客户端", 11.5, p.text_3)),
+                            ),
                     )
                     .child(
-                        clickable(icon_button("hide-sidebar", "panel-left", 16.)).on_click(
+                        clickable(p, icon_button(p, "hide-sidebar", "panel-left", 16.)).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.sidebar = false;
                                 cx.notify();
@@ -229,16 +248,16 @@ impl AppView {
                     .gap(px(4.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(0xdbe5f5))
-                    .bg(rgb(0xf1f5fd))
-                    .child(icon("search", 15., TEXT_3))
+                    .border_color(rgb(p.field_line))
+                    .bg(rgb(p.field))
+                    .child(icon("search", 15., p.text_3))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .child(Input::new(&self.search).appearance(false).text_size(px(12.5))),
                     )
-                    .when(mac, |this| this.child(badge("⌘K", false))),
+                    .when(mac, |this| this.child(badge(p, "⌘K", false))),
             )
             .child(self.entry(
                 "server",
@@ -252,13 +271,13 @@ impl AppView {
                 line("my-groups".into())
                     .mt(px(5.))
                     .cursor_pointer()
-                    .child(icon(fold_icon(!self.groups_folded), 15., TEXT_2))
-                    .child(text("我的分组", 13., TEXT).flex_1().font_weight(FontWeight::MEDIUM))
+                    .child(icon(fold_icon(!self.groups_folded), 15., p.text_2))
+                    .child(text("我的分组", 13., p.text).flex_1().font_weight(FontWeight::MEDIUM))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.groups_folded = !this.groups_folded;
                         cx.notify();
                     }))
-                    .child(clickable(icon_button("add-group", "plus", 16.)).on_click(
+                    .child(clickable(p, icon_button(p, "add-group", "plus", 16.)).on_click(
                         cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.ask_group(None, window, cx)
@@ -269,7 +288,7 @@ impl AppView {
                 // 分组多了就在这一块里滚动，下面的按钮不会被挤出去。
                 this.child(col().id("groups").min_h(px(72.)).overflow_y_scroll().children(groups))
             })
-            .child(div().flex_none().mx(px(14.)).my(px(10.)).h(px(1.)).bg(rgb(LINE)))
+            .child(div().flex_none().mx(px(14.)).my(px(10.)).h(px(1.)).bg(rgb(p.line)))
             .child(self.entry(
                 "clock",
                 "最近连接".into(),
@@ -288,9 +307,9 @@ impl AppView {
                             .icon("plus")
                             .height(32.)
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
-                            .build(),
+                            .build(p),
                     )
-                    .child(soon(button("import", "导入配置").icon("upload").height(32.).build())),
+                    .child(soon(button("import", "导入配置").icon("upload").height(32.).build(p))),
             )
     }
 
@@ -302,8 +321,9 @@ impl AppView {
         empty: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = theme::current(cx);
         let group = name.to_string();
-        clickable(row().id(SharedString::from(format!("fold-{name}"))))
+        clickable(p, row().id(SharedString::from(format!("fold-{name}"))))
             .flex_none()
             .justify_center()
             .size(px(20.))
@@ -311,7 +331,7 @@ impl AppView {
             .mr(px(-6.))
             .rounded(px(5.))
             .when(empty, |this| this.invisible())
-            .child(icon(fold_icon(open), 14., TEXT_2))
+            .child(icon(fold_icon(open), 14., p.text_2))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.fold(&group, cx);
@@ -330,11 +350,12 @@ impl AppView {
         if name == DEFAULT_GROUP {
             return None;
         }
+        let p = theme::current(cx);
         let owner = Owner::Group(name.to_string());
         let on = self.menu_open_for(&owner);
         let id = SharedString::from(format!("more-{name}"));
         Some(
-            clickable(icon_button_in(id, "ellipsis", 16., on))
+            clickable(p, icon_button_in(p, id, "ellipsis", 16., on))
                 .size(px(24.))
                 .when(!on, |this| this.invisible().group_hover(line, |style| style.visible()))
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -347,10 +368,11 @@ impl AppView {
 
     /// 展开的分组里的一台主机。点一下就去它的终端，没连就连。
     fn branch(&self, host: &Host, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = theme::current(cx);
         let owner = Owner::Host(host.id);
         let on = self.menu_open_for(&owner);
         let host = host.clone();
-        clickable(row().id(SharedString::from(format!("branch-{}", host.id))))
+        clickable(p, row().id(SharedString::from(format!("branch-{}", host.id))))
             .flex_none()
             .h(px(32.))
             .mx(px(8.))
@@ -358,9 +380,9 @@ impl AppView {
             .pr(px(12.))
             .gap(px(8.))
             .rounded(px(8.))
-            .when(on, |this| this.bg(rgb(ACTIVE)))
-            .child(icon("server", 15., if self.is_online(&host) { GREEN } else { TEXT_3 }))
-            .child(text(host.name.clone(), 12.5, TEXT_2).flex_1().truncate())
+            .when(on, |this| this.bg(rgb(p.active)))
+            .child(icon("server", 15., if self.is_online(&host) { p.ok } else { p.text_3 }))
+            .child(text(host.name.clone(), 12.5, p.text_2).flex_1().truncate())
             .on_mouse_down(MouseButton::Right, open_menu(owner, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.visit(&host, window, cx)))
     }
@@ -377,6 +399,7 @@ impl AppView {
     }
 
     pub(super) fn home_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         div()
             .id("home")
             .flex_1()
@@ -393,9 +416,9 @@ impl AppView {
                                 .gap(px(8.))
                                 .p(px(12.))
                                 .rounded(px(10.))
-                                .bg(rgb(0xfdecef))
-                                .child(icon("triangle-alert", 16., RED))
-                                .child(text(why, 12.5, RED)),
+                                .bg(rgb(p.danger_soft))
+                                .child(icon("triangle-alert", 16., p.danger))
+                                .child(text(why, 12.5, p.danger_text)),
                         )
                     })
                     .child(self.banner(cx))
@@ -407,25 +430,27 @@ impl AppView {
                             .child(self.quick_card(cx)),
                     )
                     .child(self.group_card(cx))
-                    .child(self.overview_card()),
+                    .child(self.overview_card(cx)),
             )
     }
 
     fn banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         row()
             .relative()
             .flex_none()
             .h(px(207.))
             .overflow_hidden()
             .rounded(px(12.))
-            .bg(gradient(100., 0xe9f2ff, 0xc5d9ff))
+            .bg(gradient(100., p.banner_a, p.banner_b))
             .child(
                 img("images/banner.svg")
                     .absolute()
                     .right(px(24.))
                     .top(px(6.))
                     .w(px(352.))
-                    .h(px(196.)),
+                    .h(px(196.))
+                    .opacity(p.banner_art),
             )
             .child(
                 col()
@@ -433,15 +458,15 @@ impl AppView {
                     .child(
                         row()
                             .gap(px(9.))
-                            .child(div().size(px(8.)).rounded_full().bg(rgb(GREEN)))
-                            .child(text(copy::APP_NAME, 13., TEXT_2)),
+                            .child(div().size(px(8.)).rounded_full().bg(rgb(p.ok)))
+                            .child(text(copy::APP_NAME, 13., p.text_2)),
                     )
                     .child(
-                        text(copy::BANNER_TITLE, 26., 0x10204a)
+                        text(copy::BANNER_TITLE, 26., p.banner_title)
                             .mt(px(6.))
                             .font_weight(FontWeight::BOLD),
                     )
-                    .child(text(copy::BANNER_SUB, 13.5, TEXT_2).mt(px(4.)))
+                    .child(text(copy::BANNER_SUB, 13.5, p.text_2).mt(px(4.)))
                     .child(
                         row()
                             .mt(px(16.))
@@ -453,40 +478,41 @@ impl AppView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_form(None, window, cx)
                                     }))
-                                    .build(),
+                                    .build(p),
                             )
                             .child(soon(
                                 button("local", copy::BTN_LOCAL)
                                     .icon("square-terminal")
-                                    .build(),
+                                    .build(p),
                             )),
                     )
                     .child(
                         row()
                             .mt(px(12.))
                             .gap(px(6.))
-                            .child(icon("shield-check", 15., GREEN))
-                            .child(text(copy::BANNER_NOTE, 12., TEXT_2)),
+                            .child(icon("shield-check", 15., p.ok))
+                            .child(text(copy::BANNER_NOTE, 12., p.text_2)),
                     ),
             )
     }
 
     fn host_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let hosts = self.listed(cx);
         let (name, label) = match &self.filter {
             Filter::All => ("server", "全部主机".to_string()),
             Filter::Group(group) => ("folder", group.clone()),
             Filter::Recent => ("clock", "最近连接".to_string()),
         };
-        let all = clickable(more("all", "查看全部")).on_click(cx.listener(|this, _, window, cx| {
+        let all = clickable(p, more(p, "all", "查看全部")).on_click(cx.listener(|this, _, window, cx| {
             this.search.update(cx, |input, cx| input.set_value("", window, cx));
             this.filter(Filter::All, window, cx);
         }));
         let empty = hosts.is_empty();
-        card()
+        card(p)
             .w(relative(0.52))
             .h(px(217.))
-            .child(heading(title(name, label, TEXT), all))
+            .child(heading(title(p, name, label, p.text), all))
             .when(empty, |this| {
                 let searching = !self.search.read(cx).value().trim().is_empty();
                 let (top, bottom) = match &self.filter {
@@ -502,9 +528,9 @@ impl AppView {
                         .justify_center()
                         .gap(px(4.))
                         .pb(px(20.))
-                        .child(icon("server", 30., 0xa9bfe6))
-                        .child(text(top, 13., TEXT).mt(px(6.)))
-                        .child(text(bottom, 12., TEXT_3)),
+                        .child(icon("server", 30., p.empty_icon))
+                        .child(text(top, 13., p.text).mt(px(6.)))
+                        .child(text(bottom, 12., p.text_3)),
                 )
             })
             .when(!empty, |this| {
@@ -520,6 +546,7 @@ impl AppView {
                             let state = if online { "已连接" } else { "未连接" };
                             let owner = Owner::Host(host.id);
                             let menu = self.menu_open_for(&owner);
+                            let hover = p.active_hover;
                             row()
                                 .flex_none()
                                 .h(px(50.))
@@ -527,24 +554,24 @@ impl AppView {
                                 .gap(px(10.))
                                 .rounded(px(9.))
                                 .on_mouse_down(MouseButton::Right, open_menu(owner.clone(), cx))
-                                .bg(rgb(if index % 2 == 0 { 0xf6f9ff } else { 0xffffff }))
-                                .child(chip("server", 28., 0x5c9bff, 0x2a62ea))
+                                .bg(rgb(if index % 2 == 0 { p.row_alt } else { p.card }))
+                                .child(chip("server", 28., CHIP_BLUE))
                                 .child(
-                                    two_lines(host.name.clone(), format!("SSH · {}", host.addr))
+                                    two_lines(p, host.name.clone(), format!("SSH · {}", host.addr))
                                         .flex_1(),
                                 )
-                                .child(text(state, 12., if online { GREEN_TEXT } else { TEXT_3 }))
+                                .child(text(state, 12., if online { p.ok_text } else { p.text_3 }))
                                 .child(
                                     row()
                                         .id(("connect-host", index))
                                         .h(px(30.))
                                         .px(px(18.))
                                         .rounded(px(8.))
-                                        .bg(rgb(ACTIVE))
+                                        .bg(rgb(p.active))
                                         .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0xd3e3ff)))
+                                        .hover(move |style| style.bg(rgb(hover)))
                                         .child(
-                                            text("连接", 12.5, PRIMARY)
+                                            text("连接", 12.5, p.primary)
                                                 .font_weight(FontWeight::MEDIUM),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -552,7 +579,7 @@ impl AppView {
                                         })),
                                 )
                                 .child(
-                                    clickable(icon_button_in(("host-more", index), "ellipsis", 16., menu))
+                                    clickable(p, icon_button_in(p, ("host-more", index), "ellipsis", 16., menu))
                                         .on_click(cx.listener(
                                             move |this, event: &ClickEvent, window, cx| {
                                                 let at = At::Button(event.position());
@@ -566,19 +593,20 @@ impl AppView {
     }
 
     fn quick_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let quick = |id, name, colors: (u32, u32), label: &'static str, sub: &'static str| {
-            tile(id)
+            tile(p, id)
                 .h(px(70.))
                 .px(px(16.))
                 .gap(px(14.))
-                .child(chip(name, 32., colors.0, colors.1))
-                .child(two_lines(label, sub))
+                .child(chip(name, 32., colors))
+                .child(two_lines(p, label, sub))
         };
-        card()
+        card(p)
             .flex_1()
             .min_w_0()
             .h(px(217.))
-            .child(heading(title("zap", "快捷功能", PRIMARY), soon(more("more", "更多功能"))))
+            .child(heading(title(p, "zap", "快捷功能", p.primary), soon(more(p, "more", "更多功能"))))
             .child(
                 col()
                     .px(px(14.))
@@ -587,17 +615,13 @@ impl AppView {
                         row()
                             .gap(px(10.))
                             .child(
-                                quick("q-new", "terminal", (0x25c98c, 0x0a9a63), "新建连接", copy::QUICK_NEW)
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(ACTIVE)))
+                                clickable(p, quick("q-new", "terminal", CHIP_GREEN, "新建连接", copy::QUICK_NEW))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_form(None, window, cx)
                                     })),
                             )
                             .child(
-                                quick("q-files", "folder", (0x4f94ff, 0x1c55f0), "文件管理", copy::QUICK_FILES)
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(ACTIVE)))
+                                clickable(p, quick("q-files", "folder", CHIP_FOLDER, "文件管理", copy::QUICK_FILES))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_files(window, cx)
                                     })),
@@ -609,25 +633,31 @@ impl AppView {
                             .child(soon(quick(
                                 "q-forward",
                                 "waypoints",
-                                (0xa877ff, 0x7440e6),
+                                CHIP_PURPLE,
                                 "端口转发",
                                 copy::QUICK_FORWARD,
                             )))
-                            .child(soon(quick(
-                                "q-settings",
-                                "settings",
-                                (0xffb155, 0xf0831c),
-                                "设置中心",
-                                copy::QUICK_SETTINGS,
-                            ))),
+                            .child(
+                                clickable(p, quick(
+                                    "q-settings",
+                                    "settings",
+                                    CHIP_ORANGE,
+                                    "设置中心",
+                                    copy::QUICK_SETTINGS,
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx)
+                                })),
+                            ),
                     ),
             )
     }
 
     fn group_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let groups = self.hosts.groups().into_iter().take(3).map(|(name, count)| {
             let to = Filter::Group(name.clone());
-            clickable(tile("group-tile"))
+            clickable(p, tile(p, "group-tile"))
                 .id(SharedString::from(format!("tile-{name}")))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.filter(to.clone(), window, cx)
@@ -636,31 +666,32 @@ impl AppView {
                 .h(px(62.))
                 .px(px(16.))
                 .gap(px(14.))
-                .child(chip("server", 30., 0x5c9bff, 0x2a62ea))
-                .child(two_lines(name, format!("{count} 台服务器")).flex_1())
-                .child(icon("chevron-right", 15., TEXT_2))
+                .child(chip("server", 30., CHIP_BLUE))
+                .child(two_lines(p, name, format!("{count} 台服务器")).flex_1())
+                .child(icon("chevron-right", 15., p.text_2))
         });
-        card()
+        card(p)
             .flex_none()
             .h(px(128.))
-            .child(heading(title("folder", "常用分组", PRIMARY), soon(more("manage", "管理分组"))))
+            .child(heading(title(p, "folder", "常用分组", p.primary), soon(more(p, "manage", "管理分组"))))
             .child(
                 row().px(px(14.)).gap(px(10.)).children(groups.collect::<Vec<_>>()).child(
-                    clickable(tile("tile-add"))
+                    clickable(p, tile(p, "tile-add"))
                         .max_w(px(216.))
                         .h(px(62.))
                         .px(px(16.))
                         .gap(px(14.))
-                        .child(icon("plus", 20., TEXT_2))
-                        .child(two_lines("添加分组", copy::GROUP_ADD))
+                        .child(icon("plus", 20., p.text_2))
+                        .child(two_lines(p, "添加分组", copy::GROUP_ADD))
                         .on_click(cx.listener(|this, _, window, cx| this.ask_group(None, window, cx))),
                 ),
             )
     }
 
-    fn overview_card(&self) -> impl IntoElement {
+    fn overview_card(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let stat = |id, name, tint: (u32, u32), label: &'static str, value: String| {
-            tile(id)
+            tile(p, id)
                 .h(px(60.))
                 .px(px(14.))
                 .gap(px(12.))
@@ -675,17 +706,17 @@ impl AppView {
                 )
                 .child(
                     col()
-                        .child(text(label, 11., TEXT_3))
-                        .child(text(value, 13.5, TEXT).font_weight(FontWeight::SEMIBOLD)),
+                        .child(text(label, 11., p.text_3))
+                        .child(text(value, 13.5, p.text).font_weight(FontWeight::SEMIBOLD)),
                 )
         };
-        card()
+        card(p)
             .flex_none()
             .child(
                 row()
                     .h(px(38.))
                     .px(px(16.))
-                    .child(title("activity", "工作区概览", PRIMARY)),
+                    .child(title(p, "activity", "工作区概览", p.primary)),
             )
             .child(
                 row()
@@ -695,28 +726,28 @@ impl AppView {
                     .child(stat(
                         "s-hosts",
                         "server",
-                        (0xdfeaff, PRIMARY),
+                        p.tint_blue,
                         "已保存主机",
                         format!("{} 台", self.hosts.hosts().len()),
                     ))
                     .child(stat(
                         "s-online",
                         "terminal",
-                        (0xd9f5ea, 0x0d8a5d),
+                        p.tint_green,
                         "在线会话",
                         format!("{} 个", self.online()),
                     ))
                     .child(stat(
                         "s-groups",
                         "layers",
-                        (0xece3ff, 0x7440e6),
+                        p.tint_purple,
                         "主机分组",
                         format!("{} 个", self.hosts.groups().len()),
                     ))
                     .child(soon(stat(
                         "s-ai",
                         "bot",
-                        (0xffecd6, 0xc96a10),
+                        p.tint_orange,
                         "AI 助手",
                         copy::COMING.to_string(),
                     ))),

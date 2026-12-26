@@ -1,7 +1,7 @@
 //! 主窗口的状态。动作在 connect（连接）和 form（填表）里，
 //! 画面在 home（首页和左栏）、session（会话页）、dialogs（弹窗）里；
 //! menu 是“⋯”和右键菜单，find 是终端的查找条，files 和 file_dialogs 是文件管理，
-//! monitor 是监控，shortcuts 是快捷命令，动作和画面都在自己文件里。
+//! monitor 是监控，shortcuts 是快捷命令，settings 是偏好设置，动作和画面都在自己文件里。
 
 mod connect;
 mod dialogs;
@@ -15,6 +15,7 @@ mod monitor;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 mod session;
+mod settings;
 mod shortcuts;
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
     store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Settings, ShortcutStore},
     term::{Shared, TermSize},
     term_view::{FontSize, TerminalView},
+    theme::{self, ON_PRIMARY},
     ui::*,
 };
 use connect::AskSecret;
@@ -30,25 +32,45 @@ use files::{Files, Leftovers};
 use find::FindBar;
 use form::{AskGroup, Form};
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
-use menu::{At, Doomed, OpenMenu, Owner};
-use monitor::Monitor;
-use shortcuts::AskShortcut;
 use gpui::{
-    App, Context, DismissEvent, Entity, FocusHandle, Focusable as _, KeyBinding, SharedString,
-    Subscription, Task, Window, actions, div, prelude::*, px, rgb,
+    App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable as _, KeyBinding,
+    SharedString, Subscription, Task, Window, WindowControlArea, actions, div, prelude::*, px,
+    rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::Duration};
+use menu::{At, Doomed, OpenMenu, Owner};
+use monitor::Monitor;
+use settings::Prefs;
+use shortcuts::AskShortcut;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 actions!(
     app,
-    [FocusSearch, NewConnection, CloseDialog, Find, CloseFind, ZoomIn, ZoomOut, ZoomReset, PickAll]
+    [
+        Quit,
+        OpenSettings,
+        FocusSearch,
+        NewConnection,
+        CloseDialog,
+        Find,
+        CloseFind,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        PickAll
+    ]
 );
 
 pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("cmd-t", NewConnection, Some("SshTool")),
         KeyBinding::new("cmd-f", Find, Some("SshTool")),
@@ -60,6 +82,8 @@ pub fn init(cx: &mut App) {
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
+        KeyBinding::new("alt-f4", Quit, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-shift-k", FocusSearch, Some("SshTool")),
         KeyBinding::new("ctrl-shift-t", NewConnection, Some("SshTool")),
         KeyBinding::new("ctrl-shift-f", Find, Some("SshTool")),
@@ -128,7 +152,8 @@ enum Dialog {
     Delete(Doomed),
     File(FileDialog),
     Shortcut(AskShortcut),
-    /// 关这个标签，可是还有东西在传。
+    Settings(Prefs),
+    /// 关标签，可是还有东西在传。
     Close(usize),
 }
 
@@ -155,6 +180,18 @@ pub struct AppView {
     next_id: usize,
     filter: Filter,
     settings: Settings,
+    /// 系统现在是不是深色模式。
+    system_dark: bool,
+    /// 已经确认退出，放行窗口关闭。
+    allow_close: bool,
+    /// 用户点了“立即退出”或连按两次退出，不再等后台清理。
+    force_quit: bool,
+    /// 退出前的确认框，叠在别的弹窗上面，取消时不会把下面填了一半的表清掉。
+    /// Some(false) 在问，Some(true) 正在等半截文件删完。
+    quitting: Option<bool>,
+    quit_focus: FocusHandle,
+    /// 等半截文件删完再退出。
+    stopping: Option<Task<()>>,
     search: Entity<InputState>,
     sidebar: bool,
     /// 左栏的“我的分组”有没有收起来，和里面哪些分组展开了。
@@ -167,6 +204,7 @@ pub struct AppView {
     /// 正在等系统钥匙串给密码。
     unlocking: Option<Task<()>>,
     _search: Subscription,
+    _appearance: Subscription,
 }
 
 impl AppView {
@@ -183,7 +221,32 @@ impl AppView {
             }
         });
         let settings = Settings::open(&dir);
+        let system_dark = theme::is_system_dark(window.appearance());
         cx.set_global(settings.font_size.map_or_else(FontSize::default, FontSize::clamped));
+        apply_theme(settings.resolved_theme(system_dark), cx);
+
+        let _appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            let dark = theme::is_system_dark(window.appearance());
+            if this.system_dark == dark {
+                return;
+            }
+            this.system_dark = dark;
+            let active = match &this.dialog {
+                Some(Dialog::Settings(prefs)) => prefs.draft.resolved_theme(dark),
+                _ => this.settings.resolved_theme(dark),
+            };
+            if active != theme::current_id(cx) {
+                apply_theme(active, cx);
+                cx.notify();
+            }
+        });
+
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.may_close_window(window, cx))
+                .unwrap_or(true)
+        });
+
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -198,6 +261,12 @@ impl AppView {
             next_id: 0,
             filter: Filter::All,
             settings,
+            system_dark,
+            allow_close: false,
+            force_quit: false,
+            quitting: None,
+            quit_focus: cx.focus_handle(),
+            stopping: None,
             search,
             sidebar: true,
             groups_folded: false,
@@ -207,7 +276,38 @@ impl AppView {
             menu: None,
             unlocking: None,
             _search,
+            _appearance,
         }
+    }
+
+    /// 供进程强退前兜底：把所有还在传的停下来，让服务器上的半截文件有机会删掉。
+    pub fn has_unfinished(&self, cx: &App) -> bool {
+        self.unfinished_all(cx) > 0
+    }
+
+    pub fn is_force_quitting(&self) -> bool {
+        self.force_quit
+    }
+
+    pub fn stop_all_transfers(&self, cx: &mut App) {
+        for session in &self.sessions {
+            session.let_go(cx);
+        }
+    }
+
+    pub fn open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+    }
+
+    pub(super) fn has_modal(&self) -> bool {
+        self.dialog.is_some() || self.quitting.is_some()
+    }
+
+    fn unfinished_all(&self, cx: &App) -> usize {
+        self.sessions
+            .iter()
+            .map(|session| session.files.read(cx).unfinished())
+            .sum()
     }
 
     fn session(&self, id: usize) -> Option<&Session> {
@@ -286,6 +386,10 @@ impl AppView {
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 偏好设置：取消要把实时预览过的主题和字号退回去。
+        if matches!(self.dialog, Some(Dialog::Settings(_))) {
+            self.revert_settings(window, cx);
+        }
         // 测试连接正停在核对指纹：先只关那一层，填好的表留着。
         if let Some(Dialog::Form(form)) = &self.dialog
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
@@ -298,6 +402,9 @@ impl AppView {
 
     /// 调终端字号，所有终端一起变，下次打开还是这个。
     fn zoom(&mut self, step: i8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_modal() {
+            return;
+        }
         let now = cx.global::<FontSize>().0;
         let next = match step {
             0 => FontSize::default(),
@@ -332,11 +439,98 @@ impl AppView {
         cx.notify();
     }
 
+    /// 点了窗口的关闭按钮（Mac 红点、Windows 右上角叉、任务栏关闭）。返回 true 才真的关。
+    pub fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_close || self.unfinished_all(cx) == 0 {
+            return true;
+        }
+        if self.quitting == Some(true) {
+            return false;
+        }
+        self.ask_close_window(window, cx);
+        false
+    }
+
+    /// Cmd+Q / Alt+F4 / Mac 菜单栏“退出”。
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting == Some(true) {
+            return self.quit_now(true, window, cx);
+        }
+        if self.unfinished_all(cx) == 0 {
+            return self.quit_now(false, window, cx);
+        }
+        self.ask_close_window(window, cx);
+    }
+
+    fn ask_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.quitting = Some(false);
+        window.activate_window();
+        window.focus(&self.quit_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_quit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting == Some(true) {
+            return;
+        }
+        self.quitting = None;
+        if self.dialog.is_some() {
+            window.focus(&self.dialog_focus, cx);
+            cx.notify();
+        } else {
+            self.show(self.active, window, cx);
+        }
+    }
+
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Close(id)) = self.dialog.take() {
             self.show(self.active, window, cx);
             self.close_session(id, window, cx);
         }
+    }
+
+    pub(super) fn confirm_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unfinished_all(cx) == 0 && crate::transfer::is_idle() {
+            self.quit_now(false, window, cx);
+        } else {
+            self.stop_and_quit(window, cx);
+        }
+    }
+
+    /// 确认退出且还有传输在进行：先停下所有传输，给后台最多 5.5 秒把服务器上的 .part 删干净，再关窗口。
+    fn stop_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quitting = Some(true);
+        for session in &self.sessions {
+            session.let_go(cx);
+        }
+        let deadline = Instant::now() + Duration::from_millis(5500);
+        self.stopping = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let done = this
+                    .update(cx, |this, cx| {
+                        this.unfinished_all(cx) == 0 && crate::transfer::is_idle()
+                    })
+                    .unwrap_or(true);
+                if done || Instant::now() >= deadline {
+                    let _ = this.update_in(cx, |this, window, cx| this.quit_now(false, window, cx));
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn quit_now(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.stopping = None;
+        self.allow_close = true;
+        self.force_quit = force;
+        self.quitting = None;
+        for session in &self.sessions {
+            session.let_go(cx);
+        }
+        window.remove_window();
     }
 
     fn close_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,8 +546,11 @@ impl AppView {
         cx.notify();
     }
 
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
+        let windows = cfg!(target_os = "windows");
         let tab = |id: SharedString, active: bool| {
+            let tile_hover = p.tile;
             row()
                 .id(id)
                 .flex_none()
@@ -364,113 +561,229 @@ impl AppView {
                 .cursor_pointer()
                 .map(|this| {
                     if active {
-                        this.bg(rgb(0xffffff)).shadow(shadow(0x2b519614, 0., 6.))
+                        this.bg(rgb(p.card)).shadow(shadow(p.shadow_tab, 0., 6.))
                     } else {
-                        this.hover(|style| style.bg(rgb(TILE)))
+                        this.hover(move |style| style.bg(rgb(tile_hover)))
                     }
                 })
         };
         let home = self.active.is_none();
-        let tone = |active: bool| if active { PRIMARY } else { TEXT };
+        let tone = |active: bool| if active { p.primary } else { p.text };
+        let close_hover = p.active_hover;
+        let palette_on = self.menu_open_for(&Owner::Theme);
+        let settings_on = matches!(self.dialog, Some(Dialog::Settings(_)));
         row()
             .flex_none()
             .h(px(50.))
-            .items_end()
-            .pl(px(10.))
-            .pr(px(12.))
-            .gap(px(4.))
-            .bg(rgb(PAGE))
-            .when(!self.sidebar, |this| {
-                // 左栏收起后，给 Mac 的红黄绿按钮让位。
-                this.when(cfg!(target_os = "macos"), |this| this.pl(px(76.))).child(
-                    row().h(px(42.)).child(
-                        clickable(icon_button("show-sidebar", "panel-left", 17.)).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.sidebar = true;
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-                )
-            })
+            .bg(rgb(p.page))
             .child(
-                row()
-                    .id("tabs")
-                    .min_w_0()
+                col()
                     .flex_1()
-                    .items_end()
-                    .gap(px(4.))
-                    .overflow_x_scroll()
+                    .min_w_0()
+                    .h_full()
+                    // 最上面留 8px 整条都能拖动窗口，标签开再多、左栏收起来也不怕没处抓。
                     .child(
-                        tab("home-tab".into(), home)
-                            .child(icon("house", 16., tone(home)))
-                            .child(text("首页", 13., tone(home)))
-                            .on_click(cx.listener(|this, _, window, cx| this.show(None, window, cx))),
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(px(8.))
+                            .window_control_area(WindowControlArea::Drag),
                     )
-                    .children(self.sessions.iter().map(|session| {
-                        let id = session.id;
-                        let active = self.active == Some(id);
-                        tab(format!("tab-{id}").into(), active)
-                            .child(div().size(px(8.)).rounded_full().bg(rgb(match session.status {
-                                Status::Connected => GREEN,
-                                Status::Connecting => 0xe0a020,
-                                Status::Closed => 0xa9b4c8,
-                                Status::Failed(_) => RED,
-                            })))
-                            .child(text(session.host.name.clone(), 13., tone(active)))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_end()
+                            .pl(px(10.))
+                            .pr(px(if windows { 8. } else { 12. }))
+                            .gap(px(4.))
+                            .when(!self.sidebar, |this| {
+                                // 左栏收起后，给 Mac 的红黄绿按钮让位。
+                                this.when(cfg!(target_os = "macos"), |this| this.pl(px(76.))).child(
+                                    row().h(px(42.)).child(
+                                        clickable(p, icon_button(p, "show-sidebar", "panel-left", 17.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                            })
                             .child(
                                 row()
-                                    .id(("close-tab", id))
-                                    .justify_center()
-                                    .size(px(18.))
-                                    .rounded(px(5.))
-                                    .hover(|style| style.bg(rgb(0xdde7f8)))
-                                    .child(icon("x", 13., TEXT_3))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.ask_close(id, window, cx);
-                                    })),
+                                    .id("tabs")
+                                    .min_w_0()
+                                    .flex_1()
+                                    .h_full()
+                                    .items_end()
+                                    .gap(px(4.))
+                                    .overflow_x_scroll()
+                                    .child(
+                                        tab("home-tab".into(), home)
+                                            .child(icon("house", 16., tone(home)))
+                                            .child(text("首页", 13., tone(home)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.show(None, window, cx)
+                                            })),
+                                    )
+                                    .children(self.sessions.iter().map(|session| {
+                                        let id = session.id;
+                                        let active = self.active == Some(id);
+                                        tab(format!("tab-{id}").into(), active)
+                                            .child(div().size(px(8.)).rounded_full().bg(rgb(
+                                                match session.status {
+                                                    Status::Connected => p.ok,
+                                                    Status::Connecting => p.warn,
+                                                    Status::Closed => p.idle,
+                                                    Status::Failed(_) => p.danger,
+                                                },
+                                            )))
+                                            .child(text(session.host.name.clone(), 13., tone(active)))
+                                            .child(
+                                                row()
+                                                    .id(("close-tab", id))
+                                                    .justify_center()
+                                                    .size(px(18.))
+                                                    .rounded(px(5.))
+                                                    .hover(move |style| style.bg(rgb(close_hover)))
+                                                    .child(icon("x", 13., p.text_3))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.ask_close(id, window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.show(Some(id), window, cx)
+                                            }))
+                                    }))
+                                    .child(
+                                        row().flex_none().h(px(42.)).child(
+                                            clickable(p, icon_button(p, "add-tab", "plus", 17.))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_form(None, window, cx)
+                                                })),
+                                        ),
+                                    )
+                                    // 空白处用来拖动窗口；Windows 上双击还能最大化/还原。
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(20.))
+                                            .h_full()
+                                            .window_control_area(WindowControlArea::Drag),
+                                    ),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show(Some(id), window, cx)
-                            }))
-                    }))
-                    .child(
-                        row().flex_none().h(px(42.)).child(
-                            clickable(icon_button("add-tab", "plus", 17.)).on_click(
-                                cx.listener(|this, _, window, cx| this.open_form(None, window, cx)),
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .h(px(42.))
+                                    .gap(px(8.))
+                                    .child(
+                                        clickable(
+                                            p,
+                                            row()
+                                                .id("quick-connect")
+                                                .gap(px(5.))
+                                                .h(px(28.))
+                                                .px(px(8.))
+                                                .rounded(px(7.)),
+                                        )
+                                        .child(icon("zap", 16., p.primary))
+                                        .child(text("快速连接", 12.5, p.text))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_form(None, window, cx)
+                                        })),
+                                    )
+                                    .child(
+                                        clickable(
+                                            p,
+                                            icon_button_in(p, "palette", "palette", 17., palette_on),
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, event: &ClickEvent, window, cx| {
+                                                this.open_menu(
+                                                    Owner::Theme,
+                                                    At::Button(event.position()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                    )
+                                    .child(
+                                        clickable(
+                                            p,
+                                            icon_button_in(
+                                                p,
+                                                "settings",
+                                                "settings",
+                                                17.,
+                                                settings_on,
+                                            ),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_settings(window, cx)
+                                        })),
+                                    )
+                                    .child(home::soon(
+                                        row()
+                                            .id("account")
+                                            .gap(px(5.))
+                                            .h(px(28.))
+                                            .px(px(8.))
+                                            .child(icon("user", 16., p.text_2))
+                                            .child(text("个人中心", 12.5, p.text)),
+                                    )),
                             ),
-                        ),
                     ),
             )
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(42.))
-                    .gap(px(8.))
-                    .child(
-                        clickable(row().id("quick-connect").gap(px(5.)).h(px(28.)).px(px(8.)).rounded(px(7.)))
-                            .child(icon("zap", 16., PRIMARY))
-                            .child(text("快速连接", 12.5, TEXT))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx))),
-                    )
-                    .child(home::soon(icon_button("palette", "palette", 17.)))
-                    .child(home::soon(icon_button("settings", "settings", 17.)))
-                    .child(home::soon(
-                        row()
-                            .id("account")
-                            .gap(px(5.))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .child(icon("user", 16., TEXT_2))
-                            .child(text("个人中心", 12.5, TEXT)),
-                    )),
-            )
+            .when(windows, |this| this.child(self.window_controls(window, cx)))
+    }
+
+    /// Windows 右上角的最小化、最大化/还原、关闭三个按钮。
+    /// 交给系统的 WindowControlArea：悬停最大化会出 Windows 11 分屏菜单，点关闭走 on_window_should_close。
+    fn window_controls(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
+        let hover_bg = p.active;
+        let close_bg = 0xe81123;
+        let control = |id: &'static str, icon_name: gpui_component::IconName, area: WindowControlArea, close: bool| {
+            let base_fg = p.text_2;
+            row()
+                .id(id)
+                .flex_none()
+                .justify_center()
+                .w(px(44.))
+                .h_full()
+                .text_color(rgb(base_fg))
+                .window_control_area(area)
+                .hover(move |style| {
+                    if close {
+                        style.bg(rgb(close_bg)).text_color(rgb(ON_PRIMARY))
+                    } else {
+                        style.bg(rgb(hover_bg))
+                    }
+                })
+                .child(gpui_component::Icon::new(icon_name).size(px(14.)))
+        };
+        let max_icon = if window.is_maximized() {
+            gpui_component::IconName::WindowRestore
+        } else {
+            gpui_component::IconName::WindowMaximize
+        };
+        row()
+            .flex_none()
+            .h_full()
+            .child(control("win-min", gpui_component::IconName::WindowMinimize, WindowControlArea::Min, false))
+            .child(control("win-max", max_icon, WindowControlArea::Max, false))
+            .child(control("win-close", gpui_component::IconName::WindowClose, WindowControlArea::Close, true))
     }
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let page = match self.active.and_then(|id| self.session(id)) {
             Some(session) => self.session_page(session, cx).into_any_element(),
             None => self.home_page(cx).into_any_element(),
@@ -487,11 +800,15 @@ impl Render for AppView {
             .flex()
             .size_full()
             .font_family(family)
-            .text_color(rgb(TEXT))
-            .bg(rgb(PAGE))
+            .text_color(rgb(p.text))
+            .bg(rgb(p.page))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(window, cx)
+            }))
             // 弹窗开着时这几个快捷键不管用，免得填到一半的表没了。
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                if this.dialog.is_some() {
+                if this.has_modal() {
                     return;
                 }
                 this.sidebar = true;
@@ -499,7 +816,7 @@ impl Render for AppView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
-                if this.dialog.is_none() {
+                if !this.has_modal() {
                     this.open_form(None, window, cx);
                 }
             }))
@@ -513,11 +830,12 @@ impl Render for AppView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.top_bar(cx))
+                    .child(self.top_bar(window, cx))
                     .child(page),
             )
             .children(self.question_dialog(cx))
             .children(self.render_dialog(cx))
+            .children(self.render_quit_dialog(cx))
             .children(self.render_menu())
     }
 }

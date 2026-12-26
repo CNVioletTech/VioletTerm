@@ -6,6 +6,7 @@ use crate::{
     copy,
     monitor::{self, Disk, EVERY, News, Reading, Trouble},
     ssh::Link,
+    theme::{self, Palette},
 };
 use files::{amount, size};
 use gpui::{
@@ -170,21 +171,21 @@ impl Monitor {
         pieces
     }
 
-    fn cpu(&self, now: &Reading) -> Div {
+    fn cpu(&self, p: &'static Palette, now: &Reading) -> Div {
         let about = format!("{} 核 · 负载 {}", now.cores, now.load.join(" / "));
-        let line = Line { color: CHART_CPU, filled: true, pieces: self.line(|dot| dot.cpu) };
-        block("cpu", "CPU", about, big(now.cpu)).child(chart(PERCENT.map(Into::into), vec![line]))
+        let line = Line { color: p.chart_cpu, filled: true, pieces: self.line(|dot| dot.cpu) };
+        block(p, "cpu", "CPU", about, big(p, now.cpu)).child(chart(p, PERCENT.map(Into::into), vec![line]))
     }
 
-    fn memory(&self, now: &Reading) -> Div {
+    fn memory(&self, p: &'static Palette, now: &Reading) -> Div {
         let about = format!("已用 {}，共 {}", size(now.memory.used), size(now.memory.total));
         let pieces = self.line(|dot| Some(dot.memory));
-        let line = Line { color: CHART_MEMORY, filled: true, pieces };
-        block("memory-stick", "内存", about, big(Some(now.memory.part())))
-            .child(chart(PERCENT.map(Into::into), vec![line]))
+        let line = Line { color: p.chart_mem, filled: true, pieces };
+        block(p, "memory-stick", "内存", about, big(p, Some(now.memory.part())))
+            .child(chart(p, PERCENT.map(Into::into), vec![line]))
     }
 
-    fn network(&self, now: &Reading) -> Div {
+    fn network(&self, p: &'static Palette, now: &Reading) -> Div {
         let most = self.past.iter().filter_map(|dot| dot.speed).flatten().max();
         let top = ceiling(most.unwrap_or(0));
         let line = |which: usize, color, filled| Line {
@@ -199,24 +200,25 @@ impl Monitor {
                 .flex_none()
                 .gap(px(6.))
                 .child(div().w(px(12.)).h(px(3.)).rounded(px(2.)).bg(rgb(color)))
-                .child(text(label, 12., TEXT_2))
-                .child(text(speed, 13., TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(text(label, 12., p.text_2))
+                .child(text(speed, 13., p.text).font_weight(FontWeight::SEMIBOLD))
         };
         let right = row()
             .flex_none()
             .gap(px(18.))
-            .child(value("收", 0, CHART_IN))
-            .child(value("发", 1, CHART_OUT));
+            .child(value("收", 0, p.chart_rx))
+            .child(value("发", 1, p.chart_tx));
         let name = now.net.as_ref().map_or("没找到网卡".into(), |net| net.name.clone());
-        block("network", "网络", name, right).child(chart(
+        block(p, "network", "网络", name, right).child(chart(
+            p,
             [format!("{}/s", round(top)).into(), format!("{}/s", round(top / 2)).into(), "0".into()],
-            vec![line(0, CHART_IN, true), line(1, CHART_OUT, false)],
+            vec![line(0, p.chart_rx, true), line(1, p.chart_tx, false)],
         ))
     }
 
-    fn disks(&self, now: &Reading) -> Div {
+    fn disks(&self, p: &'static Palette, now: &Reading) -> Div {
         let about = format!("{} 个挂载点", now.disks.len());
-        block("hard-drive", "磁盘", about, div()).child(
+        block(p, "hard-drive", "磁盘", about, div()).child(
             col()
                 .id("disks")
                 .flex_1()
@@ -224,24 +226,25 @@ impl Monitor {
                 .overflow_y_scroll()
                 .pt(px(18.))
                 .gap(px(22.))
-                .children(now.disks.iter().map(disk)),
+                .children(now.disks.iter().map(|d| disk(p, d))),
         )
     }
 }
 
 impl Render for Monitor {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let page = col().size_full().bg(rgb(PAGE));
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
+        let page = col().size_full().bg(rgb(p.page));
         let Some(now) = &self.now else {
             let page = page.items_center().justify_center();
             if self.link.is_none() {
-                return page.child(text(copy::MONITOR_NEEDS_HOST, 13., TEXT_2));
+                return page.child(text(copy::MONITOR_NEEDS_HOST, 13., p.text_2));
             }
             return page.child(
                 row()
                     .gap(px(8.))
                     .child(Spinner::new().small())
-                    .child(text("正在读取", 13., TEXT_2)),
+                    .child(text("正在读取", 13., p.text_2)),
             );
         };
         let about = format!("{} · 已运行 {}", self.system, lasted(now.uptime));
@@ -254,12 +257,12 @@ impl Render for Monitor {
                     .h(px(42.))
                     .px(px(4.))
                     .gap(px(10.))
-                    .child(text("最近 5 分钟", 13.5, TEXT).flex_none().font_weight(FontWeight::SEMIBOLD))
-                    .child(text(about, 12., TEXT_3).flex_1().min_w_0().truncate())
+                    .child(text("最近 5 分钟", 13.5, p.text).flex_none().font_weight(FontWeight::SEMIBOLD))
+                    .child(text(about, 12., p.text_3).flex_1().min_w_0().truncate())
                     .child(if self.stale {
-                        text(copy::MONITOR_STALE, 12., WARN_TEXT).flex_none()
+                        text(copy::MONITOR_STALE, 12., p.warn_text).flex_none()
                     } else {
-                        text(copy::MONITOR_NOTE, 12., TEXT_3).flex_none()
+                        text(copy::MONITOR_NOTE, 12., p.text_3).flex_none()
                     }),
             )
             .child(
@@ -267,37 +270,38 @@ impl Render for Monitor {
                     .flex_1()
                     .min_h_0()
                     .gap(px(12.))
-                    .child(pair().child(self.cpu(now)).child(self.memory(now)))
-                    .child(pair().child(self.network(now)).child(self.disks(now))),
+                    .child(pair().child(self.cpu(p, now)).child(self.memory(p, now)))
+                    .child(pair().child(self.network(p, now)).child(self.disks(p, now))),
             )
     }
 }
 
 fn block(
+    p: &Palette,
     sign: &str,
     name: &'static str,
     about: impl Into<SharedString>,
     right: impl IntoElement,
 ) -> Div {
-    card().flex_1().min_w_0().min_h_0().pt(px(14.)).px(px(16.)).pb(px(12.)).child(
+    card(p).flex_1().min_w_0().min_h_0().pt(px(14.)).px(px(16.)).pb(px(12.)).child(
         row()
             .flex_none()
             .h(px(26.))
             .gap(px(8.))
-            .child(icon(sign, 17., TEXT_2))
-            .child(text(name, 13.5, TEXT).flex_none().font_weight(FontWeight::SEMIBOLD))
-            .child(text(about, 12., TEXT_3).flex_1().min_w_0().pl(px(4.)).truncate())
+            .child(icon(sign, 17., p.text_2))
+            .child(text(name, 13.5, p.text).flex_none().font_weight(FontWeight::SEMIBOLD))
+            .child(text(about, 12., p.text_3).flex_1().min_w_0().pl(px(4.)).truncate())
             .child(right),
     )
 }
 
 /// 右上角的大百分比。
-fn big(part: Option<f32>) -> Div {
+fn big(p: &Palette, part: Option<f32>) -> Div {
     let value = part.map_or("—".into(), |part| format!("{:.0}%", part * 100.));
-    text(value, 20., TEXT).flex_none().font_weight(FontWeight::SEMIBOLD)
+    text(value, 20., p.text).flex_none().font_weight(FontWeight::SEMIBOLD)
 }
 
-fn disk(disk: &Disk) -> Div {
+fn disk(p: &Palette, disk: &Disk) -> Div {
     let full = disk.percent >= NEARLY_FULL;
     let usage = disk.usage;
     col()
@@ -306,15 +310,15 @@ fn disk(disk: &Disk) -> Div {
         .child(
             row()
                 .gap(px(8.))
-                .child(text(disk.at.clone(), 12.5, TEXT).font_family(MONO).min_w_0().truncate())
-                .child(text(disk.source.clone(), 11.5, TEXT_3).flex_1().min_w_0().truncate())
+                .child(text(disk.at.clone(), 12.5, p.text).font_family(MONO).min_w_0().truncate())
+                .child(text(disk.source.clone(), 11.5, p.text_3).flex_1().min_w_0().truncate())
                 .when(full, |this| {
-                    this.child(icon("triangle-alert", 14., WARN_TEXT))
-                        .child(text("快满了", 12., WARN_TEXT).flex_none())
+                    this.child(icon("triangle-alert", 14., p.warn_text))
+                        .child(text("快满了", 12., p.warn_text).flex_none())
                 })
-                .child(text(amount(usage.used, usage.total), 12., TEXT_3).flex_none())
+                .child(text(amount(usage.used, usage.total), 12., p.text_3).flex_none())
                 .child(
-                    text(format!("{}%", disk.percent), 12.5, TEXT)
+                    text(format!("{}%", disk.percent), 12.5, p.text)
                         .flex_none()
                         .w(px(36.))
                         .text_right()
@@ -322,12 +326,12 @@ fn disk(disk: &Disk) -> Div {
                 ),
         )
         .child(
-            div().h(px(6.)).rounded(px(3.)).overflow_hidden().bg(rgb(CHART_TRACK)).child(
+            div().h(px(6.)).rounded(px(3.)).overflow_hidden().bg(rgb(p.chart_track)).child(
                 div()
                     .h_full()
                     .rounded(px(3.))
                     .w(gpui::relative(f32::from(disk.percent.min(100)) / 100.))
-                    .bg(rgb(if full { WARN } else { CHART_CPU })),
+                    .bg(rgb(if full { p.warn } else { p.chart_cpu })),
             ),
         )
 }
@@ -364,14 +368,14 @@ struct Line {
 }
 
 /// 5 分钟的曲线图。marks 是最上、中间、最下三条线的刻度。
-fn chart(marks: [SharedString; 3], lines: Vec<Line>) -> Div {
+fn chart(p: &'static Palette, marks: [SharedString; 3], lines: Vec<Line>) -> Div {
     let paint = move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
         let font = window.text_style().font();
         let mut label = |content: SharedString| {
             let run = TextRun {
                 len: content.len(),
                 font: font.clone(),
-                color: rgb(TEXT_3).into(),
+                color: rgb(p.text_3).into(),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -392,7 +396,7 @@ fn chart(marks: [SharedString; 3], lines: Vec<Line>) -> Div {
         for (index, mark) in marks.iter().enumerate() {
             let y = top + height * (index as f32 / 2.);
             let line = Bounds::new(point(left, y - px(0.5)), area(width, px(1.)));
-            window.paint_quad(fill(line, rgb(CHART_GRID)));
+            window.paint_quad(fill(line, rgb(p.chart_grid)));
             let at = point(left - px(8.) - mark.width, y - tall / 2.);
             let _ = mark.paint(at, tall, TextAlign::Left, None, window, cx);
         }
@@ -412,7 +416,7 @@ fn chart(marks: [SharedString; 3], lines: Vec<Line>) -> Div {
         // 圆点最后画，不被另一条线压住。
         for line in &lines {
             if let Some(end) = line.pieces.last().and_then(|piece| piece.last()).filter(|end| end.0 >= 1.) {
-                dot(place(end), line.color, window);
+                dot(place(end), line.color, p.card, window);
             }
         }
     };
@@ -449,9 +453,9 @@ fn draw(points: Vec<gpui::Point<Pixels>>, line: &Line, bottom: Pixels, window: &
     }
 }
 
-/// 最新的那个点，外面留一圈白。
-fn dot(at: gpui::Point<Pixels>, color: u32, window: &mut Window) {
-    for (radius, color) in [(5., 0xffffff), (3., color)] {
+/// 最新的那个点，外面留一圈卡片底色。
+fn dot(at: gpui::Point<Pixels>, color: u32, ring: u32, window: &mut Window) {
+    for (radius, color) in [(5., ring), (3., color)] {
         let corner = point(at.x - px(radius), at.y - px(radius));
         let circle = Bounds::new(corner, area(px(radius * 2.), px(radius * 2.)));
         window.paint_quad(fill(circle, rgb(color)).corner_radii(px(radius)));

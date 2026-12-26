@@ -251,7 +251,7 @@ impl AppView {
     }
 
     fn on_event(&mut self, id: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        let front = self.active == Some(id) && self.dialog.is_none();
+        let front = self.active == Some(id) && !self.has_modal();
         let Some(session) = self.session_mut(id) else {
             return;
         };

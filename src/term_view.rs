@@ -3,6 +3,7 @@
 use crate::{
     ssh::Command,
     term::{self, Shared, TermSize},
+    theme,
 };
 use alacritty_terminal::{
     grid::Scroll,
@@ -29,9 +30,6 @@ use tokio::sync::mpsc::UnboundedSender;
 use unicode_width::UnicodeWidthStr as _;
 
 pub const CONTEXT: &str = "Terminal";
-const SELECTION: u32 = 0xcfe0ff;
-const FOUND: u32 = 0xffe9a8;
-const FOUND_CURRENT: u32 = 0xffb938;
 
 /// 所有终端共用的字号。
 #[derive(Clone, Copy, PartialEq)]
@@ -147,13 +145,14 @@ pub struct TerminalView {
 }
 
 /// 一帧要画的东西。先在锁里抄出来，放了锁再画。
-#[derive(Default)]
 struct Frame {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<(Point<Pixels>, ShapedLine)>,
     cursor: Option<(Bounds<Pixels>, CursorShape)>,
     cursor_text: Option<(Point<Pixels>, ShapedLine)>,
     composing: Option<(Bounds<Pixels>, ShapedLine)>,
+    cursor_color: u32,
+    composing_bg: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -515,7 +514,16 @@ impl TerminalView {
             text_system.shape_line(text.into(), font_size, &[run], force.then_some(width))
         };
 
-        let mut frame = Frame::default();
+        let p = theme::current(cx);
+        let mut frame = Frame {
+            backgrounds: Vec::new(),
+            texts: Vec::new(),
+            cursor: None,
+            cursor_text: None,
+            composing: None,
+            cursor_color: p.term_cursor,
+            composing_bg: p.active,
+        };
         let mut runs: Vec<Run> = Vec::new();
         let mut boxes: Vec<(usize, usize, usize, Rgb)> = Vec::new();
         let mut under_cursor = None;
@@ -526,7 +534,7 @@ impl TerminalView {
             let term = self.shared.term.lock();
             let content = term.renderable_content();
             let offset = content.display_offset as i32;
-            let page = term::palette(NamedColor::Background as usize);
+            let page = term::palette_for(p, NamedColor::Background as usize);
             // 屏幕上的结果每帧现找，一直是准的；总数隔一会儿才更新一次。
             let (visible, current) = match &mut self.find {
                 Some(find) => {
@@ -554,11 +562,13 @@ impl TerminalView {
                 }
                 let wide = flags.contains(Flags::WIDE_CHAR);
                 let cells = if wide { 2 } else { 1 };
-                let mut color = term::resolve(item.cell.fg, content.colors);
-                let mut back = term::resolve(item.cell.bg, content.colors);
-                if flags.contains(Flags::INVERSE) {
-                    std::mem::swap(&mut color, &mut back);
-                }
+                let (mut color, mut back) = term::cell_colors(
+                    p,
+                    item.cell.fg,
+                    item.cell.bg,
+                    flags.contains(Flags::INVERSE),
+                    content.colors,
+                );
                 if flags.contains(Flags::DIM) {
                     let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16) / 3) as u8;
                     color = Rgb {
@@ -568,14 +578,13 @@ impl TerminalView {
                     };
                 }
                 while visible.next_if(|found| *found.end() < item.point).is_some() {}
-                if visible.peek().is_some_and(|found| found.contains(&item.point)) {
+                let selected = content.selection.is_some_and(|s| s.contains(item.point));
+                if selected {
+                    back = term::hex(p.term_select);
+                } else if visible.peek().is_some_and(|found| found.contains(&item.point)) {
                     let here = current.as_ref().is_some_and(|found| found.contains(&item.point));
-                    back = term::hex(if here { FOUND_CURRENT } else { FOUND });
-                    // 底色固定是浅黄，字也固定成深色，免得彩色字看不清。
-                    color = term::hex(term::FOREGROUND);
-                }
-                if content.selection.is_some_and(|s| s.contains(item.point)) {
-                    back = term::hex(SELECTION);
+                    back = term::hex(if here { p.term_find_on } else { p.term_find });
+                    color = term::hex(if here { p.term_find_text } else { p.term_fg });
                 }
                 if back != page {
                     match boxes.last_mut() {
@@ -600,7 +609,8 @@ impl TerminalView {
                 if cursor.is_some_and(|(c, r, shape)| {
                     (c, r) == (col, row) && shape == CursorShape::Block
                 }) {
-                    under_cursor = Some((text.clone(), Look { color: page, ..look }, cells));
+                    let on_cursor = term::hex(p.term_cursor_text);
+                    under_cursor = Some((text.clone(), Look { color: on_cursor, ..look }, cells));
                 }
                 if blank && marks.is_none() && !look.underline && !look.strike {
                     continue;
@@ -669,7 +679,7 @@ impl TerminalView {
 
         if let Some(composing) = self.composing.as_ref().filter(|c| !c.text.is_empty()) {
             let look = Look {
-                color: term::palette(NamedColor::Foreground as usize),
+                color: term::palette_for(p, NamedColor::Foreground as usize),
                 bold: false,
                 italic: false,
                 underline: true,
@@ -703,12 +713,12 @@ impl Frame {
             draw(*origin, line, window);
         }
         if let Some((area, line)) = self.composing {
-            window.paint_quad(fill(area, rgb(0xeaf1ff)));
+            window.paint_quad(fill(area, rgb(self.composing_bg)));
             draw(area.origin, &line, window);
             return;
         }
         if let Some((area, kind)) = self.cursor {
-            let color = rgb(term::CURSOR);
+            let color = rgb(self.cursor_color);
             if kind == CursorShape::HollowBlock {
                 window.paint_quad(outline(area, color, gpui::BorderStyle::Solid));
             } else {
@@ -853,6 +863,7 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         let view: Entity<Self> = cx.entity();
         let painter = view.clone();
         div()
@@ -861,7 +872,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .size_full()
             .cursor_text()
-            .bg(rgb(term::BACKGROUND))
+            .bg(rgb(p.term_bg))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))

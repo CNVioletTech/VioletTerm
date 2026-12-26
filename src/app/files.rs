@@ -6,6 +6,7 @@ use crate::{
     copy,
     files::{self, Entry, Kind, Lane, Leftover, Place, Side, Trouble},
     ssh::Link,
+    theme::{self, Palette},
     transfer::{self, Answer, Claimed, Job, Meter, Question, Report, Stage},
 };
 use gpui::{
@@ -259,11 +260,11 @@ pub(super) fn time(seconds: Option<i64>) -> String {
 }
 
 /// 按后缀挑图标。
-pub(super) fn picture(entry: &Entry) -> (&'static str, u32) {
+pub(super) fn picture(p: &Palette, entry: &Entry) -> (&'static str, u32) {
     let ending = entry.name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase());
     let name = match (entry.kind, entry.link) {
-        (Kind::Folder, true) => return ("folder-symlink", PRIMARY),
-        (Kind::Folder, false) => return ("folder", PRIMARY),
+        (Kind::Folder, true) => return ("folder-symlink", p.primary),
+        (Kind::Folder, false) => return ("folder", p.primary),
         (_, true) => "file-symlink",
         _ => match ending.as_deref().unwrap_or_default() {
             "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => "file-archive",
@@ -276,7 +277,7 @@ pub(super) fn picture(entry: &Entry) -> (&'static str, u32) {
             _ => "file",
         },
     };
-    (name, TEXT_3)
+    (name, p.text_3)
 }
 
 fn find(rows: &[Row], id: usize) -> Option<usize> {
@@ -862,18 +863,19 @@ impl Files {
     }
 
     fn render_pane(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let pane = self.pane(side);
         let chosen = pane.picked.len();
         let (sign, tone, title) = match side {
-            Side::Local => ("monitor", TEXT_2, "本地文件".into()),
-            Side::Remote => ("server", PRIMARY, self.title.clone()),
+            Side::Local => ("monitor", p.text_2, "本地文件".into()),
+            Side::Remote => ("server", p.primary, self.title.clone()),
         };
         let idle = pane.is_usable();
         let key = side as usize;
         let wish = |make: fn(Side) -> Wish| {
             cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(make(side)))
         };
-        card()
+        card(p)
             .flex_1()
             .min_w_0()
             .overflow_hidden()
@@ -886,15 +888,15 @@ impl Files {
                     .gap(px(8.))
                     .child(icon(sign, 17., tone))
                     .child(
-                        text(title, 13.5, TEXT)
+                        text(title, 13.5, p.text)
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(tool(("new", key), "folder-plus", idle, wish(Wish::NewFolder)))
-                    .child(tool(("rename", key), "pencil", idle && chosen == 1, wish(Wish::Rename)))
-                    .child(tool(("trash", key), "trash", idle && chosen > 0, wish(Wish::Delete))),
+                    .child(tool(p, ("new", key), "folder-plus", idle, wish(Wish::NewFolder)))
+                    .child(tool(p, ("rename", key), "pencil", idle && chosen == 1, wish(Wish::Rename)))
+                    .child(tool(p, ("trash", key), "trash", idle && chosen > 0, wish(Wish::Delete))),
             )
             .child(
                 row()
@@ -904,6 +906,7 @@ impl Files {
                     .pb(px(10.))
                     .gap(px(6.))
                     .child(tool(
+                        p,
                         ("up", key),
                         "arrow-up",
                         pane.loaded && pane.at.parent().is_some(),
@@ -912,13 +915,14 @@ impl Files {
                     .child(
                         div().flex_1().min_w_0().child(
                             gpui::Styled::h(Input::new(&pane.path).small(), px(28.))
-                                .bg(rgb(0xf1f5fd))
+                                .bg(rgb(p.field))
                                 .font_family(MONO)
                                 .text_size(px(12.))
-                                .text_color(rgb(TEXT_2)),
+                                .text_color(rgb(p.text_2)),
                         ),
                     )
                     .child(tool(
+                        p,
                         ("reload", key),
                         "refresh-cw",
                         pane.loaded,
@@ -957,16 +961,18 @@ impl Files {
     }
 
     fn render_head(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let (by, down) = self.pane(side).sort;
+        let hover_text = p.text;
         let head = |column: Column, label: &'static str| {
             row()
                 .id((label, side as usize))
                 .gap(px(3.))
                 .cursor_pointer()
-                .hover(|style| style.text_color(rgb(TEXT)))
-                .child(text(label, 11.5, TEXT_3))
+                .hover(move |style| style.text_color(rgb(hover_text)))
+                .child(text(label, 11.5, p.text_3))
                 .when(by == column && (down || column != Column::Name), |this| {
-                    this.child(icon(if down { "chevron-down" } else { "chevron-up" }, 12., TEXT_3))
+                    this.child(icon(if down { "chevron-down" } else { "chevron-up" }, 12., p.text_3))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.sort_by(side, column, cx)))
         };
@@ -979,10 +985,11 @@ impl Files {
         .h(px(26.))
         .mx(px(8.))
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(p.line))
     }
 
     fn render_body(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme::current(cx);
         let pane = self.pane(side);
         let say = |sign: &'static str, tone: u32, what: String| {
             col()
@@ -992,11 +999,11 @@ impl Files {
                 .gap(px(8.))
                 .px(px(24.))
                 .child(icon(sign, 26., tone))
-                .child(text(what, 12.5, TEXT_2).text_center())
+                .child(text(what, 12.5, p.text_2).text_center())
                 .into_any_element()
         };
         if let Some(why) = &pane.trouble {
-            return say("triangle-alert", RED, explain(why, true));
+            return say("triangle-alert", p.danger, explain(why, true));
         }
         if !pane.loaded {
             return row()
@@ -1004,11 +1011,11 @@ impl Files {
                 .justify_center()
                 .gap(px(8.))
                 .child(Spinner::new().small())
-                .child(text("正在打开", 12.5, TEXT_2))
+                .child(text("正在打开", 12.5, p.text_2))
                 .into_any_element();
         }
         if pane.entries.is_empty() {
-            return say("folder-open", TEXT_3, copy::FOLDER_EMPTY.into());
+            return say("folder-open", p.text_3, copy::FOLDER_EMPTY.into());
         }
         let list = uniform_list(
             ("list", side as usize),
@@ -1027,6 +1034,7 @@ impl Files {
     }
 
     fn render_entry(&self, side: Side, index: usize, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let pane = self.pane(side);
         let entry = &pane.entries[index];
         let on = |index: Option<usize>| {
@@ -1035,15 +1043,16 @@ impl Files {
                 .is_some_and(|entry| pane.picked.contains(&entry.place))
         };
         let picked = on(Some(index));
-        let tone = if picked { TEXT_2 } else { TEXT_3 };
-        let (sign, color) = picture(entry);
+        let tone = if picked { p.text_2 } else { p.text_3 };
+        let (sign, color) = picture(p, entry);
         let bytes = if entry.kind == Kind::File { size(entry.size) } else { "—".into() };
+        let tile_hover = p.tile;
         let line = columns(
             row()
                 .gap(px(9.))
                 .min_w_0()
                 .child(icon(sign, 16., color))
-                .child(text(entry.name.clone(), 13., TEXT).flex_1().min_w_0().truncate()),
+                .child(text(entry.name.clone(), 13., p.text).flex_1().min_w_0().truncate()),
             text(bytes, 12., tone).text_right(),
             text(time(entry.modified), 12., tone).text_right(),
         )
@@ -1052,10 +1061,10 @@ impl Files {
         .map(|this| match picked {
             // 连着选中的几行拼成一整块，只有两头是圆角。
             true => this
-                .bg(rgb(ACTIVE))
+                .bg(rgb(p.active))
                 .when(!on(index.checked_sub(1)), |this| this.rounded_t(px(6.)))
                 .when(!on(Some(index + 1)), |this| this.rounded_b(px(6.))),
-            false => this.rounded(px(6.)).hover(|style| style.bg(rgb(TILE))),
+            false => this.rounded(px(6.)).hover(move |style| style.bg(rgb(tile_hover))),
         })
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
             cx.stop_propagation();
@@ -1080,6 +1089,7 @@ impl Files {
     }
 
     fn render_foot(&self, side: Side, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let pane = self.pane(side);
         // 每次刷新都会算，只数，不把清单复制一遍。
         let (mut files, mut bytes) = (0, 0);
@@ -1092,12 +1102,12 @@ impl Files {
             }
         }
         let (count, tone) = match pane.picked.len() {
-            _ if pane.deleting.is_some() => ("正在删除".into(), TEXT_2),
-            _ if pane.trouble.is_some() || !pane.loaded => (String::new(), TEXT_3),
-            0 => (format!("共 {} 项", pane.entries.len()), TEXT_3),
+            _ if pane.deleting.is_some() => ("正在删除".into(), p.text_2),
+            _ if pane.trouble.is_some() || !pane.loaded => (String::new(), p.text_3),
+            0 => (format!("共 {} 项", pane.entries.len()), p.text_3),
             // 只选了文件夹时不知道多大，不写。
-            some if files == 0 => (format!("选中 {some} 项"), TEXT_2),
-            some => (format!("选中 {some} 项，共 {}", size(bytes)), TEXT_2),
+            some if files == 0 => (format!("选中 {some} 项"), p.text_2),
+            some => (format!("选中 {some} 项，共 {}", size(bytes)), p.text_2),
         };
         let (label, sign) = match side {
             Side::Local => ("上传", "upload"),
@@ -1115,12 +1125,13 @@ impl Files {
             .pr(px(12.))
             .justify_between()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.line))
             .child(text(count, 12., tone))
-            .child(send.build())
+            .child(send.build(p))
     }
 
     fn render_transfers(&self, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let mut order: Vec<_> = (0..self.rows.len()).collect();
         order.sort_by_key(|index| self.rows[*index].rank());
         let done = self.rows.iter().any(Row::is_done);
@@ -1135,7 +1146,7 @@ impl Files {
         )
         .size_full()
         .track_scroll(&self.list);
-        card()
+        card(p)
             .flex_none()
             .h(px(196.))
             .overflow_hidden()
@@ -1146,14 +1157,14 @@ impl Files {
                     .pl(px(16.))
                     .pr(px(12.))
                     .gap(px(8.))
-                    .child(icon("arrow-up-down", 16., PRIMARY))
-                    .child(text("传输列表", 13.5, TEXT).font_weight(FontWeight::SEMIBOLD))
-                    .child(badge(self.rows.len().to_string(), false))
+                    .child(icon("arrow-up-down", 16., p.primary))
+                    .child(text("传输列表", 13.5, p.text).font_weight(FontWeight::SEMIBOLD))
+                    .child(badge(p, self.rows.len().to_string(), false))
                     .child(div().flex_1())
                     .when(done, |this| {
                         this.child(
-                            clickable(row().id("tidy").h(px(26.)).px(px(8.)).rounded(px(6.)))
-                                .child(text("清除已完成", 12., TEXT_2))
+                            clickable(p, row().id("tidy").h(px(26.)).px(px(8.)).rounded(px(6.)))
+                                .child(text("清除已完成", 12., p.text_2))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.rows.retain(|row| !row.is_done());
                                     cx.notify();
@@ -1172,6 +1183,7 @@ impl Files {
     }
 
     fn render_row(&self, line: usize, item: &Row, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         let id = item.id;
         let (sign, way) = if item.is_up() { ("arrow-up", "上传") } else { ("arrow-down", "下载") };
         let wide = |sign: Option<&'static str>, tone: u32, what: String| {
@@ -1182,16 +1194,16 @@ impl Files {
                 .children(sign.map(|sign| icon(sign, 15., tone)))
                 .child(text(what, 12., tone).flex_1().min_w_0().truncate())
         };
-        let failed = |why: String| wide(Some("triangle-alert"), RED, format!("失败：{why}"));
+        let failed = |why: String| wide(Some("triangle-alert"), p.danger_text, format!("失败：{why}"));
         // 失败原因可能比较长，鼠标停上去看全。
         let mut full = None;
         let waiting = self.questions.iter().any(|asked| asked.row == id);
         let body = match &item.state {
-            State::Active if waiting => wide(None, TEXT_2, "有同名文件，等你选".into()),
+            State::Active if waiting => wide(None, p.text_2, "有同名文件，等你选".into()),
             State::Active => match item.meter.stage() {
-                Stage::Waiting => wide(None, TEXT_3, "排队中".into()),
-                Stage::Counting => wide(None, TEXT_3, "正在清点".into()),
-                Stage::Moving => self.render_progress(item),
+                Stage::Waiting => wide(None, p.text_3, "排队中".into()),
+                Stage::Counting => wide(None, p.text_3, "正在清点".into()),
+                Stage::Moving => self.render_progress(p, item),
             },
             State::Done(report) => match &report.first {
                 Some((name, why)) => {
@@ -1201,7 +1213,7 @@ impl Files {
                     failed(why)
                 }
                 None if report.sent == 0 && report.skipped > 0 => {
-                    wide(None, TEXT_3, "已跳过".into())
+                    wide(None, p.text_3, "已跳过".into())
                 }
                 None => {
                     let mut what = match report.odd {
@@ -1211,7 +1223,7 @@ impl Files {
                     if report.skipped > 0 {
                         what += &format!("，跳过 {} 个同名的", report.skipped);
                     }
-                    wide(Some("circle-check"), GREEN_TEXT, what)
+                    wide(Some("circle-check"), p.ok_text, what)
                 }
             },
             State::Failed { note: Some(note), .. } => {
@@ -1232,7 +1244,7 @@ impl Files {
             .pr(px(4.))
             .gap(px(12.))
             .rounded(px(6.))
-            .when(line % 2 == 1, |this| this.bg(rgb(0xf6f9ff)))
+            .when(line % 2 == 1, |this| this.bg(rgb(p.row_alt)))
             .when_some(full, |this, full| {
                 this.tooltip(move |window, cx| {
                     gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
@@ -1243,10 +1255,10 @@ impl Files {
                     .flex_none()
                     .w(px(58.))
                     .gap(px(5.))
-                    .child(icon(sign, 14., PRIMARY))
-                    .child(text(way, 12., TEXT_2)),
+                    .child(icon(sign, 14., p.primary))
+                    .child(text(way, 12., p.text_2)),
             )
-            .child(text(item.from.name.clone(), 12.5, TEXT).flex_none().w(px(190.)).truncate())
+            .child(text(item.from.name.clone(), 12.5, p.text).flex_none().w(px(190.)).truncate())
             .child(body)
             .child(
                 row()
@@ -1255,6 +1267,7 @@ impl Files {
                     .justify_end()
                     .when(again, |this| {
                         this.child(tool(
+                            p,
                             ("again", id),
                             "rotate-cw",
                             // 那边正在删东西，等删完再重传。
@@ -1263,6 +1276,7 @@ impl Files {
                         ))
                     })
                     .child(tool(
+                        p,
                         ("drop", id),
                         "x",
                         true,
@@ -1272,7 +1286,7 @@ impl Files {
         div().w_full().px(px(8.)).child(line)
     }
 
-    fn render_progress(&self, item: &Row) -> Div {
+    fn render_progress(&self, p: &Palette, item: &Row) -> Div {
         let (done, total) = (item.meter.done(), item.meter.total());
         // 空文件一眨眼就传完，不用算。
         let part = if total == 0 { 1. } else { (done as f32 / total as f32).min(1.) };
@@ -1285,14 +1299,14 @@ impl Files {
             .min_w_0()
             .gap(px(12.))
             .child(
-                div().flex_1().h(px(6.)).rounded(px(3.)).bg(rgb(0xdfeaff)).child(
-                    div().h_full().rounded(px(3.)).bg(rgb(0x2f74f6)).w(gpui::relative(part)),
+                div().flex_1().h(px(6.)).rounded(px(3.)).bg(rgb(p.chart_track)).child(
+                    div().h_full().rounded(px(3.)).bg(rgb(p.chart_cpu)).w(gpui::relative(part)),
                 ),
             )
             // 没真传完就不写 100%。
-            .child(number(44., format!("{:.0}%", (part * 100.).floor()), TEXT_2))
-            .child(number(124., amount(done, total), TEXT_3))
-            .child(number(78., speed.unwrap_or_default(), TEXT_2))
+            .child(number(44., format!("{:.0}%", (part * 100.).floor()), p.text_2))
+            .child(number(124., amount(done, total), p.text_3))
+            .child(number(78., speed.unwrap_or_default(), p.text_2))
     }
 }
 
@@ -1309,17 +1323,19 @@ fn columns(name: impl IntoElement, size: impl IntoElement, time: impl IntoElemen
 
 /// 小图标按钮，现在不能用就变灰。
 fn tool(
+    p: &Palette,
     id: impl Into<gpui::ElementId>,
     name: &str,
     on: bool,
     go: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let this = icon_button(id, name, 16.);
-    if on { clickable(this).on_click(go) } else { this.opacity(0.4).cursor_not_allowed() }
+    let this = icon_button(p, id, name, 16.);
+    if on { clickable(p, this).on_click(go) } else { this.opacity(0.4).cursor_not_allowed() }
 }
 
 impl Render for Files {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
         col()
             .track_focus(&self.focus)
             .key_context("SshFiles")
@@ -1327,7 +1343,7 @@ impl Render for Files {
             .size_full()
             .gap(px(12.))
             .p(px(12.))
-            .bg(rgb(PAGE))
+            .bg(rgb(p.page))
             .child(
                 row()
                     .flex_1()

@@ -8,6 +8,7 @@ use super::{
 use crate::{
     copy,
     files::{self, Entry, Kind, Place, Side},
+    theme::{self, Palette},
     transfer::Answer,
 };
 use gpui::{AnyElement, ClickEvent, Div};
@@ -160,16 +161,17 @@ impl AppView {
     }
 
     pub(super) fn file_dialog(&self, ask: &FileDialog, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
         match ask {
             FileDialog::Name { old, name, error, working, .. } => {
                 let go = button("go", "确定");
                 let go = if working.is_none() { go.primary() } else { go };
-                dialog(400.)
+                dialog(p, 400.)
                     .p(px(24.))
                     .gap(px(14.))
-                    .child(title(if old.is_some() { "改名" } else { "新建文件夹" }))
-                    .child(field("名称", name, false).flex_none())
-                    .children(problem(error))
+                    .child(title(p, if old.is_some() { "改名" } else { "新建文件夹" }))
+                    .child(field(p, "名称", name, false).flex_none())
+                    .children(problem(p, error))
                     .child(self.answers(go, cx, Self::submit_file_name))
             }
             FileDialog::Delete { side, what, .. } => {
@@ -178,7 +180,7 @@ impl AppView {
                     Side::Remote => ("服务器上", copy::DELETE_REMOTE),
                 };
                 let line = |entry: &Entry| {
-                    let (sign, _) = picture(entry);
+                    let (sign, _) = picture(p, entry);
                     let about = match entry.kind {
                         _ if entry.link => "链接".into(),
                         Kind::Folder => "文件夹".into(),
@@ -188,29 +190,29 @@ impl AppView {
                     row()
                         .h(px(24.))
                         .gap(px(9.))
-                        .child(icon(sign, 16., TEXT_2))
-                        .child(text(entry.name.clone(), 12.5, TEXT).flex_1().min_w_0().truncate())
-                        .child(text(about, 12., TEXT_3).flex_none())
+                        .child(icon(sign, 16., p.text_2))
+                        .child(text(entry.name.clone(), 12.5, p.text).flex_1().min_w_0().truncate())
+                        .child(text(about, 12., p.text_3).flex_none())
                 };
                 // 只多一项时，直接列出来也不占更多地方。
                 let listed = if what.len() == LISTED + 1 { LISTED + 1 } else { LISTED };
                 let rest = what.len().saturating_sub(listed);
-                dialog(440.)
+                dialog(p, 440.)
                     .p(px(24.))
                     .gap(px(14.))
                     .child(
-                        row().gap(px(10.)).child(icon("trash", 20., RED)).child(
-                            title(format!("确定删除{place}的 {} 项吗？", what.len()))
+                        row().gap(px(10.)).child(icon("trash", 20., p.danger)).child(
+                            title(p, format!("确定删除{place}的 {} 项吗？", what.len()))
                                 .flex_1()
                                 .min_w_0(),
                         ),
                     )
-                    .child(text(note, 13., TEXT_2))
+                    .child(text(note, 13., p.text_2))
                     .child(
-                        tray()
+                        tray(p)
                             .children(what.iter().take(listed).map(line))
                             .when(rest > 0, |this| {
-                                this.child(text(format!("还有 {rest} 项"), 12., TEXT_3).pt(px(4.)))
+                                this.child(text(format!("还有 {rest} 项"), 12., p.text_3).pt(px(4.)))
                             }),
                     )
                     .child(self.answers(button("go", "删除").danger(), cx, Self::delete_files))
@@ -220,8 +222,9 @@ impl AppView {
 
     /// 同名文件的询问。只在正看着文件管理、又没有别的弹窗时出来，不打断终端里打字。
     pub(super) fn question_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = theme::current(cx);
         let session = self.session(self.active?)?;
-        if session.tab != Tab::Files || self.dialog.is_some() || self.menu.is_some() {
+        if session.tab != Tab::Files || self.has_modal() || self.menu.is_some() {
             return None;
         }
         let files = &session.files;
@@ -233,9 +236,9 @@ impl AppView {
         let line = |label: String, entry: &Entry| {
             row()
                 .h(px(24.))
-                .child(text(label, 12.5, TEXT_3).flex_none().w(px(88.)))
-                .child(text(size(entry.size), 12.5, TEXT).flex_1())
-                .child(text(time(entry.modified), 12.5, TEXT_2).flex_none())
+                .child(text(label, 12.5, p.text_3).flex_none().w(px(88.)))
+                .child(text(size(entry.size), 12.5, p.text).flex_1())
+                .child(text(time(entry.modified), 12.5, p.text_2).flex_none())
         };
         let choose = |label: &'static str, answer: Answer| {
             let files = files.clone();
@@ -249,22 +252,23 @@ impl AppView {
         };
         let tick = files.clone();
         Some(overlay(
-            dialog(440.)
+            p,
+            dialog(p, 440.)
                 .p(px(24.))
                 .gap(px(14.))
                 .child(
                     row()
                         .gap(px(10.))
-                        .child(icon("files", 20., PRIMARY))
-                        .child(title(format!("{there}已有同名文件"))),
+                        .child(icon("files", 20., p.primary))
+                        .child(title(p, format!("{there}已有同名文件"))),
                 )
                 .child(text(
                     format!("{} 已经在目标文件夹里，要怎么处理？", question.from.name),
                     13.,
-                    TEXT_2,
+                    p.text_2,
                 ))
                 .child(
-                    tray()
+                    tray(p)
                         .child(line(going.into(), &question.from))
                         .child(line(format!("{there}{}", if up { "的" } else { "已有的" }), &question.there)),
                 )
@@ -283,15 +287,15 @@ impl AppView {
                     row()
                         .justify_end()
                         .gap(px(10.))
-                        .child(choose("跳过", Answer::Skip).build())
-                        .child(choose("都保留", Answer::KeepBoth).build())
-                        .child(choose("覆盖", Answer::Overwrite).primary().build()),
+                        .child(choose("跳过", Answer::Skip).build(p))
+                        .child(choose("都保留", Answer::KeepBoth).build(p))
+                        .child(choose("覆盖", Answer::Overwrite).primary().build(p)),
                 ),
         ))
     }
 }
 
 /// 弹窗里放清单的浅色底。
-fn tray() -> Div {
-    col().px(px(14.)).py(px(10.)).rounded(px(9.)).bg(rgb(TILE))
+fn tray(p: &Palette) -> Div {
+    col().px(px(14.)).py(px(10.)).rounded(px(9.)).bg(rgb(p.tile))
 }
