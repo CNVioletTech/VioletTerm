@@ -26,6 +26,8 @@ unicode-width = "0.2"
 keyring-core = "=1.1.0"
 # 把文件时间换成本地时间。russh-sftp 本来就带着它。
 jiff = "1"
+# AI 助手的 OpenAI 兼容接口请求；复用 Cargo.lock 里已有的 reqwest + rustls。
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots", "http2", "charset"] }
 
 [features]
 # 自动验收用，正式版不带。用法见 src/app/selftest.rs。

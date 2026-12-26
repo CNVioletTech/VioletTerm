@@ -177,6 +177,11 @@ impl AppView {
         let size = TermSize { cols: 80, rows: 24 };
         let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
         let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let _view_sel = cx.subscribe(&view, move |this, _, _: &crate::term_view::SelectionChanged, cx| {
+            if this.session(id).is_some_and(|s| s.ai.open && s.ai.include_context) {
+                cx.notify();
+            }
+        });
 
         let screen = view.downgrade();
         let redraw = shared.clone();
@@ -199,6 +204,7 @@ impl AppView {
             }
         });
 
+        let include_ctx = self.settings.ai.include_context;
         crate::pty::spawn(shared, commands_rx, events);
         self.sessions.push(Session {
             id,
@@ -213,6 +219,8 @@ impl AppView {
             tab: Tab::Terminal,
             files: None,
             monitor: None,
+            ai: AiPane::new(include_ctx),
+            _view_sel,
             _wishes: None,
             _events,
         });
@@ -327,6 +335,11 @@ impl AppView {
         let size = TermSize { cols: 80, rows: 24 };
         let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
         let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let _view_sel = cx.subscribe(&view, move |this, _, _: &crate::term_view::SelectionChanged, cx| {
+            if this.session(id).is_some_and(|s| s.ai.open && s.ai.include_context) {
+                cx.notify();
+            }
+        });
 
         let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
         let known = self.known.clone();
@@ -372,6 +385,7 @@ impl AppView {
             }
         });
 
+        let include_ctx = self.settings.ai.include_context;
         self.sessions.push(Session {
             id,
             kind: SessionKind::Ssh(host),
@@ -385,6 +399,8 @@ impl AppView {
             tab,
             files: Some(files),
             monitor,
+            ai: AiPane::new(include_ctx),
+            _view_sel,
             _wishes: Some(_wishes),
             _events,
         });

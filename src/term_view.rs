@@ -173,6 +173,11 @@ struct Run {
     look: Look,
 }
 
+/// 用户拖拽/点击改变了终端里的选中文本时发出，让依赖选区摘要的界面按需刷新。
+pub struct SelectionChanged;
+
+impl gpui::EventEmitter<SelectionChanged> for TerminalView {}
+
 impl TerminalView {
     pub fn new(shared: Arc<Shared>, commands: UnboundedSender<Command>, cx: &mut Context<Self>) -> Self {
         let size = shared.size();
@@ -245,10 +250,14 @@ impl TerminalView {
 
     /// 用户主动输入：回到最底下，取消选中。
     fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let had_selection;
         {
             let mut term = self.shared.term.lock();
             term.scroll_display(Scroll::Bottom);
-            term.selection = None;
+            had_selection = term.selection.take().is_some();
+        }
+        if had_selection {
+            cx.emit(SelectionChanged);
         }
         self.send(bytes);
         cx.notify();
@@ -259,14 +268,18 @@ impl TerminalView {
         self.type_bytes(vec![0x0c], cx);
     }
 
-    /// 填一条快捷命令，绝不替用户运行。返回填了没有：vim 这类占满整屏的程序
-    /// 会把每个字母都当成操作，那时不填。
+    /// 填一条快捷命令或 AI 建议命令，绝不替用户运行（剥除换行、控制与 BiDi 伪装字符）。
+    /// 返回填了没有：vim、top 等全屏或鼠标接管程序会把字母当成操作，那时不填。
     pub fn fill_shortcut(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
         // 可能是在菜单里按回车选的，手还没松开。
         self.enter_down = false;
-        let free = !self.mode().contains(TermMode::ALT_SCREEN);
+        let mode = self.mode();
+        let free = !mode.contains(TermMode::ALT_SCREEN) && !mode.intersects(TermMode::MOUSE_MODE);
         if free {
-            self.fill_command(line, cx);
+            let safe = crate::ai::sanitize_terminal_line(line);
+            if !safe.is_empty() {
+                self.fill_command(&safe, cx);
+            }
         }
         free
     }
@@ -275,6 +288,13 @@ impl TerminalView {
     pub fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = term::encode_paste(text, self.mode());
         self.type_bytes(bytes, cx);
+    }
+
+    /// 读取当前终端里用户手动选中的文本（不读整屏、不动剪贴板）。
+    pub fn selected_text(&self) -> Option<String> {
+        let text = self.shared.term.lock().selection_to_string()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
@@ -415,11 +435,14 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mut term = self.shared.term.lock();
-        if term.selection.as_ref().is_some_and(Selection::is_empty) {
-            term.selection = None;
-            cx.notify();
+        {
+            let mut term = self.shared.term.lock();
+            if term.selection.as_ref().is_some_and(Selection::is_empty) {
+                term.selection = None;
+            }
         }
+        cx.emit(SelectionChanged);
+        cx.notify();
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {

@@ -28,6 +28,8 @@ pub(super) enum Owner {
     Shortcuts(usize),
     /// 顶栏的主题快切菜单。
     Theme,
+    /// AI 助手抽屉底部的模式切换菜单。
+    AiMode(usize),
 }
 
 pub(super) struct OpenMenu {
@@ -207,6 +209,68 @@ impl AppView {
                     menu.separator().item(item(&app, "settings", "偏好设置…", false, |this, window, cx| {
                         this.open_settings(window, cx)
                     }))
+                })
+            }
+            Owner::AiMode(_) => {
+                let is_custom = self.settings.ai.mode == crate::store::AiMode::Custom
+                    && self.settings.ai.is_custom_ready();
+                let custom_ready = self.settings.ai.is_custom_ready();
+                let custom_label = if custom_ready {
+                    self.settings.ai.display_model()
+                } else {
+                    "配置自定义模型…".to_string()
+                };
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let local_app = app.clone();
+                    let local_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(10.))
+                            .text_size(px(13.))
+                            .child(Icon::empty().path("icons/book-open.svg").with_size(px(15.)))
+                            .child(div().flex_1().child("本地指南（离线）"))
+                            .when(!is_custom, |this| this.child(icon("check", 14., p.primary)))
+                    })
+                    .accessibility_label("本地指南（离线）")
+                    .on_click(move |_, window, cx| {
+                        let _ = local_app.update(cx, |this, cx| {
+                            this.switch_ai_mode(crate::store::AiMode::Local, window, cx)
+                        });
+                    });
+
+                    let custom_app = app.clone();
+                    let shown_custom = custom_label.clone();
+                    let custom_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(10.))
+                            .text_size(px(13.))
+                            .child(Icon::empty().path("icons/globe.svg").with_size(px(15.)))
+                            .child(div().flex_1().max_w(px(220.)).truncate().child(shown_custom.clone()))
+                            .when(is_custom, |this| this.child(icon("check", 14., p.primary)))
+                    })
+                    .accessibility_label(custom_label)
+                    .on_click(move |_, window, cx| {
+                        let _ = custom_app.update(cx, |this, cx| {
+                            this.switch_ai_mode(crate::store::AiMode::Custom, window, cx)
+                        });
+                    });
+
+                    menu.min_w(px(220.))
+                        .item(local_item)
+                        .item(custom_item)
+                        .separator()
+                        .item(item(
+                            &app,
+                            "sliders-horizontal",
+                            "模型设置…",
+                            false,
+                            |this, window, cx| this.open_ai_settings(None, window, cx),
+                        ))
                 })
             }
             Owner::Files(files, side) => {

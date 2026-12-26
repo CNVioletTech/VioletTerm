@@ -63,6 +63,7 @@ impl AppView {
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
             Dialog::Settings(prefs) => self.settings_dialog(prefs, cx),
+            Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, cx),
             Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
         };
         let checking = match self.dialog.as_ref()? {
@@ -92,6 +93,9 @@ impl AppView {
                 .track_focus(&self.dialog_focus)
                 .absolute()
                 .inset_0()
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    this.dialog_tab_trap(event, window, cx)
+                }))
                 .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
                     this.escape_dialog(window, cx)
                 }))

@@ -3,6 +3,7 @@
 //! menu 是“⋯”和右键菜单，find 是终端的查找条，files 和 file_dialogs 是文件管理，
 //! monitor 是监控，shortcuts 是快捷命令，settings 是偏好设置，动作和画面都在自己文件里。
 
+mod ai;
 mod connect;
 mod dialogs;
 mod file_dialogs;
@@ -30,6 +31,7 @@ use crate::{
     theme::{self, ON_PRIMARY},
     ui::*,
 };
+use ai::{AiPane, AiSettingsModal};
 use connect::AskSecret;
 use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
@@ -141,6 +143,8 @@ struct Session {
     tab: Tab,
     files: Option<Entity<Files>>,
     monitor: Option<Entity<Monitor>>,
+    ai: AiPane,
+    _view_sel: Subscription,
     _wishes: Option<Subscription>,
     _events: Task<()>,
 }
@@ -212,6 +216,7 @@ enum Dialog {
     File(FileDialog),
     Shortcut(AskShortcut),
     Settings(Prefs),
+    AiSettings(AiSettingsModal),
     /// 关标签，可是还有东西在传。
     Close(usize),
 }
@@ -497,6 +502,11 @@ impl AppView {
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
         {
             return self.answer_test_key(false, cx);
+        }
+        if let Some(Dialog::AiSettings(modal)) = &self.dialog
+            && modal.saving
+        {
+            return;
         }
         self.close_dialog(window, cx);
     }
@@ -906,7 +916,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
         let page = match self.active.and_then(|id| self.session(id)) {
-            Some(session) => self.session_page(session, cx).into_any_element(),
+            Some(session) => self.session_page(session, window, cx).into_any_element(),
             None => self.home_page(cx).into_any_element(),
         };
         let family = if cfg!(target_os = "macos") {

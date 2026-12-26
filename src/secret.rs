@@ -1,7 +1,7 @@
 //! 密码和密钥口令，只存在系统钥匙串里：Mac 的“钥匙串”、Windows 的“凭据管理器”。
 //! 系统可能会弹窗让用户确认，所以都要在后台线程里调用。
 
-use crate::store::{Auth, Host, Proxy, normalize_addr};
+use crate::store::{Auth, Host, Proxy, normalize_addr, normalize_ai_url};
 use keyring_core::{Entry, Error, Result};
 use std::{
     collections::HashMap,
@@ -33,6 +33,11 @@ impl Slot {
     pub fn of_proxy(proxy: &Proxy) -> Self {
         let addr = normalize_addr(&proxy.addr).to_ascii_lowercase();
         Self(format!("proxy {} {}@[{addr}]:{}", proxy.kind.as_str(), proxy.user, proxy.port))
+    }
+
+    /// AI 自定义模型的 API Key 跟着规范化后的接口地址走：换了地址不会把旧 Key 发给新站点。
+    pub fn of_ai(base_url: &str) -> Self {
+        Self(format!("ai {}", normalize_ai_url(base_url)))
     }
 
     fn entry(&self) -> Result<Entry> {
@@ -133,5 +138,12 @@ mod tests {
             Slot::of_proxy(&Proxy { addr: "[::1]".into(), ..proxy.clone() }),
             Slot::of_proxy(&Proxy { addr: "::1".into(), ..proxy })
         );
+
+        // AI API Key 槽位跟着接口地址走，大小写和末尾斜杠一致，但不同域名彼此隔离。
+        let ai_a = Slot::of_ai("https://api.deepseek.com/v1");
+        assert_eq!(ai_a, Slot::of_ai("HTTPS://API.DEEPSEEK.COM:443/v1/"));
+        assert_ne!(ai_a, Slot::of_ai("https://api.openai.com/v1"));
+        assert_ne!(ai_a, slot);
+        assert_ne!(ai_a, pslot);
     }
 }

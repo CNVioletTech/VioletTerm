@@ -21,7 +21,8 @@ gpui_kit_assets::icon_assets!(
         Terminal, HardDrive, TriangleAlert, KeyRound, Layers, FolderPlus, ChevronUp, RefreshCw,
         CircleCheck, Pencil, CopyPlus, Trash, FolderX, ArrowUp, ArrowDown, ArrowUpDown, RotateCw,
         Download, File, FileText, FileCode, FileArchive, FileImage, FileSymlink, FolderSymlink,
-        Files, Cpu, MemoryStick, Network, MonitorOff, MonitorCog, Check
+        Files, Cpu, MemoryStick, Network, MonitorOff, MonitorCog, Check, Sparkles, BookOpen,
+        Globe, Cloud, SlidersHorizontal, CornerDownLeft, ArrowUpRight, Square, Play
     ]
 );
 

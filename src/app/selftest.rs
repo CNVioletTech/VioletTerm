@@ -20,6 +20,7 @@ mod polish;
 mod v2_batch1;
 mod v2_batch2;
 mod v2_batch3;
+mod v2_batch4;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -704,6 +705,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v2_batch1::check(&app, cx, &host).await?;
         v2_batch2::check(&app, cx, &host, password).await?;
         v2_batch3::check(&app, cx, id, &host, password).await?;
+        v2_batch4::check(&app, cx, id, &host).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -741,6 +743,8 @@ async fn show(
         "v2-batch1" => return v2_batch1::check(app, cx, host).await,
         "v2-batch2" => return v2_batch2::check(app, cx, host, password).await,
         "v2-batch3" => return v2_batch3::check(app, cx, id, host, password).await,
+        "v2-batch4" => return v2_batch4::check(app, cx, id, host).await,
+        _ if hold.starts_with("v2-ai-") => return v2_batch4::pose(app, cx, hold, id, host).await,
         _ if hold.starts_with("v2-fwd-") => return v2_batch3::pose(app, cx, hold, host).await,
         _ if ["v2-sftp-", "v2-proxy-", "v2-batch2-"].iter().any(|p| hold.starts_with(p)) => {
             return v2_batch2::pose(app, cx, hold, host, password).await;

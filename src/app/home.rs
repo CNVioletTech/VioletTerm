@@ -751,7 +751,7 @@ impl AppView {
             )
     }
 
-    fn overview_card(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn overview_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
         let stat = |id, name, tint: (u32, u32), label: &'static str, value: String| {
             tile(p, id)
@@ -769,8 +769,14 @@ impl AppView {
                 )
                 .child(
                     col()
+                        .flex_1()
+                        .min_w_0()
                         .child(text(label, 11., p.text_3))
-                        .child(text(value, 13.5, p.text).font_weight(FontWeight::SEMIBOLD)),
+                        .child(
+                            text(value, 13.5, p.text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate(),
+                        ),
                 )
         };
         card(p)
@@ -807,13 +813,22 @@ impl AppView {
                         "主机分组",
                         format!("{} 个", self.hosts.groups().len()),
                     ))
-                    .child(soon(stat(
-                        "s-ai",
-                        "bot",
-                        p.tint_orange,
-                        "AI 助手",
-                        copy::COMING.to_string(),
-                    ))),
+                    .child(
+                        clickable(
+                            p,
+                            stat(
+                                "s-ai",
+                                "bot",
+                                p.tint_orange,
+                                "AI 助手",
+                                self.settings.ai.home_label(),
+                            )
+                            .child(icon("chevron-right", 14., p.text_3)),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_ai_settings(None, window, cx)
+                        })),
+                    ),
             )
     }
 }

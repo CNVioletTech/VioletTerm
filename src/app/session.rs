@@ -4,7 +4,6 @@ use super::*;
 use crate::{copy, monitor::Trouble, theme};
 use gpui::{AnyElement, Div, FontWeight, Stateful};
 use gpui_component::tooltip::Tooltip;
-use home::soon;
 
 fn disabled_tab(this: Stateful<Div>, note: &'static str) -> Stateful<Div> {
     this.cursor_not_allowed()
@@ -13,7 +12,12 @@ fn disabled_tab(this: Stateful<Div>, note: &'static str) -> Stateful<Div> {
 }
 
 impl AppView {
-    pub(super) fn session_page(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn session_page(
+        &self,
+        session: &Session,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = theme::current(cx);
         let id = session.id;
         let view = session.view.clone();
@@ -36,6 +40,8 @@ impl AppView {
         let tools = row()
             .h(px(48.))
             .flex_none()
+            .min_w_0()
+            .overflow_x_hidden()
             .px(px(14.))
             .gap(px(6.))
             .border_b_1()
@@ -81,7 +87,11 @@ impl AppView {
                         })),
                 )
             })
-            .child(soon(tab("ai", "message-square", "AI 助手", false)))
+            .child(
+                clickable(p, tab("ai", "sparkles", "AI 助手", session.ai.open)).on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_ai(id, window, cx)),
+                ),
+            )
             .child(clickable(p, icon_button(p, "full", "maximize", 16.)).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.sidebar = !this.sidebar;
@@ -114,7 +124,7 @@ impl AppView {
                     .bg(rgb(back))
                     .child(text(state, 11., tone)),
             )
-            .child(small(subtitle).flex_1())
+            .child(small(subtitle).flex_1().min_w_0().truncate())
             .when(in_terminal, |this| {
                 this.child(small(format!("{} × {}", size.cols, size.rows)))
                     .child(small("UTF-8".into()))
@@ -139,14 +149,24 @@ impl AppView {
             },
         };
 
-        col()
+        let main_col = col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .bg(rgb(p.card))
             .child(tools)
             .child(body.children(self.notice(session, cx)))
             .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
-            .child(status)
+            .child(status);
+
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(p.card))
+            .child(main_col)
+            .when(session.ai.open, |this| this.child(self.ai_drawer(session, window, cx)))
             .children(session.pending_key.as_ref().and_then(|pending| {
                 let host = session.host()?;
                 let server = format!("{}:{}", host.addr, host.port);

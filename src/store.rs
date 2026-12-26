@@ -634,6 +634,112 @@ impl ShortcutStore {
     }
 }
 
+/// 把 AI 接口地址规范化（统一小写协议和主机名、去默认端口与末尾斜杠），便于钥匙串分槽与比对。
+pub fn normalize_ai_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut url) = reqwest::Url::parse(trimmed) {
+        url.set_fragment(None);
+        url.set_query(None);
+        let path = url.path().trim_end_matches('/').to_string();
+        url.set_path(&path);
+        return url.as_str().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// AI 助手当前工作模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiMode {
+    #[default]
+    Local,
+    Custom,
+}
+
+/// AI 助手配置。API Key 绝不保存在这里，只存系统钥匙串（见 secret.rs）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub mode: AiMode,
+    /// 展示用的服务商名，例如 DeepSeek、OpenAI、通义千问、本机 Ollama。
+    pub provider: String,
+    /// OpenAI 兼容接口根地址，例如 https://api.deepseek.com/v1。
+    pub base_url: String,
+    /// 模型名称，例如 deepseek-chat。
+    pub model: String,
+    /// 是否已在系统钥匙串里为当前 base_url 保存了 API Key。
+    pub has_api_key: bool,
+    /// 会话页 AI 助手默认是否附带主机概况（严格默认关闭）。
+    pub include_context: bool,
+}
+
+impl AiConfig {
+    pub fn is_custom_ready(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    pub fn display_model(&self) -> String {
+        let model = self.model.trim();
+        let provider = self.provider.trim();
+        if !provider.is_empty() && !model.is_empty() {
+            format!("{provider} · {model}")
+        } else if !model.is_empty() {
+            model.to_string()
+        } else if !provider.is_empty() {
+            provider.to_string()
+        } else {
+            "自定义模型".to_string()
+        }
+    }
+
+    pub fn home_label(&self) -> String {
+        match self.mode {
+            AiMode::Local => "本地指南".to_string(),
+            AiMode::Custom if self.is_custom_ready() => {
+                let provider = self.provider.trim();
+                if !provider.is_empty() {
+                    provider.to_string()
+                } else {
+                    self.model.trim().to_string()
+                }
+            }
+            AiMode::Custom => "本地指南".to_string(),
+        }
+    }
+
+    fn sanitize(&mut self) {
+        let clean = |s: &str, max: usize| -> String {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max)
+                .collect()
+        };
+        self.provider = clean(&self.provider, 64);
+        self.base_url = clean(&self.base_url, crate::ai::MAX_BASE_URL_LEN);
+        if !self.base_url.is_empty() {
+            match crate::ai::validate_base_url(&self.base_url) {
+                Ok(valid) => self.base_url = valid,
+                Err(_) => {
+                    self.base_url.clear();
+                    self.has_api_key = false;
+                    self.mode = AiMode::Local;
+                }
+            }
+        }
+        self.model = clean(&self.model, crate::ai::MAX_MODEL_LEN);
+        if !self.is_custom_ready() {
+            self.mode = AiMode::Local;
+            if self.base_url.is_empty() {
+                self.has_api_key = false;
+            }
+        }
+    }
+}
+
 /// 用户自己调的东西。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -651,6 +757,9 @@ pub struct Settings {
     /// 跟随系统时，系统深色用的主题。
     #[serde(deserialize_with = "theme_or_deepsea")]
     pub dark_theme: ThemeId,
+    /// AI 助手配置（不含 API Key 明文）。
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 fn theme_or_cloud<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeId, D::Error> {
@@ -675,6 +784,7 @@ impl Default for Settings {
             theme: ThemeId::Cloud,
             light_theme: ThemeId::Cloud,
             dark_theme: ThemeId::Deepsea,
+            ai: AiConfig::default(),
         }
     }
 }
@@ -699,6 +809,7 @@ impl Settings {
         if !self.dark_theme.is_dark() {
             self.dark_theme = ThemeId::Deepsea;
         }
+        self.ai.sanitize();
     }
 
     pub fn resolved_theme(&self, system_dark: bool) -> ThemeId {
@@ -1113,17 +1224,26 @@ mod tests {
             theme: ThemeId::Sand,
             light_theme: ThemeId::Sand,
             dark_theme: ThemeId::Mint,
+            ai: AiConfig {
+                mode: AiMode::Custom,
+                provider: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                model: "deepseek-chat".into(),
+                has_api_key: true,
+                include_context: false,
+            },
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);
         assert_eq!(loaded, custom);
         assert_eq!(loaded.resolved_theme(false), ThemeId::Sand);
         assert_eq!(loaded.resolved_theme(true), ThemeId::Mint);
+        assert!(!loaded.ai.include_context);
 
-        // 手改错乱的浅/深色槽、不认识的主题名、越界字号都会被兜底纠正，不会连累其他字段。
+        // 手改错乱的浅/深色槽、不认识的主题名、越界字号和残缺的 AI 配置都会被兜底纠正，不会连累其他字段。
         fs::write(
             dir.join("settings.json"),
-            r#"{"font_size": 200, "follow_system": true, "theme": "typo", "light_theme": "mint", "dark_theme": "sand"}"#,
+            r#"{"font_size": 200, "follow_system": true, "theme": "typo", "light_theme": "mint", "dark_theme": "sand", "ai": {"mode": "custom", "base_url": "", "model": "", "has_api_key": true}}"#,
         )
         .unwrap();
         let fixed = Settings::open(&dir);
@@ -1131,6 +1251,9 @@ mod tests {
         assert_eq!(fixed.theme, ThemeId::Cloud);
         assert_eq!(fixed.light_theme, ThemeId::Cloud);
         assert_eq!(fixed.dark_theme, ThemeId::Deepsea);
+        assert_eq!(fixed.ai.mode, AiMode::Local);
+        assert!(!fixed.ai.has_api_key);
+        assert!(!fixed.ai.include_context);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
