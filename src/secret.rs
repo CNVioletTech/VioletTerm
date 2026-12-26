@@ -101,6 +101,7 @@ mod tests {
             protocol: crate::store::Protocol::Ssh,
             proxy_id: None,
             auth: Auth::Password,
+            serial: None,
             remember: true,
             last: None,
         };

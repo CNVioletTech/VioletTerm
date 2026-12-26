@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{
     secret::Slot,
-    store::{Auth, Protocol},
+    serial::{self, BAUD_RATES, SerialPortInfo},
+    store::{Auth, Protocol, SerialConfig, SerialFlow, SerialParity},
 };
 use gpui::{PathPromptOptions, ScrollHandle};
 use gpui_component::{IndexPath, select::{SelectEvent, SelectState}};
@@ -22,6 +23,7 @@ pub(super) struct Form {
     pub name: Entity<InputState>,
     pub addr: Entity<InputState>,
     pub port: Entity<InputState>,
+    pub port_edited: bool,
     pub group: Choice,
     pub user: Entity<InputState>,
     pub auth: Choice,
@@ -32,6 +34,15 @@ pub(super) struct Form {
     pub password: Entity<InputState>,
     pub key_file: Entity<InputState>,
     pub passphrase: Entity<InputState>,
+    pub serial_ports: Vec<SerialPortInfo>,
+    pub serial_port_select: Choice,
+    pub serial_port_sub: Subscription,
+    pub serial_device: Entity<InputState>,
+    pub serial_baud: Choice,
+    pub serial_data_bits: Choice,
+    pub serial_parity: Choice,
+    pub serial_stop_bits: Choice,
+    pub serial_flow: Choice,
     pub remember: bool,
     pub advanced: bool,
     pub scroll: ScrollHandle,
@@ -52,6 +63,40 @@ impl Form {
 
     pub fn editing(&self) -> bool {
         self.old.is_some()
+    }
+
+    pub fn read_serial_config(&self, cx: &App) -> SerialConfig {
+        let baud = self
+            .serial_baud
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|at| BAUD_RATES.get(at.row).copied())
+            .unwrap_or(9600);
+        let data_bits = match self.serial_data_bits.read(cx).selected_index(cx).map(|at| at.row) {
+            Some(1) => 7,
+            _ => 8,
+        };
+        let parity = match self.serial_parity.read(cx).selected_index(cx).map(|at| at.row) {
+            Some(1) => SerialParity::Odd,
+            Some(2) => SerialParity::Even,
+            _ => SerialParity::None,
+        };
+        let stop_bits = match self.serial_stop_bits.read(cx).selected_index(cx).map(|at| at.row) {
+            Some(1) => 2,
+            _ => 1,
+        };
+        let flow = match self.serial_flow.read(cx).selected_index(cx).map(|at| at.row) {
+            Some(1) => SerialFlow::RtsCts,
+            Some(2) => SerialFlow::XonXoff,
+            _ => SerialFlow::None,
+        };
+        SerialConfig {
+            baud,
+            data_bits,
+            parity,
+            stop_bits,
+            flow,
+        }
     }
 }
 
@@ -110,8 +155,17 @@ impl AppView {
             Auth::Key(path) => path.clone(),
             Auth::Password => String::new(),
         });
-        let port = old.as_ref().map_or(22, |host| host.port).to_string();
         let protocol = old.as_ref().map_or(Protocol::Ssh, |host| host.protocol);
+        let port = match (&old, protocol) {
+            (_, Protocol::Serial) => String::new(),
+            (Some(host), _) if host.port > 0 => host.port.to_string(),
+            _ => protocol.default_port().to_string(),
+        };
+        let port_edited = old.as_ref().is_some_and(|host| {
+            host.protocol != Protocol::Serial
+                && host.port > 0
+                && host.port != host.protocol.default_port()
+        });
         let (proxy_labels, proxy_ids) = self.proxy_options();
         let proxy_selected = old
             .as_ref()
@@ -121,11 +175,93 @@ impl AppView {
         let proxy = Self::choice(proxy_labels, proxy_selected, window, cx);
         let proxy_sub = cx.subscribe(&proxy, |this, _, _: &SelectEvent<_>, cx| this.drop_test(cx));
         let has_proxy = proxy_selected > 0;
+
+        let serial_cfg = old
+            .as_ref()
+            .and_then(|h| h.serial.clone())
+            .unwrap_or_default();
+        let serial_ports = if protocol == Protocol::Serial {
+            serial::list_ports()
+        } else {
+            Vec::new()
+        };
+        let serial_initial_dev = if protocol == Protocol::Serial {
+            old.as_ref().map(|h| h.addr.clone()).unwrap_or_else(|| {
+                serial_ports.first().map(|p| p.path.clone()).unwrap_or_default()
+            })
+        } else {
+            String::new()
+        };
+        let (sp_labels, sp_sel) = serial_select_options(&serial_ports, &serial_initial_dev);
+        let serial_port_select =
+            cx.new(|cx| SelectState::new(sp_labels, sp_sel.map(IndexPath::new), window, cx));
+        let serial_port_sub = cx.subscribe_in(
+            &serial_port_select,
+            window,
+            |this, _, _: &SelectEvent<_>, window, cx| this.pick_serial_port(window, cx),
+        );
+        let serial_hint = if cfg!(windows) { "例如 COM3" } else { "例如 /dev/cu.usbserial-1410" };
+        let serial_device = Self::input(serial_hint, &serial_initial_dev, false, window, cx);
+        let baud_labels: Vec<SharedString> = BAUD_RATES.iter().map(|b| format!("{b} bps").into()).collect();
+        let baud_sel = BAUD_RATES.iter().position(|&b| b == serial_cfg.baud).unwrap_or(0);
+        let serial_baud = Self::choice(baud_labels, baud_sel, window, cx);
+        let serial_data_bits = Self::choice(
+            vec!["8 位".into(), "7 位".into()],
+            usize::from(serial_cfg.data_bits == 7),
+            window,
+            cx,
+        );
+        let serial_parity = Self::choice(
+            vec![
+                SerialParity::None.label().into(),
+                SerialParity::Odd.label().into(),
+                SerialParity::Even.label().into(),
+            ],
+            match serial_cfg.parity {
+                SerialParity::None => 0,
+                SerialParity::Odd => 1,
+                SerialParity::Even => 2,
+            },
+            window,
+            cx,
+        );
+        let serial_stop_bits = Self::choice(
+            vec!["1 位".into(), "2 位".into()],
+            usize::from(serial_cfg.stop_bits == 2),
+            window,
+            cx,
+        );
+        let serial_flow = Self::choice(
+            vec![
+                SerialFlow::None.label().into(),
+                SerialFlow::RtsCts.label().into(),
+                SerialFlow::XonXoff.label().into(),
+            ],
+            match serial_cfg.flow {
+                SerialFlow::None => 0,
+                SerialFlow::RtsCts => 1,
+                SerialFlow::XonXoff => 2,
+            },
+            window,
+            cx,
+        );
+        let serial_non_default = protocol == Protocol::Serial
+            && (serial_cfg.data_bits != 8
+                || serial_cfg.parity != SerialParity::None
+                || serial_cfg.stop_bits != 1
+                || serial_cfg.flow != SerialFlow::None);
+
+        let addr_initial = if protocol == Protocol::Serial {
+            String::new()
+        } else {
+            get(|h| h.addr.clone())
+        };
         let form = Form {
             protocol,
             name: Self::input("给它起个名字", &get(|h| h.name.clone()), false, window, cx),
-            addr: Self::input("IP 或域名，比如 example.com", &get(|h| h.addr.clone()), false, window, cx),
+            addr: Self::input("IP 或域名，比如 example.com", &addr_initial, false, window, cx),
             port: Self::input("22", &port, false, window, cx),
+            port_edited,
             group: Self::choice(groups, group, window, cx),
             user: Self::input("登录用的用户名", &get(|h| h.user.clone()), false, window, cx),
             auth: Self::choice(
@@ -140,8 +276,17 @@ impl AppView {
             proxy_modal: None,
             password: Self::input("登录密码", "", true, window, cx),
             passphrase: Self::input("没设口令就空着", "", true, window, cx),
+            serial_ports,
+            serial_port_select,
+            serial_port_sub,
+            serial_device,
+            serial_baud,
+            serial_data_bits,
+            serial_parity,
+            serial_stop_bits,
+            serial_flow,
             remember: old.as_ref().is_none_or(|host| host.remember),
-            advanced: !key.is_empty() || has_proxy,
+            advanced: !key.is_empty() || has_proxy || serial_non_default,
             scroll: ScrollHandle::new(),
             key_file: Self::input("私钥文件的位置", &key, false, window, cx),
             test: None,
@@ -150,23 +295,49 @@ impl AppView {
             _events: Vec::new(),
         };
         let inputs = [
-            &form.name, &form.addr, &form.port, &form.user, &form.password, &form.key_file,
+            &form.name,
+            &form.addr,
+            &form.port,
+            &form.user,
+            &form.password,
+            &form.key_file,
             &form.passphrase,
+            &form.serial_device,
         ];
         let mut _events: Vec<_> = inputs
             .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+            .enumerate()
+            .map(|(idx, input)| {
+                let is_port = idx == 2;
+                cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { .. } => this.submit_form(true, window, cx),
                         // 改过以后，刚才的测试结果就不算数了。
-                        InputEvent::Change => this.drop_test(cx),
+                        InputEvent::Change => {
+                            if is_port
+                                && let Some(Dialog::Form(f)) = &mut this.dialog
+                            {
+                                let v = f.port.read(cx).value().trim().to_string();
+                                let def = f.protocol.default_port();
+                                f.port_edited = !v.is_empty() && v != def.to_string();
+                            }
+                            this.drop_test(cx);
+                        }
                         _ => {}
                     }
                 })
             })
             .collect();
-        _events.push(cx.subscribe(&form.auth, |this, _, _: &SelectEvent<_>, cx| this.drop_test(cx)));
+        for ch in [
+            &form.auth,
+            &form.serial_baud,
+            &form.serial_data_bits,
+            &form.serial_parity,
+            &form.serial_stop_bits,
+            &form.serial_flow,
+        ] {
+            _events.push(cx.subscribe(ch, |this, _, _: &SelectEvent<_>, cx| this.drop_test(cx)));
+        }
         self.unlocking = None;
         form.name.update(cx, |input, cx| input.focus(window, cx));
         self.dialog = Some(Dialog::Form(Form { _events, ..form }));
@@ -187,40 +358,171 @@ impl AppView {
         }
     }
 
+    pub(super) fn switch_form_protocol(
+        &mut self,
+        next: Protocol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Dialog::Form(form)) = &mut self.dialog else {
+            return;
+        };
+        if form.protocol == next {
+            return;
+        }
+        form.protocol = next;
+        form.test = None;
+        form.error = None;
+        // 只要用户没手改过端口（或刚从 Serial 切过来端口为空），就自动填新协议的默认端口。
+        let next_def = next.default_port();
+        if next_def > 0 {
+            let cur_port = form.port.read(cx).value().trim().to_string();
+            if cur_port.is_empty() || !form.port_edited {
+                form.port
+                    .update(cx, |s, cx| s.set_value(next_def.to_string(), window, cx));
+                form.port_edited = false;
+            }
+        }
+        if next == Protocol::Serial {
+            self.refresh_serial_ports(window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_serial_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ports = serial::list_ports();
+        let cur_dev = match &self.dialog {
+            Some(Dialog::Form(form)) => form.serial_device.read(cx).value().trim().to_string(),
+            _ => return,
+        };
+        let fill_first = cur_dev
+            .is_empty()
+            .then(|| ports.first().map(|p| p.path.clone()))
+            .flatten();
+        let effective = fill_first.as_deref().unwrap_or(&cur_dev);
+        let (labels, selected) = serial_select_options(&ports, effective);
+        let select =
+            cx.new(|cx| SelectState::new(labels, selected.map(IndexPath::new), window, cx));
+        let sub = cx.subscribe_in(&select, window, |this, _, _: &SelectEvent<_>, window, cx| {
+            this.pick_serial_port(window, cx)
+        });
+        if let Some(Dialog::Form(form)) = &mut self.dialog {
+            form.serial_ports = ports;
+            form.serial_port_select = select;
+            form.serial_port_sub = sub;
+            form.test = None;
+            if let Some(first) = fill_first {
+                form.serial_device
+                    .update(cx, |s, cx| s.set_value(first, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_serial_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = match &self.dialog {
+            Some(Dialog::Form(form)) => form
+                .serial_port_select
+                .read(cx)
+                .selected_index(cx)
+                .and_then(|at| form.serial_ports.get(at.row))
+                .map(|p| p.path.clone()),
+            _ => None,
+        };
+        if let Some(path) = chosen
+            && let Some(Dialog::Form(form)) = &self.dialog
+        {
+            let dev = form.serial_device.clone();
+            dev.update(cx, |s, cx| s.set_value(path, window, cx));
+            self.drop_test(cx);
+        }
+    }
+
     /// 读出填好的主机和密码（或口令）。没填对就说哪里不对。
-    fn read_form(&self, form: &Form, cx: &App) -> Result<(Host, String), &'static str> {
+    fn read_form(&self, form: &Form, cx: &App) -> Result<(Host, String), String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let or = |text: String, other: &str| if text.is_empty() { other.to_string() } else { text };
+        let group = form
+            .group
+            .read(cx)
+            .selected_value()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| DEFAULT_GROUP.into());
+
+        if form.protocol == Protocol::Serial {
+            let device = serial::validate_device_path(&read(&form.serial_device))?;
+            let mut serial_cfg = form.read_serial_config(cx);
+            serial_cfg.sanitize();
+            let host = Host {
+                id: form.old.as_ref().map_or(0, |old| old.id),
+                name: or(read(&form.name), &device),
+                addr: device,
+                port: 0,
+                user: String::new(),
+                group,
+                protocol: Protocol::Serial,
+                proxy_id: None,
+                auth: Auth::Password,
+                serial: Some(serial_cfg),
+                remember: false,
+                last: form.old.as_ref().and_then(|old| old.last),
+            };
+            return Ok((host, String::new()));
+        }
+
         let addr = crate::store::normalize_addr(&read(&form.addr));
         if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("服务器地址没填对");
+            return Err("服务器地址没填对".into());
         }
-        let port = read(&form.port).parse::<u16>().ok().filter(|port| *port > 0);
-        let port = port.ok_or("端口要填 1 到 65535 的数字")?;
+        let port = read(&form.port)
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| "端口要填 1 到 65535 的数字".to_string())?;
+
+        if form.protocol == Protocol::Telnet {
+            let host = Host {
+                id: form.old.as_ref().map_or(0, |old| old.id),
+                name: or(read(&form.name), &addr),
+                addr,
+                port,
+                user: String::new(),
+                group,
+                protocol: Protocol::Telnet,
+                proxy_id: form.selected_proxy_id(cx),
+                auth: Auth::Password,
+                serial: None,
+                remember: false,
+                last: form.old.as_ref().and_then(|old| old.last),
+            };
+            return Ok((host, String::new()));
+        }
+
         let user = read(&form.user);
         if user.is_empty() {
-            return Err("用户名没填");
+            return Err("用户名没填".into());
         }
         let (auth, secret) = if form.uses_key(cx) {
             let path = read(&form.key_file);
             if path.is_empty() {
-                return Err("密钥文件没选");
+                return Err("密钥文件没选".into());
             }
             (Auth::Key(path), &form.passphrase)
         } else {
             (Auth::Password, &form.password)
         };
-        let group = form.group.read(cx).selected_value().map(|name| name.to_string());
         let host = Host {
             id: form.old.as_ref().map_or(0, |old| old.id),
             name: or(read(&form.name), &addr),
             addr,
             port,
             user,
-            group: group.unwrap_or_else(|| DEFAULT_GROUP.into()),
+            group,
             protocol: form.protocol,
             proxy_id: form.selected_proxy_id(cx),
             auth,
+            serial: None,
             remember: form.remember,
             last: form.old.as_ref().and_then(|old| old.last),
         };
@@ -235,12 +537,14 @@ impl AppView {
             return;
         }
         let old = form.old.clone();
-        let read = self.read_form(form, cx).map_err(String::from);
+        let read = self.read_form(form, cx);
         let saved = read.and_then(|(host, secret)| {
+            let needs_ssh_pw = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp)
+                && host.auth == Auth::Password;
             let same_slot = old.as_ref().is_some_and(|old| {
                 old.remember && host.remember && Slot::of(old) == Slot::of(&host)
             });
-            if connect && secret.is_empty() && host.auth == Auth::Password && !same_slot {
+            if connect && secret.is_empty() && needs_ssh_pw && !same_slot {
                 return Err("密码没填".into());
             }
             if let Some(why) = &self.broken {
@@ -261,7 +565,7 @@ impl AppView {
                 || old.user != host.user
                 || old.proxy_id != host.proxy_id
         });
-        if host.protocol == Protocol::Sftp || endpoint_changed {
+        if host.protocol != Protocol::Ssh || endpoint_changed {
             self.stop_forwards_for_host(host.id, cx);
         }
         // 改了地址、用户名或者不再记住：旧的那份密码没用了。
@@ -324,13 +628,47 @@ impl AppView {
             Ok(read) => read,
             Err(why) => return self.edit_form(cx, |form| form.error = Some(why.into())),
         };
+        if host.protocol == Protocol::Serial {
+            let dev = host.addr.clone();
+            let cfg = host.serial.clone().unwrap_or_default();
+            let server = dev.clone();
+            let testing = cx.background_executor().spawn(async move { serial::test(dev, cfg) });
+            let _events = cx.spawn_in(window, async move |this, cx| {
+                let res = testing.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.edit_form(cx, |form| {
+                        let Some(test) = &mut form.test else { return };
+                        match res {
+                            Ok(()) => test.state = TestState::Passed(test.since.elapsed()),
+                            Err(why) => {
+                                test.state = TestState::Failed(why.into());
+                                form.scroll.scroll_to_bottom();
+                            }
+                        }
+                    })
+                });
+            });
+            self.edit_form(cx, |form| {
+                form.error = None;
+                form.test = Some(Test {
+                    state: TestState::Running,
+                    pending_key: None,
+                    server,
+                    since: Instant::now(),
+                    _events,
+                });
+            });
+            return;
+        }
+        let needs_ssh_pw = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp)
+            && host.auth == Auth::Password;
         let slot = form
             .old
             .as_ref()
-            .filter(|old| secret.is_empty() && old.remember)
+            .filter(|old| secret.is_empty() && old.remember && matches!(old.protocol, Protocol::Ssh | Protocol::Sftp))
             .map(Slot::of)
             .filter(|slot| *slot == Slot::of(&host));
-        if secret.is_empty() && slot.is_none() && host.auth == Auth::Password {
+        if secret.is_empty() && slot.is_none() && needs_ssh_pw {
             return self.edit_form(cx, |form| form.error = Some("密码没填".into()));
         }
         let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
@@ -359,7 +697,6 @@ impl AppView {
                     return;
                 }
             };
-            let login = login(&host, secret);
             // 读钥匙串时系统可能弹窗，等用户点“允许”的时间不算。
             let _ = this.update(cx, |this, cx| {
                 this.edit_form(cx, |form| {
@@ -367,14 +704,28 @@ impl AppView {
                 })
             });
             let (events, mut events_rx) = ui_mpsc::unbounded();
-            ssh::test(host.protocol, target(&host, proxy), login, known, events);
+            if host.protocol == Protocol::Telnet {
+                crate::telnet::test(
+                    crate::telnet::TelnetTarget {
+                        addr: host.addr.clone(),
+                        port: host.port,
+                        proxy,
+                    },
+                    events,
+                );
+            } else {
+                let login = login(&host, secret);
+                ssh::test(host.protocol, target(&host, proxy), login, known, events);
+            }
             while let Some(event) = events_rx.next().await {
                 let alive = this.update(cx, |this, cx| {
                     this.edit_form(cx, |form| {
                         let Some(test) = &mut form.test else { return };
                         match event {
                             Event::ConfirmKey(pending) => test.pending_key = Some(pending),
-                            Event::Connected(_) => test.state = TestState::Passed(test.since.elapsed()),
+                            Event::Connected(_) | Event::StreamConnected => {
+                                test.state = TestState::Passed(test.since.elapsed())
+                            }
                             Event::Failed(why) => {
                                 let (title, detail) = explain(&why);
                                 test.pending_key = None;
@@ -478,4 +829,19 @@ impl AppView {
         }
         cx.notify();
     }
+}
+
+fn serial_select_options(
+    ports: &[SerialPortInfo],
+    current: &str,
+) -> (Vec<SharedString>, Option<usize>) {
+    if ports.is_empty() {
+        return (vec!["未检测到串口设备（可在下方手动填写）".into()], Some(0));
+    }
+    let labels: Vec<SharedString> = ports.iter().map(|p| p.label.clone().into()).collect();
+    // 只有当前路径真的在检测到列表里才高亮选中，避免假选中别的设备导致点击无反应。
+    let sel = ports
+        .iter()
+        .position(|p| p.path.eq_ignore_ascii_case(current));
+    (labels, sel)
 }

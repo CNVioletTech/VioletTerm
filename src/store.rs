@@ -26,13 +26,15 @@ pub fn data_dir() -> PathBuf {
 
 pub const DEFAULT_GROUP: &str = "默认分组";
 
-/// 连接协议。第一版只有 SSH，第二版加上只传文件的 SFTP 连接。
+/// 连接协议。第一版 SSH，第二版 SFTP，第三版第一批新增 Telnet 与串口（Serial）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     #[default]
     Ssh,
     Sftp,
+    Telnet,
+    Serial,
 }
 
 impl Protocol {
@@ -40,7 +42,107 @@ impl Protocol {
         match self {
             Self::Ssh => "SSH",
             Self::Sftp => "SFTP",
+            Self::Telnet => "Telnet",
+            Self::Serial => "串口",
         }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Ssh | Self::Sftp => 22,
+            Self::Telnet => 23,
+            Self::Serial => 0,
+        }
+    }
+}
+
+/// 串口校验位。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialParity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+
+impl SerialParity {
+    pub const fn short(self) -> char {
+        match self {
+            Self::None => 'N',
+            Self::Odd => 'O',
+            Self::Even => 'E',
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "无校验（None）",
+            Self::Odd => "奇校验（Odd）",
+            Self::Even => "偶校验（Even）",
+        }
+    }
+}
+
+/// 串口流控方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SerialFlow {
+    #[default]
+    None,
+    RtsCts,
+    XonXoff,
+}
+
+impl SerialFlow {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "无流控",
+            Self::RtsCts => "硬件流控（RTS/CTS）",
+            Self::XonXoff => "软件流控（XON/XOFF）",
+        }
+    }
+}
+
+/// 串口参数，默认 9600 8N1 无流控（交换机/路由器 Console 标准参数）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialConfig {
+    pub baud: u32,
+    pub data_bits: u8,
+    pub parity: SerialParity,
+    pub stop_bits: u8,
+    pub flow: SerialFlow,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            baud: 9600,
+            data_bits: 8,
+            parity: SerialParity::None,
+            stop_bits: 1,
+            flow: SerialFlow::None,
+        }
+    }
+}
+
+impl SerialConfig {
+    pub fn sanitize(&mut self) {
+        if self.baud == 0 || self.baud > 4_000_000 {
+            self.baud = 9600;
+        }
+        if !matches!(self.data_bits, 7 | 8) {
+            self.data_bits = 8;
+        }
+        if !matches!(self.stop_bits, 1 | 2) {
+            self.stop_bits = 1;
+        }
+    }
+
+    /// 简短参数标签，例如 `9600 8N1`。
+    pub fn summary(&self) -> String {
+        format!("{} {}{}{}", self.baud, self.data_bits, self.parity.short(), self.stop_bits)
     }
 }
 
@@ -152,6 +254,9 @@ pub struct Host {
     pub proxy_id: Option<u64>,
     #[serde(default)]
     pub auth: Auth,
+    /// 仅 `Protocol::Serial` 使用的串口参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<SerialConfig>,
     /// 密码或口令要不要存进系统钥匙串。
     #[serde(default)]
     pub remember: bool,
@@ -272,6 +377,41 @@ impl HostStore {
                 && !seen_proxies.contains(&pid)
             {
                 host.proxy_id = None;
+            }
+            match host.protocol {
+                Protocol::Serial => {
+                    host.addr = host
+                        .addr
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    host.port = 0;
+                    host.user.clear();
+                    host.proxy_id = None;
+                    host.auth = Auth::Password;
+                    host.remember = false;
+                    let mut cfg = host.serial.take().unwrap_or_default();
+                    cfg.sanitize();
+                    host.serial = Some(cfg);
+                }
+                Protocol::Telnet => {
+                    host.addr = normalize_addr(&host.addr);
+                    if host.port == 0 {
+                        host.port = Protocol::Telnet.default_port();
+                    }
+                    host.user.clear();
+                    host.auth = Auth::Password;
+                    host.remember = false;
+                    host.serial = None;
+                }
+                Protocol::Ssh | Protocol::Sftp => {
+                    host.addr = normalize_addr(&host.addr);
+                    if host.port == 0 {
+                        host.port = host.protocol.default_port();
+                    }
+                    host.serial = None;
+                }
             }
         }
         let valid_hosts: std::collections::HashSet<u64> =
@@ -959,6 +1099,7 @@ mod tests {
             protocol: Protocol::Ssh,
             proxy_id: None,
             auth: Auth::Key("/tmp/key".into()),
+            serial: None,
             remember: true,
             last: None,
         }
@@ -1112,6 +1253,65 @@ mod tests {
         // 删掉主机时顺带清掉绑定它的转发规则。
         reopened.remove(h.id).unwrap();
         assert!(reopened.forwards().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn telnet_and_serial_hosts_survive_and_sanitize() {
+        let dir = temp("telnet-serial");
+        let mut store = HostStore::open(&dir).unwrap();
+        let tn = store
+            .put(Host {
+                id: 0,
+                name: "核心交换机".into(),
+                addr: "192.0.2.1".into(),
+                port: 23,
+                user: "ignored".into(),
+                group: DEFAULT_GROUP.into(),
+                protocol: Protocol::Telnet,
+                proxy_id: None,
+                auth: Auth::Password,
+                serial: None,
+                remember: true,
+                last: None,
+            })
+            .unwrap();
+        let sr = store
+            .put(Host {
+                id: 0,
+                name: "机房 Console".into(),
+                addr: "/dev/cu.usbserial-1410".into(),
+                port: 99,
+                user: "ignored".into(),
+                group: DEFAULT_GROUP.into(),
+                protocol: Protocol::Serial,
+                proxy_id: Some(7),
+                auth: Auth::Password,
+                serial: Some(SerialConfig {
+                    baud: 115200,
+                    data_bits: 7,
+                    parity: SerialParity::Even,
+                    stop_bits: 2,
+                    flow: SerialFlow::RtsCts,
+                }),
+                remember: true,
+                last: None,
+            })
+            .unwrap();
+
+        let reopened = HostStore::open(&dir).unwrap();
+        let loaded_tn = reopened.get(tn.id).unwrap();
+        assert_eq!(loaded_tn.protocol, Protocol::Telnet);
+        assert_eq!(loaded_tn.port, 23);
+        assert!(loaded_tn.user.is_empty());
+        assert!(!loaded_tn.remember);
+
+        let loaded_sr = reopened.get(sr.id).unwrap();
+        assert_eq!(loaded_sr.protocol, Protocol::Serial);
+        assert_eq!(loaded_sr.port, 0);
+        assert_eq!(loaded_sr.proxy_id, None);
+        assert!(!loaded_sr.remember);
+        assert_eq!(loaded_sr.serial.as_ref().unwrap().summary(), "115200 7E2");
         fs::remove_dir_all(dir).unwrap();
     }
 

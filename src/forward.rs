@@ -626,6 +626,7 @@ mod tests {
             protocol: Protocol::Ssh,
             proxy_id: None,
             auth: Auth::Password,
+            serial: None,
             remember: false,
             last: None,
         }

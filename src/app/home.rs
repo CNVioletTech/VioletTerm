@@ -390,7 +390,12 @@ impl AppView {
             .rounded(px(8.))
             .when(on, |this| this.bg(rgb(p.active)))
             .child(icon(
-                if host.protocol == Protocol::Sftp { "folder" } else { "server" },
+                match host.protocol {
+                    Protocol::Ssh => "server",
+                    Protocol::Sftp => "folder",
+                    Protocol::Telnet => "square-terminal",
+                    Protocol::Serial => "cable",
+                },
                 15.,
                 if self.is_online(&host) { p.ok } else { p.text_3 },
             ))
@@ -563,15 +568,26 @@ impl AppView {
                             let owner = Owner::Host(host.id);
                             let menu = self.menu_open_for(&owner);
                             let hover = p.active_hover;
-                            let is_sftp = host.protocol == Protocol::Sftp;
-                            let sub = match host.proxy_id.and_then(|pid| self.hosts.proxy(pid)) {
-                                Some(proxy) => format!(
-                                    "{} · {} · 经 {}",
-                                    host.protocol.label(),
-                                    host.addr,
-                                    proxy.name
-                                ),
-                                None => format!("{} · {}", host.protocol.label(), host.addr),
+                            let sub = match host.protocol {
+                                Protocol::Serial => {
+                                    let cfg = host.serial.clone().unwrap_or_default();
+                                    format!("串口 · {} · {} bps", host.addr, cfg.baud)
+                                }
+                                _ => match host.proxy_id.and_then(|pid| self.hosts.proxy(pid)) {
+                                    Some(proxy) => format!(
+                                        "{} · {} · 经 {}",
+                                        host.protocol.label(),
+                                        host.addr,
+                                        proxy.name
+                                    ),
+                                    None => format!("{} · {}", host.protocol.label(), host.addr),
+                                },
+                            };
+                            let badge_chip = match host.protocol {
+                                Protocol::Ssh => chip("server", 28., CHIP_BLUE),
+                                Protocol::Sftp => chip("folder", 28., CHIP_FOLDER),
+                                Protocol::Telnet => chip("square-terminal", 28., CHIP_ORANGE),
+                                Protocol::Serial => chip("cable", 28., CHIP_GREEN),
                             };
                             row()
                                 .flex_none()
@@ -581,11 +597,7 @@ impl AppView {
                                 .rounded(px(9.))
                                 .on_mouse_down(MouseButton::Right, open_menu(owner.clone(), cx))
                                 .bg(rgb(if index % 2 == 0 { p.row_alt } else { p.card }))
-                                .child(if is_sftp {
-                                    chip("folder", 28., CHIP_FOLDER)
-                                } else {
-                                    chip("server", 28., CHIP_BLUE)
-                                })
+                                .child(badge_chip)
                                 .child(two_lines(p, host.name.clone(), sub).flex_1())
                                 .child(text(state, 12., if online { p.ok_text } else { p.text_3 }))
                                 .child(

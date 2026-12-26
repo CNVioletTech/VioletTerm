@@ -605,6 +605,14 @@ impl AppView {
             self.warn("这条规则绑定的主机已经不存在。", window, cx);
             return;
         };
+        if host.protocol != Protocol::Ssh {
+            self.warn(
+                format!("{} 连接不支持 SSH 端口转发命令，请改用 SSH 主机。", host.protocol.label()),
+                window,
+                cx,
+            );
+            return;
+        }
         let cmd = forward::ssh_command(rule, host);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         let msg = if host.proxy_id.is_some() {
@@ -666,7 +674,10 @@ impl AppView {
         if host.protocol != Protocol::Ssh {
             self.forwards.insert(
                 rule_id,
-                ForwardState::Failed("SFTP 独立连接不支持端口转发，请改用 SSH 主机。".into()),
+                ForwardState::Failed(
+                    format!("{} 连接不支持端口转发，请改用 SSH 主机。", host.protocol.label())
+                        .into(),
+                ),
             );
             cx.notify();
             return;
@@ -936,7 +947,7 @@ impl AppView {
                         });
                         true
                     }
-                    Event::Wakeup | Event::LocalStarted(_) => false,
+                    Event::Wakeup | Event::LocalStarted(_) | Event::StreamConnected => false,
                 };
                 if done {
                     break;
@@ -1313,7 +1324,9 @@ impl AppView {
         let host = self.hosts.get(rule.host_id);
         let host_name = host.map_or("未知主机", |h| h.name.as_str());
         let host_label = match host {
-            Some(h) if h.protocol == Protocol::Sftp => format!("· {}（已改为 SFTP）", h.name),
+            Some(h) if h.protocol != Protocol::Ssh => {
+                format!("· {}（已改为 {}）", h.name, h.protocol.label())
+            }
             Some(h) => format!("· {} ({})", h.name, h.addr),
             None => "· 原主机已删除".into(),
         };

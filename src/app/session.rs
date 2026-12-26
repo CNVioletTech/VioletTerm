@@ -37,6 +37,28 @@ impl AppView {
         };
         let local = session.is_local();
         let sftp = session.is_sftp();
+        let telnet = session.is_telnet();
+        let serial = session.is_serial();
+        let files_tip = if local {
+            Some(copy::LOCAL_NO_FILES)
+        } else if telnet {
+            Some(copy::TELNET_NO_FILES)
+        } else if serial {
+            Some(copy::SERIAL_NO_FILES)
+        } else {
+            None
+        };
+        let monitor_tip = if local {
+            Some(copy::LOCAL_NO_MONITOR)
+        } else if sftp {
+            Some(copy::SFTP_NO_MONITOR)
+        } else if telnet {
+            Some(copy::TELNET_NO_MONITOR)
+        } else if serial {
+            Some(copy::SERIAL_NO_MONITOR)
+        } else {
+            None
+        };
         let tools = row()
             .h(px(48.))
             .flex_none()
@@ -55,18 +77,16 @@ impl AppView {
                     }),
                 )
             })
-            .child(if local {
-                disabled_tab(tab("t-files", "folder", "文件管理", false), copy::LOCAL_NO_FILES)
+            .child(if let Some(note) = files_tip {
+                disabled_tab(tab("t-files", "folder", "文件管理", false), note)
             } else {
                 clickable(p, tab("t-files", "folder", "文件管理", session.tab == Tab::Files))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch(id, Tab::Files, window, cx)
                     }))
             })
-            .child(if local {
-                disabled_tab(tab("t-monitor", "activity", "监控", false), copy::LOCAL_NO_MONITOR)
-            } else if sftp {
-                disabled_tab(tab("t-monitor", "activity", "监控", false), copy::SFTP_NO_MONITOR)
+            .child(if let Some(note) = monitor_tip {
+                disabled_tab(tab("t-monitor", "activity", "监控", false), note)
             } else {
                 clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -76,7 +96,7 @@ impl AppView {
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
             .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
-            .when(!local && !sftp, |this| {
+            .when(session.supports_forwards(), |this| {
                 let host_id = session.host().map(|h| h.id);
                 let active_on = host_id.is_some_and(|hid| self.active_forwards_for_host(hid) > 0);
                 this.child(

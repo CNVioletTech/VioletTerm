@@ -162,7 +162,9 @@ impl AppView {
                 .child(text(label, 13.5, tone))
         };
         let is_ssh = form.protocol == Protocol::Ssh;
+        let is_telnet = form.protocol == Protocol::Telnet;
         let is_sftp = form.protocol == Protocol::Sftp;
+        let is_serial = form.protocol == Protocol::Serial;
         dialog(p, 720.)
             .h(px(620.))
             .child(
@@ -195,29 +197,32 @@ impl AppView {
                             .border_color(rgb(p.line))
                             .child(
                                 clickable(p, kind("k-ssh", "hard-drive", "SSH 连接", is_ssh))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.edit_form(cx, |form| {
-                                            if form.protocol != Protocol::Ssh {
-                                                form.protocol = Protocol::Ssh;
-                                                form.test = None;
-                                            }
-                                        });
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_form_protocol(Protocol::Ssh, window, cx)
                                     })),
                             )
-                            .child(soon(kind("k-telnet", "square-terminal", "Telnet 连接", false)))
+                            .child(
+                                clickable(
+                                    p,
+                                    kind("k-telnet", "square-terminal", "Telnet 连接", is_telnet),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_form_protocol(Protocol::Telnet, window, cx)
+                                })),
+                            )
                             .child(soon(kind("k-rdp", "monitor", "RDP 连接", false)))
                             .child(
                                 clickable(p, kind("k-sftp", "folder", "SFTP 连接", is_sftp))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.edit_form(cx, |form| {
-                                            if form.protocol != Protocol::Sftp {
-                                                form.protocol = Protocol::Sftp;
-                                                form.test = None;
-                                            }
-                                        });
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_form_protocol(Protocol::Sftp, window, cx)
                                     })),
                             )
-                            .child(soon(kind("k-serial", "cable", "串口连接", false)))
+                            .child(
+                                clickable(p, kind("k-serial", "cable", "串口连接", is_serial))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_form_protocol(Protocol::Serial, window, cx)
+                                    })),
+                            )
                             .child(div().flex_1())
                             .child(
                                 img("images/banner.svg")
@@ -242,17 +247,7 @@ impl AppView {
                                     .pt(px(22.))
                                     .pb(px(12.))
                                     .gap(px(14.))
-                                    .child(field(p, "服务器名称", &form.name, false).flex_none())
-                                    .child(field(p, "服务器地址", &form.addr, false).flex_none())
-                                    .child(
-                                        row()
-                                            .flex_none()
-                                            .gap(px(18.))
-                                            .child(field(p, "端口", &form.port, false))
-                                            .child(choice(p, "所属分组", &form.group)),
-                                    )
-                                    .child(field(p, "用户名", &form.user, false).flex_none())
-                                    .children(self.secret_fields(form, cx))
+                                    .children(self.protocol_fields(form, cx))
                                     .child(self.advanced(form, cx)),
                             )
                             .child(
@@ -300,6 +295,91 @@ impl AppView {
                             ),
                     ),
             )
+    }
+
+    fn protocol_fields(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Div> {
+        let p = theme::current(cx);
+        match form.protocol {
+            Protocol::Ssh | Protocol::Sftp => {
+                let mut rows = vec![
+                    field(p, "服务器名称", &form.name, false).flex_none(),
+                    field(p, "服务器地址", &form.addr, false).flex_none(),
+                    row()
+                        .flex_none()
+                        .gap(px(18.))
+                        .child(field(p, "端口", &form.port, false))
+                        .child(choice(p, "所属分组", &form.group)),
+                    field(p, "用户名", &form.user, false).flex_none(),
+                ];
+                rows.extend(self.secret_fields(form, cx));
+                rows
+            }
+            Protocol::Telnet => vec![
+                field(p, "设备名称", &form.name, false).flex_none(),
+                field(p, "服务器地址", &form.addr, false).flex_none(),
+                row()
+                    .flex_none()
+                    .gap(px(18.))
+                    .child(field(p, "端口", &form.port, false))
+                    .child(choice(p, "所属分组", &form.group)),
+                row()
+                    .flex_none()
+                    .items_start()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .bg(rgb(p.warn_soft))
+                    .child(icon("triangle-alert", 16., p.warn_text).mt(px(1.)))
+                    .child(text(copy::TELNET_WARN, 12., p.warn_text).flex_1().min_w_0()),
+            ],
+            Protocol::Serial => vec![
+                field(p, "设备名称", &form.name, false).flex_none(),
+                col()
+                    .flex_none()
+                    .gap(px(6.))
+                    .child(text("本机串口设备", 12.5, p.text))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                div().flex_1().min_w_0().h(px(36.)).child(
+                                    Select::new(&form.serial_port_select)
+                                        .placeholder("选择检测到的串口设备…")
+                                        .h(px(36.))
+                                        .text_size(px(13.)),
+                                ),
+                            )
+                            .child(
+                                button("refresh-serial", "刷新")
+                                    .icon("refresh-cw")
+                                    .height(36.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_serial_ports(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
+                    ),
+                field(p, "串口路径 / 端口名", &form.serial_device, false).flex_none(),
+                row()
+                    .flex_none()
+                    .gap(px(18.))
+                    .child(choice(p, "波特率", &form.serial_baud))
+                    .child(choice(p, "所属分组", &form.group)),
+                row()
+                    .flex_none()
+                    .items_start()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .bg(rgb(p.tile))
+                    .border_1()
+                    .border_color(rgb(p.tile_line))
+                    .child(icon("cable", 16., p.primary).mt(px(1.)))
+                    .child(text(copy::SERIAL_HINT, 12., p.text_2).flex_1().min_w_0()),
+            ],
+        }
     }
 
     /// 密码，或者密钥文件和它的口令；下面跟着“记住”。
@@ -366,71 +446,101 @@ impl AppView {
                     })),
             )
             .when(form.advanced, |this| {
+                let is_serial = form.protocol == Protocol::Serial;
+                let is_ssh_like = matches!(form.protocol, Protocol::Ssh | Protocol::Sftp);
                 let picked_proxy = form.selected_proxy_id(cx);
                 let danger_hover = p.danger_soft;
-                this.child(
-                    row()
-                        .gap(px(18.))
-                        .child(choice(p, "认证方式", &form.auth))
-                        .child(div().flex_1()),
-                )
-                .child(
-                    col()
-                        .gap(px(6.))
-                        .child(text("代理", 12.5, p.text))
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .child(
-                                    div().flex_1().min_w_0().h(px(36.)).child(
-                                        Select::new(&form.proxy).h(px(36.)).text_size(px(13.)),
-                                    ),
-                                )
-                                .when_some(picked_proxy, |this, pid| {
-                                    let edit_proxy = self.hosts.proxy(pid).cloned();
-                                    this.when_some(edit_proxy, |this, proxy| {
-                                        this.child(
-                                            clickable(p, icon_button(p, "edit-proxy", "pencil", 15.))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.open_proxy_form(
-                                                        Some(proxy.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })),
+                let test_label = if is_serial { "测试串口" } else { "测试连接" };
+                this.when(is_ssh_like, |this| {
+                    this.child(
+                        row()
+                            .gap(px(18.))
+                            .child(choice(p, "认证方式", &form.auth))
+                            .child(div().flex_1()),
+                    )
+                })
+                .when(!is_serial, |this| {
+                    this.child(
+                        col()
+                            .gap(px(6.))
+                            .child(text("代理", 12.5, p.text))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().flex_1().min_w_0().h(px(36.)).child(
+                                            Select::new(&form.proxy)
+                                                .h(px(36.))
+                                                .text_size(px(13.)),
+                                        ),
+                                    )
+                                    .when_some(picked_proxy, |this, pid| {
+                                        let edit_proxy = self.hosts.proxy(pid).cloned();
+                                        this.when_some(edit_proxy, |this, proxy| {
+                                            this.child(
+                                                clickable(
+                                                    p,
+                                                    icon_button(p, "edit-proxy", "pencil", 15.),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_proxy_form(
+                                                            Some(proxy.clone()),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            row()
+                                                .id("del-proxy")
+                                                .flex_none()
+                                                .justify_center()
+                                                .size(px(28.))
+                                                .rounded(px(7.))
+                                                .cursor_pointer()
+                                                .hover(move |style| style.bg(rgb(danger_hover)))
+                                                .child(icon("trash", 15., p.danger))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.ask_delete_proxy(pid, window, cx)
+                                                    },
+                                                )),
                                         )
                                     })
                                     .child(
-                                        row()
-                                            .id("del-proxy")
-                                            .flex_none()
-                                            .justify_center()
-                                            .size(px(28.))
-                                            .rounded(px(7.))
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(rgb(danger_hover)))
-                                            .child(icon("trash", 15., p.danger))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.ask_delete_proxy(pid, window, cx)
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    button("add-proxy", "添加代理")
-                                        .icon("plus")
-                                        .height(36.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_proxy_form(None, window, cx)
-                                        }))
-                                        .build(p),
-                                ),
-                        ),
-                )
+                                        button("add-proxy", "添加代理")
+                                            .icon("plus")
+                                            .height(36.)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_proxy_form(None, window, cx)
+                                            }))
+                                            .build(p),
+                                    ),
+                            ),
+                    )
+                })
+                .when(is_serial, |this| {
+                    this.child(
+                        row()
+                            .gap(px(18.))
+                            .child(choice(p, "数据位", &form.serial_data_bits))
+                            .child(choice(p, "校验位", &form.serial_parity)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(18.))
+                            .child(choice(p, "停止位", &form.serial_stop_bits))
+                            .child(choice(p, "流控", &form.serial_flow)),
+                    )
+                })
                 .child(
                     row()
                         .gap(px(12.))
                         .child(
-                            button("test", "测试连接")
+                            button("test", test_label)
                                 .icon("refresh-cw")
                                 .height(34.)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -498,12 +608,17 @@ impl AppView {
                 } else {
                     copy::DELETE_HOST.into()
                 };
-                (
-                    "trash",
-                    format!("删除「{}」？", host.name),
-                    note,
-                    format!("{}@{}:{}", host.user, host.addr, host.port),
-                )
+                let about = match host.protocol {
+                    Protocol::Telnet => format!("Telnet · {}:{}", host.addr, host.port),
+                    Protocol::Serial => {
+                        let cfg = host.serial.clone().unwrap_or_default();
+                        format!("串口 · {} · {}", host.addr, cfg.summary())
+                    }
+                    Protocol::Ssh | Protocol::Sftp => {
+                        format!("{}@{}:{}", host.user, host.addr, host.port)
+                    }
+                };
+                ("trash", format!("删除「{}」？", host.name), note, about)
             }
             Doomed::Group(name) => {
                 let inside = self.hosts.hosts().iter().filter(|host| host.group == *name);

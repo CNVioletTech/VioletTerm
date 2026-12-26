@@ -406,6 +406,12 @@ impl AppView {
                 SessionKind::Ssh(host) if host.protocol == Protocol::Sftp => {
                     "SFTP 文件会话（无终端）".to_string()
                 }
+                SessionKind::Ssh(host) if host.protocol == Protocol::Telnet => {
+                    "Telnet 终端会话（网络设备 / 远程终端）".to_string()
+                }
+                SessionKind::Ssh(host) if host.protocol == Protocol::Serial => {
+                    "串口 Console 会话（交换机 / 嵌入式设备）".to_string()
+                }
                 SessionKind::Ssh(_) => "SSH 远程服务器（Linux / Unix 终端）".to_string(),
             };
             let selected_terminal = if !session.is_sftp() {

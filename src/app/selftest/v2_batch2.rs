@@ -692,6 +692,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host, password: &s
                     protocol: Protocol::Sftp,
                     proxy_id: Some(proxy.id),
                     auth: Auth::Password,
+                    serial: None,
                     remember: true,
                     last: None,
                 };

@@ -66,6 +66,8 @@ pub enum Event {
     ConfirmKey(PendingKey),
     /// 登录好了。传文件和终端用同一条连接。
     Connected(Arc<Link>),
+    /// Telnet 或串口等直连终端已就绪（无 SSH Link，不提供 SFTP/监控）。
+    StreamConnected,
     /// 本地终端已启动，带上实际使用的 Shell 名字（如 zsh、PowerShell）。
     LocalStarted(String),
     /// 终端内容变了，该重画了。
@@ -85,6 +87,8 @@ pub enum Failure {
     NoSftp,
     /// 本地终端打不开。
     Local(String),
+    /// 串口设备打不开或配置失败。
+    Serial(String),
     /// 密码不对。
     Auth,
     /// 服务器不认这把密钥。

@@ -158,6 +158,27 @@ impl Session {
         self.host().is_some_and(|h| h.protocol == Protocol::Sftp)
     }
 
+    fn is_telnet(&self) -> bool {
+        self.host().is_some_and(|h| h.protocol == Protocol::Telnet)
+    }
+
+    fn is_serial(&self) -> bool {
+        self.host().is_some_and(|h| h.protocol == Protocol::Serial)
+    }
+
+    fn supports_files(&self) -> bool {
+        self.host()
+            .is_some_and(|h| matches!(h.protocol, Protocol::Ssh | Protocol::Sftp))
+    }
+
+    fn supports_monitor(&self) -> bool {
+        self.host().is_some_and(|h| h.protocol == Protocol::Ssh)
+    }
+
+    fn supports_forwards(&self) -> bool {
+        self.host().is_some_and(|h| h.protocol == Protocol::Ssh)
+    }
+
     fn host(&self) -> Option<&Host> {
         match &self.kind {
             SessionKind::Ssh(host) => Some(host),
@@ -176,6 +197,13 @@ impl Session {
         match &self.kind {
             SessionKind::Ssh(host) if host.protocol == Protocol::Sftp => {
                 format!("SFTP · {}@{}:{}", host.user, host.addr, host.port)
+            }
+            SessionKind::Ssh(host) if host.protocol == Protocol::Telnet => {
+                format!("Telnet · {}:{}", host.addr, host.port)
+            }
+            SessionKind::Ssh(host) if host.protocol == Protocol::Serial => {
+                let cfg = host.serial.clone().unwrap_or_default();
+                format!("串口 · {} · {}", host.addr, cfg.summary())
             }
             SessionKind::Ssh(host) => format!("{}@{}:{}", host.user, host.addr, host.port),
             SessionKind::Local { shell } if shell.is_empty() => "localhost".into(),
@@ -430,7 +458,10 @@ impl AppView {
         let Some(session) = self.session_mut(id) else {
             return;
         };
-        if session.is_local() && tab != Tab::Terminal {
+        if tab == Tab::Files && !session.supports_files() {
+            return;
+        }
+        if tab == Tab::Monitor && !session.supports_monitor() {
             return;
         }
         if session.is_sftp() && tab != Tab::Files {
@@ -453,9 +484,9 @@ impl AppView {
         self.show(Some(id), window, cx);
     }
 
-    /// 首页的“文件管理”：去最近打开的那个连着的 SSH 会话。
+    /// 首页的“文件管理”：去最近打开的那个连着的 SSH / SFTP 会话。
     fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on = |s: &&Session| !s.is_local() && matches!(s.status, Status::Connected);
+        let on = |s: &&Session| s.supports_files() && matches!(s.status, Status::Connected);
         match self.sessions.iter().rfind(on).map(|s| s.id) {
             Some(id) => self.switch(id, Tab::Files, window, cx),
             None => self.warn(crate::copy::FILES_NEED_HOST, window, cx),

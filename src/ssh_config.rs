@@ -39,6 +39,7 @@ impl ParsedHost {
             protocol: Protocol::Ssh,
             proxy_id: None,
             auth: self.auth,
+            serial: None,
             remember: true,
             last: None,
         }
@@ -543,6 +544,7 @@ mod tests {
             protocol: Protocol::Ssh,
             proxy_id: None,
             auth: Auth::Password,
+            serial: None,
             remember: true,
             last: None,
         }];

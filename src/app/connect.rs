@@ -98,6 +98,7 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
         Failure::Proxy(why) => ("代理连接失败", why.clone()),
         Failure::NoSftp => ("不支持 SFTP", copy::NO_SFTP.into()),
         Failure::Local(why) => ("本地终端打不开", why.clone()),
+        Failure::Serial(why) => ("串口打不开", why.clone()),
         Failure::Lost(why) => ("连接断开了", why.clone()),
         Failure::KeyChanged { saved, got } => (
             copy::KEY_CHANGED_TITLE,
@@ -107,8 +108,33 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
 }
 
 impl AppView {
-    /// 连一台保存过的主机：有记住的密码就直接连，没有就问。
+    /// 连一台保存过的主机：有记住的密码就直接连，没有就问；Telnet 与串口不需要先输 SSH 密码。
     pub(super) fn start(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        if host.protocol == Protocol::Serial {
+            // 串口设备独占，若已有活着的会话占着同一串口，直接切过去而不是重复打开。
+            let norm = crate::serial::validate_device_path(&host.addr).ok();
+            if let Some(existing_id) = self.sessions.iter().rev().find_map(|s| {
+                let h = s.host()?;
+                let active = matches!(s.status, Status::Connecting | Status::Connected);
+                if active && h.protocol == Protocol::Serial {
+                    let same = match (&norm, crate::serial::validate_device_path(&h.addr).ok()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+                        _ => h.addr.eq_ignore_ascii_case(&host.addr),
+                    };
+                    return same.then_some(s.id);
+                }
+                None
+            }) {
+                self.show(Some(existing_id), window, cx);
+                return;
+            }
+            self.connect(host, Login::Password(String::new()), None, window, cx);
+            return;
+        }
+        if host.protocol == Protocol::Telnet {
+            self.connect(host, Login::Password(String::new()), None, window, cx);
+            return;
+        }
         if !host.remember {
             return self.start_without_saved(host, window, cx);
         }
@@ -153,13 +179,14 @@ impl AppView {
             self.open_local(window, cx);
             return;
         }
-        let ask = matches!(
+        let was_auth_fail = matches!(
             session.status,
             Status::Failed(Failure::Auth | Failure::Passphrase { .. })
         );
         // 会话开着的时候主机可能改过，以保存的为准。
         let host = session.host().expect("非本地会话必有主机");
         let host = self.hosts.get(host.id).unwrap_or(host).clone();
+        let ask = was_auth_fail && matches!(host.protocol, Protocol::Ssh | Protocol::Sftp);
         if ask {
             self.ask_secret(host, window, cx);
         } else {
@@ -307,21 +334,31 @@ impl AppView {
             keep
         });
         let is_sftp = host.protocol == Protocol::Sftp;
-        let (files, tab) = before.unwrap_or_else(|| {
-            let name = host.name.clone().into();
-            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
-            let left = self.leftovers.entry(server).or_default().clone();
-            let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
-            (cx.new(|cx| Files::new(name, left, window, cx)), initial)
+        let is_telnet = host.protocol == Protocol::Telnet;
+        let is_serial = host.protocol == Protocol::Serial;
+        let is_ssh_like = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp);
+        let (files, tab) = if is_ssh_like {
+            let (f, t) = before.unwrap_or_else(|| {
+                let name = host.name.clone().into();
+                let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+                let left = self.leftovers.entry(server).or_default().clone();
+                let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
+                (cx.new(|cx| Files::new(name, left, window, cx)), initial)
+            });
+            let t = if is_sftp { Tab::Files } else { t };
+            f.update(cx, |files, _| files.title = host.name.clone().into());
+            (Some(f), t)
+        } else {
+            (None, Tab::Terminal)
+        };
+        let _wishes = files.as_ref().map(|files| {
+            // 有同名文件要问时，弹窗画在整个窗口上。
+            cx.observe(files, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(files, window, |this, files, wish, window, cx| {
+                this.grant(files, wish, window, cx)
+            })
         });
-        let tab = if is_sftp { Tab::Files } else { tab };
-        files.update(cx, |files, _| files.title = host.name.clone().into());
-        let _wishes = cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
-            this.grant(files, wish, window, cx)
-        });
-        // 有同名文件要问时，弹窗画在整个窗口上。
-        cx.observe(&files, |_, _, cx| cx.notify()).detach();
-        let monitor = (!is_sftp).then(|| {
+        let monitor = (host.protocol == Protocol::Ssh).then(|| {
             let monitor = cx.new(|_| Monitor::new());
             // 读不到时的说明画在会话页上。
             cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
@@ -341,30 +378,50 @@ impl AppView {
             }
         });
 
-        let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
+        let proxy_cfg = (!is_serial)
+            .then(|| host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned()))
+            .flatten();
         let known = self.known.clone();
         let connect_host = host.clone();
         let screen = view.downgrade();
         let redraw = shared.clone();
         let _events = cx.spawn_in(window, async move |this, cx| {
-            let proxy = match cx
-                .background_executor()
-                .spawn(async move { resolve_proxy_target(proxy_cfg) })
-                .await
-            {
-                Ok(proxy) => proxy,
-                Err(why) => {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.on_event(id, Event::Failed(why), window, cx);
-                    });
-                    return;
-                }
-            };
-            let tgt = target(&connect_host, proxy);
-            if is_sftp {
-                ssh::connect_sftp(tgt, login, known, commands_rx, events);
+            if is_serial {
+                let cfg = connect_host.serial.clone().unwrap_or_default();
+                crate::serial::connect(connect_host.addr.clone(), cfg, shared, commands_rx, events);
             } else {
-                ssh::connect(tgt, login, known, shared, commands_rx, events);
+                let proxy = match cx
+                    .background_executor()
+                    .spawn(async move { resolve_proxy_target(proxy_cfg) })
+                    .await
+                {
+                    Ok(proxy) => proxy,
+                    Err(why) => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.on_event(id, Event::Failed(why), window, cx);
+                        });
+                        return;
+                    }
+                };
+                if is_telnet {
+                    crate::telnet::connect(
+                        crate::telnet::TelnetTarget {
+                            addr: connect_host.addr.clone(),
+                            port: connect_host.port,
+                            proxy,
+                        },
+                        shared,
+                        commands_rx,
+                        events,
+                    );
+                } else {
+                    let tgt = target(&connect_host, proxy);
+                    if is_sftp {
+                        ssh::connect_sftp(tgt, login, known, commands_rx, events);
+                    } else {
+                        ssh::connect(tgt, login, known, shared, commands_rx, events);
+                    }
+                }
             }
             while let Some(event) = events_rx.next().await {
                 if matches!(event, Event::Wakeup) {
@@ -397,11 +454,11 @@ impl AppView {
             view,
             find: None,
             tab,
-            files: Some(files),
+            files,
             monitor,
             ai: AiPane::new(include_ctx),
             _view_sel,
-            _wishes: Some(_wishes),
+            _wishes,
             _events,
         });
         self.show(Some(id), window, cx);
@@ -418,6 +475,19 @@ impl AppView {
                 session.status = Status::Connected;
                 if let SessionKind::Local { shell: slot } = &mut session.kind {
                     *slot = shell;
+                }
+                if front {
+                    self.show(Some(id), window, cx);
+                }
+            }
+            Event::StreamConnected => {
+                session.status = Status::Connected;
+                let host_id = session.host().map(|h| h.id);
+                if let Some(hid) = host_id
+                    && self.broken.is_none()
+                {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    let _ = self.hosts.touch(hid, now.map_or(0, |now| now.as_secs()));
                 }
                 if front {
                     self.show(Some(id), window, cx);
