@@ -148,6 +148,26 @@ impl HostStore {
         })
     }
 
+    /// 批量新增主机（导入配置用），只原子写盘一次。
+    pub fn put_many(&mut self, hosts: Vec<Host>) -> Result<Vec<Host>> {
+        if hosts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(|saved| {
+            let mut added = Vec::with_capacity(hosts.len());
+            for mut host in hosts {
+                if host.group != DEFAULT_GROUP && !saved.groups.contains(&host.group) {
+                    saved.groups.push(host.group.clone());
+                }
+                saved.next_id += 1;
+                host.id = saved.next_id;
+                saved.hosts.push(host.clone());
+                added.push(host);
+            }
+            added
+        })
+    }
+
     /// 照着一台再加一台，紧挨着放在它下面。没有这台就什么都不做。
     pub fn duplicate(&mut self, id: u64) -> Result<Option<Host>> {
         let Some(at) = self.saved.hosts.iter().position(|host| host.id == id) else {
@@ -556,6 +576,15 @@ mod tests {
         store.remove(b.id).unwrap();
         let c = store.put(host("丙", DEFAULT_GROUP)).unwrap();
         assert!(c.id > b.id);
+
+        // 批量导入一次写盘并自动创建分组。
+        let added = store
+            .put_many(vec![host("批一", "导入组"), host("批二", "导入组")])
+            .unwrap();
+        assert_eq!(added.len(), 2);
+        assert!(added[1].id > added[0].id);
+        let reopened = HostStore::open(&dir).unwrap();
+        assert!(reopened.groups().iter().any(|(g, n)| g == "导入组" && *n == 2));
         fs::remove_dir_all(dir).unwrap();
     }
 

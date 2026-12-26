@@ -56,6 +56,8 @@ impl AppView {
             Dialog::Form(form) => self.form_dialog(form, cx),
             Dialog::Secret(ask) => self.secret_dialog(ask, cx),
             Dialog::Group(ask) => self.group_dialog(ask, cx),
+            Dialog::ManageGroups(mg) => self.manage_groups_dialog(mg, cx),
+            Dialog::Import(state) => self.import_dialog(state, cx),
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
@@ -77,7 +79,7 @@ impl AppView {
                 .absolute()
                 .inset_0()
                 .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
-                    this.close_dialog(window, cx)
+                    this.escape_dialog(window, cx)
                 }))
                 .child(overlay(p, content))
                 .children(checking)
@@ -430,7 +432,7 @@ impl AppView {
     /// 可能刚好都结束了，也许传完了，也许没传成，所以标题不说“传完了”。
     fn busy_tab_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
-        let left = self.session(id).map_or(0, |session| session.files.read(cx).unfinished());
+        let left = self.session(id).map_or(0, |session| session.unfinished(cx));
         let head = match left {
             0 => copy::CLOSE_OVER_TITLE.to_string(),
             left => copy::CLOSE_BUSY_TITLE.replace("{n}", &left.to_string()),

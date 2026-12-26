@@ -23,7 +23,7 @@ pub async fn check(
     let id = match app.update(cx, |app, _| {
         app.sessions
             .iter()
-            .rfind(|s| matches!(s.status, Status::Connected))
+            .rfind(|s| !s.is_local() && matches!(s.status, Status::Connected))
             .map(|s| s.id)
     })? {
         Some(id) => id,

@@ -113,7 +113,7 @@ impl Desk {
     pub async fn open(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<Self> {
         let room = store::data_dir().join("files");
         fs::create_dir_all(&room)?;
-        let files = app.update(cx, |app, _| app.session(id).unwrap().files.clone())?;
+        let files = app.update(cx, |app, _| app.session(id).unwrap().files.clone().unwrap())?;
         // 不看这台电脑上真正的家目录。
         let at = local(&room);
         files.update(cx, |files, _| files.panes[Side::Local as usize].at = at);
@@ -602,7 +602,7 @@ pub async fn check(app: &App_, cx: &mut Cx, id: usize, host: &Host, password: &s
     connected(app, cx, again).await?;
     let (files, tab) = app.update(cx, |app, _| {
         let session = app.session(again).unwrap();
-        (session.files.clone(), session.tab)
+        (session.files.clone().unwrap(), session.tab)
     })?;
     anyhow::ensure!(files == desk.files && tab == Tab::Files, "重连以后没有接着用原来的文件管理");
     let desk = Desk { id: again, ..desk };

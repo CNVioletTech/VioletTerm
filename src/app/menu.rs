@@ -319,9 +319,13 @@ impl AppView {
             (Ok(()), Doomed::Shortcut(_)) => {}
             (Ok(()), Doomed::Host(host)) => {
                 // 主机没了，正在连的那次就算成功也不再存密码。
-                for session in self.sessions.iter_mut().filter(|s| s.host.id == host.id) {
-                    session.host.remember = false;
-                    session.keep = None;
+                for session in self.sessions.iter_mut() {
+                    if let SessionKind::Ssh(h) = &mut session.kind
+                        && h.id == host.id
+                    {
+                        h.remember = false;
+                        session.keep = None;
+                    }
                 }
                 if host.remember {
                     self.forget(Slot::of(&host), window, cx);

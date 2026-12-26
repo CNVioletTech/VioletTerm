@@ -49,6 +49,7 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
         Failure::NotAKey => ("密钥文件不能用", copy::NOT_A_KEY.into()),
         Failure::KeyDeclined => ("已取消连接", "你没有确认这台服务器的指纹。".into()),
         Failure::Connect(why) => ("连接失败", format!("{}\n{why}", copy::CONNECT_FAILED)),
+        Failure::Local(why) => ("本地终端打不开", why.clone()),
         Failure::Lost(why) => ("连接断开了", why.clone()),
         Failure::KeyChanged { saved, got } => (
             copy::KEY_CHANGED_TITLE,
@@ -75,8 +76,9 @@ impl AppView {
                         let login = login(&host, secret);
                         this.connect(host, login, None, window, cx);
                     }
-                    // 读不出来就当没存过，再问一次。
-                    Ok(None) | Err(_) => this.start_without_saved(host, window, cx),
+                    // 读不出来就当没存过，再问一次（如果中途开了别的弹窗，不顶掉）。
+                    Ok(None) | Err(_) if !this.has_modal() => this.start_without_saved(host, window, cx),
+                    Ok(None) | Err(_) => {}
                 }
             });
         }));
@@ -93,22 +95,79 @@ impl AppView {
         }
     }
 
-    /// “重新连接”：上次就是密码或口令不对的，别拿存着的再试一遍，直接问。
+    /// “重新连接” / “重新打开”：本地终端原地重开一个；SSH 上次密码不对就直接问。
     pub(super) fn retry(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(id) else {
             return;
         };
+        if session.is_local() {
+            self.close_session(id, window, cx);
+            self.open_local(window, cx);
+            return;
+        }
         let ask = matches!(
             session.status,
             Status::Failed(Failure::Auth | Failure::Passphrase { .. })
         );
         // 会话开着的时候主机可能改过，以保存的为准。
-        let host = self.hosts.get(session.host.id).unwrap_or(&session.host).clone();
+        let host = session.host().expect("非本地会话必有主机");
+        let host = self.hosts.get(host.id).unwrap_or(host).clone();
         if ask {
             self.ask_secret(host, window, cx);
         } else {
             self.start(host, window, cx);
         }
+    }
+
+    /// 打开一个本机终端标签。
+    pub(super) fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, mut events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events_rx.next().await {
+                if matches!(event, Event::Wakeup) {
+                    redraw.woken();
+                    if screen.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                    continue;
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.on_event(id, event, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        crate::pty::spawn(shared, commands_rx, events);
+        self.sessions.push(Session {
+            id,
+            kind: SessionKind::Local { shell: String::new() },
+            status: Status::Connecting,
+            pending_key: None,
+            keep: None,
+            commands,
+            view,
+            find: None,
+            tab: Tab::Terminal,
+            files: None,
+            monitor: None,
+            _wishes: None,
+            _events,
+        });
+        self.show(Some(id), window, cx);
     }
 
     pub(super) fn ask_secret(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
@@ -174,13 +233,18 @@ impl AppView {
         // 文件管理接着用原来的：开着的文件夹、没传完的都还在，点一下就能重传。
         let mut before: Option<(Entity<Files>, Tab)> = None;
         self.sessions.retain(|s| {
+            let Some(old) = s.host() else {
+                return true;
+            };
             let keep =
-                s.host.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
+                old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
             if !keep {
                 // 改过地址或用户名的就是另一台了，不能把没传完的接着往那边传。
-                let was = (&s.host.addr, s.host.port, &s.host.user);
-                if was == (&host.addr, host.port, &host.user) {
-                    before = Some((s.files.clone(), s.tab));
+                let was = (&old.addr, old.port, &old.user);
+                if was == (&host.addr, host.port, &host.user)
+                    && let Some(files) = s.files.clone()
+                {
+                    before = Some((files, s.tab));
                 }
             }
             keep
@@ -234,7 +298,7 @@ impl AppView {
         ssh::connect(target(&host), login, self.known.clone(), shared, commands_rx, events);
         self.sessions.push(Session {
             id,
-            host,
+            kind: SessionKind::Ssh(host),
             status: Status::Connecting,
             pending_key: None,
             keep,
@@ -242,9 +306,9 @@ impl AppView {
             view,
             find: None,
             tab,
-            files,
-            monitor,
-            _wishes,
+            files: Some(files),
+            monitor: Some(monitor),
+            _wishes: Some(_wishes),
             _events,
         });
         self.show(Some(id), window, cx);
@@ -257,32 +321,48 @@ impl AppView {
         };
         match event {
             Event::ConfirmKey(pending) => session.pending_key = Some(pending),
+            Event::LocalStarted(shell) => {
+                session.status = Status::Connected;
+                if let SessionKind::Local { shell: slot } = &mut session.kind {
+                    *slot = shell;
+                }
+                if front {
+                    self.show(Some(id), window, cx);
+                }
+            }
             Event::Connected(link) => {
                 session.status = Status::Connected;
-                let (files, tab) = (session.files.clone(), session.tab);
+                let tab = session.tab;
+                let files = session.files.clone();
                 let monitor = session.monitor.clone();
-                let slot = Slot::of(&session.host);
-                let host = session.host.id;
-                if let Some(secret) = session.keep.take() {
-                    self.keep(slot, secret, window, cx);
-                }
-                if self.broken.is_none() {
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                    // “最近连接”没记上不值得打断用户。
-                    let _ = self.hosts.touch(host, now.map_or(0, |now| now.as_secs()));
-                }
-                monitor.update(cx, |monitor, cx| {
-                    monitor.connected(link.clone());
-                    if tab == Tab::Monitor {
-                        monitor.shown(cx);
+                let ssh_host = session.host().cloned();
+                if let Some(ref host) = ssh_host {
+                    let slot = Slot::of(host);
+                    if let Some(secret) = session.keep.take() {
+                        self.keep(slot, secret, window, cx);
                     }
-                });
-                files.update(cx, |files, cx| {
-                    files.connected(link, cx);
-                    if tab == Tab::Files {
-                        files.shown(window, cx);
+                    if self.broken.is_none() {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                        // “最近连接”没记上不值得打断用户。
+                        let _ = self.hosts.touch(host.id, now.map_or(0, |now| now.as_secs()));
                     }
-                });
+                }
+                if let Some(monitor) = monitor {
+                    monitor.update(cx, |monitor, cx| {
+                        monitor.connected(link.clone());
+                        if tab == Tab::Monitor {
+                            monitor.shown(cx);
+                        }
+                    });
+                }
+                if let Some(files) = files {
+                    files.update(cx, |files, cx| {
+                        files.connected(link, cx);
+                        if tab == Tab::Files {
+                            files.shown(window, cx);
+                        }
+                    });
+                }
                 if front {
                     self.show(Some(id), window, cx);
                 }
@@ -293,12 +373,12 @@ impl AppView {
             }
             Event::Failed(why) => {
                 let ask = front && matches!(why, Failure::Passphrase { .. });
-                let host = session.host.clone();
+                let host = session.host().cloned();
                 session.pending_key = None;
                 session.keep = None;
                 session.status = Status::Failed(why);
                 session.let_go(cx);
-                if ask {
+                if ask && let Some(host) = host {
                     self.ask_secret(host, window, cx);
                 }
             }

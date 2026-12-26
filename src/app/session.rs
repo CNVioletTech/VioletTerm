@@ -3,7 +3,14 @@
 use super::*;
 use crate::{copy, monitor::Trouble, theme};
 use gpui::{AnyElement, Div, FontWeight, Stateful};
+use gpui_component::tooltip::Tooltip;
 use home::soon;
+
+fn disabled_tab(this: Stateful<Div>, note: &'static str) -> Stateful<Div> {
+    this.cursor_not_allowed()
+        .opacity(0.45)
+        .tooltip(move |window, cx| Tooltip::new(note).build(window, cx))
+}
 
 impl AppView {
     pub(super) fn session_page(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
@@ -24,6 +31,7 @@ impl AppView {
                 .child(icon(name, 16., tone))
                 .child(text(label, 13., tone))
         };
+        let local = session.is_local();
         let tools = row()
             .h(px(48.))
             .flex_none()
@@ -34,12 +42,22 @@ impl AppView {
             .child(clickable(p, tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
                 cx.listener(move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx)),
             ))
-            .child(clickable(p, tab("t-files", "folder", "文件管理", session.tab == Tab::Files)).on_click(
-                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Files, window, cx)),
-            ))
-            .child(clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor)).on_click(
-                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Monitor, window, cx)),
-            ))
+            .child(if local {
+                disabled_tab(tab("t-files", "folder", "文件管理", false), copy::LOCAL_NO_FILES)
+            } else {
+                clickable(p, tab("t-files", "folder", "文件管理", session.tab == Tab::Files))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch(id, Tab::Files, window, cx)
+                    }))
+            })
+            .child(if local {
+                disabled_tab(tab("t-monitor", "activity", "监控", false), copy::LOCAL_NO_MONITOR)
+            } else {
+                clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch(id, Tab::Monitor, window, cx)
+                    }))
+            })
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
             .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
@@ -52,12 +70,12 @@ impl AppView {
             )));
 
         let (state, tone, back) = match &session.status {
-            Status::Connected => ("已连接", p.ok_text, p.ok_soft),
-            Status::Connecting => ("正在连接", p.warn_text, p.warn_soft),
-            Status::Closed => ("已断开", p.text_3, p.badge),
-            Status::Failed(_) => ("没连上", p.danger_text, p.danger_soft),
+            Status::Connected => (if local { "运行中" } else { "已连接" }, p.ok_text, p.ok_soft),
+            Status::Connecting => (if local { "正在打开" } else { "正在连接" }, p.warn_text, p.warn_soft),
+            Status::Closed => (if local { "已结束" } else { "已断开" }, p.text_3, p.badge),
+            Status::Failed(_) => (if local { "打不开" } else { "没连上" }, p.danger_text, p.danger_soft),
         };
-        let host = &session.host;
+        let subtitle = session.subtitle();
         let size = view.read(cx).size();
         let small = |content: String| text(content, 11.5, p.text_3);
         let status = row()
@@ -76,7 +94,7 @@ impl AppView {
                     .bg(rgb(back))
                     .child(text(state, 11., tone)),
             )
-            .child(small(format!("{}@{}:{}", host.user, host.addr, host.port)).flex_1())
+            .child(small(subtitle).flex_1())
             .when(in_terminal, |this| {
                 this.child(small(format!("{} × {}", size.cols, size.rows)))
                     .child(small("UTF-8".into()))
@@ -91,10 +109,13 @@ impl AppView {
                 .pr(px(6.))
                 .child(view)
                 .children(self.find_bar(session, cx)),
-            Tab::Files => body.child(session.files.clone()),
-            Tab::Monitor => match session.monitor.read(cx).trouble() {
-                Some(why) => body.child(self.no_monitor(session, why, cx)),
-                None => body.child(session.monitor.clone()),
+            Tab::Files => body.children(session.files.clone()),
+            Tab::Monitor => match session.monitor.as_ref() {
+                Some(monitor) => match monitor.read(cx).trouble() {
+                    Some(why) => body.child(self.no_monitor(session, why, cx)),
+                    None => body.child(monitor.clone()),
+                },
+                None => body,
             },
         };
 
@@ -106,11 +127,12 @@ impl AppView {
             .child(body.children(self.notice(session, cx)))
             .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
             .child(status)
-            .children(session.pending_key.as_ref().map(|pending| {
-                let server = format!("{}:{}", session.host.addr, session.host.port);
-                self.key_dialog(server, pending, cx, move |this, trust, cx| {
+            .children(session.pending_key.as_ref().and_then(|pending| {
+                let host = session.host()?;
+                let server = format!("{}:{}", host.addr, host.port);
+                Some(self.key_dialog(server, pending, cx, move |this, trust, cx| {
                     this.answer_key(id, trust, cx)
-                })
+                }))
             }))
     }
 
@@ -127,7 +149,9 @@ impl AppView {
         ));
         let monitor = session.monitor.clone();
         let again = button("again", "重试").icon("refresh-cw").on_click(move |_, _, cx| {
-            monitor.update(cx, |monitor, cx| monitor.start(cx))
+            if let Some(monitor) = &monitor {
+                monitor.update(cx, |monitor, cx| monitor.start(cx));
+            }
         });
         col().size_full().items_center().justify_center().child(
             col()
@@ -182,7 +206,8 @@ impl AppView {
     fn notice(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = theme::current(cx);
         let id = session.id;
-        let retry = button("retry", "重新连接")
+        let local = session.is_local();
+        let retry = button("retry", if local { "重新打开" } else { "重新连接" })
             .icon("terminal")
             .primary()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -202,18 +227,27 @@ impl AppView {
                 .border_1()
                 .border_color(rgb(p.pop_line))
                 .shadow(shadow(p.shadow_menu, 3., 14.))
-                .child(icon("cable", 17., p.text_2))
+                .child(icon(if local { "square-terminal" } else { "cable" }, 17., p.text_2))
                 .child(text(content, 13., p.text).flex_1())
                 .child(retry)
                 .into_any_element()
         };
         let (title, detail, retry) = match &session.status {
             Status::Connected => return None,
-            Status::Closed => return Some(bottom("会话已经结束。".into(), retry)),
+            Status::Closed => {
+                return Some(bottom(
+                    if local { copy::LOCAL_ENDED } else { "会话已经结束。" }.into(),
+                    retry,
+                ));
+            }
             Status::Failed(Failure::Lost(why)) => {
                 return Some(bottom(format!("连接断开了：{why}"), retry));
             }
-            Status::Connecting => ("正在连接", session.host.addr.clone(), None),
+            Status::Connecting => (
+                if local { "正在打开本地终端" } else { "正在连接" },
+                session.host().map_or_else(|| "localhost".into(), |h| h.addr.clone()),
+                None,
+            ),
             Status::Failed(why) => {
                 let (title, detail) = connect::explain(why);
                 // 指纹变了：故意不给“仍然连接”的按钮。
@@ -235,7 +269,13 @@ impl AppView {
                         .items_center()
                         .gap(px(8.))
                         .child(icon(
-                            if danger { "triangle-alert" } else { "cable" },
+                            if danger {
+                                "triangle-alert"
+                            } else if local {
+                                "square-terminal"
+                            } else {
+                                "cable"
+                            },
                             34.,
                             if danger { p.danger } else { p.primary },
                         ))

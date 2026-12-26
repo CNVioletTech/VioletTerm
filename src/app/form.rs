@@ -63,7 +63,7 @@ pub(super) struct AskGroup {
 }
 
 impl AppView {
-    fn choice(
+    pub(super) fn choice(
         items: Vec<SharedString>,
         selected: usize,
         window: &mut Window,
@@ -135,6 +135,7 @@ impl AppView {
             })
             .collect();
         _events.push(cx.subscribe(&form.auth, |this, _, _: &SelectEvent<_>, cx| this.drop_test(cx)));
+        self.unlocking = None;
         form.name.update(cx, |input, cx| input.focus(window, cx));
         self.dialog = Some(Dialog::Form(Form { _events, ..form }));
         cx.notify();
@@ -311,7 +312,7 @@ impl AppView {
                                 // 原因可能有好几行，滚下去才看得全。
                                 form.scroll.scroll_to_bottom();
                             }
-                            Event::Closed | Event::Wakeup => {}
+                            Event::Closed | Event::Wakeup | Event::LocalStarted(_) => {}
                         }
                     })
                 });

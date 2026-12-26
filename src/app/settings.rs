@@ -28,6 +28,7 @@ impl AppView {
             return;
         }
         self.menu = None;
+        self.unlocking = None;
         let saved = self.settings.clone();
         let size = saved.font_size.map_or_else(FontSize::default, FontSize::clamped).0;
         let slider = cx.new(|_| {

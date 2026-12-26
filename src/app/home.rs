@@ -309,7 +309,15 @@ impl AppView {
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
                             .build(p),
                     )
-                    .child(soon(button("import", "导入配置").icon("upload").height(32.).build(p))),
+                    .child(
+                        button("import", "导入配置")
+                            .icon("upload")
+                            .height(32.)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_import(window, cx)
+                            }))
+                            .build(p),
+                    ),
             )
     }
 
@@ -390,7 +398,8 @@ impl AppView {
     /// 已经连着（或正在连）就切过去，不再多开一个。
     pub(super) fn visit(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
         let alive = |s: &&Session| {
-            s.host.id == host.id && matches!(s.status, Status::Connecting | Status::Connected)
+            s.host().is_some_and(|h| h.id == host.id)
+                && matches!(s.status, Status::Connecting | Status::Connected)
         };
         match self.sessions.iter().rfind(alive).map(|s| s.id) {
             Some(id) => self.show(Some(id), window, cx),
@@ -480,11 +489,14 @@ impl AppView {
                                     }))
                                     .build(p),
                             )
-                            .child(soon(
+                            .child(
                                 button("local", copy::BTN_LOCAL)
                                     .icon("square-terminal")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_local(window, cx)
+                                    }))
                                     .build(p),
-                            )),
+                            ),
                     )
                     .child(
                         row()
@@ -673,7 +685,12 @@ impl AppView {
         card(p)
             .flex_none()
             .h(px(128.))
-            .child(heading(title(p, "folder", "常用分组", p.primary), soon(more(p, "manage", "管理分组"))))
+            .child(heading(
+                title(p, "folder", "常用分组", p.primary),
+                clickable(p, more(p, "manage", "管理分组")).on_click(cx.listener(
+                    |this, _, window, cx| this.open_manage_groups(window, cx),
+                )),
+            ))
             .child(
                 row().px(px(14.)).gap(px(10.)).children(groups.collect::<Vec<_>>()).child(
                     clickable(p, tile(p, "tile-add"))

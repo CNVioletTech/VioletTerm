@@ -55,6 +55,8 @@ pub enum Event {
     ConfirmKey(PendingKey),
     /// 登录好了。传文件和终端用同一条连接。
     Connected(Arc<Link>),
+    /// 本地终端已启动，带上实际使用的 Shell 名字（如 zsh、PowerShell）。
+    LocalStarted(String),
     /// 终端内容变了，该重画了。
     Wakeup,
     Closed,
@@ -64,6 +66,8 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     Connect(String),
+    /// 本地终端打不开。
+    Local(String),
     /// 密码不对。
     Auth,
     /// 服务器不认这把密钥。

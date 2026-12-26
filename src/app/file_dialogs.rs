@@ -227,7 +227,7 @@ impl AppView {
         if session.tab != Tab::Files || self.has_modal() || self.menu.is_some() {
             return None;
         }
-        let files = &session.files;
+        let files = session.files.as_ref()?;
         let state = files.read(cx);
         let (asked, up) = state.asking_about()?;
         let (number, question) = (asked.number, &asked.question);

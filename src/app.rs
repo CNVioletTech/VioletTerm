@@ -9,7 +9,9 @@ mod file_dialogs;
 mod files;
 mod find;
 mod form;
+mod groups;
 mod home;
+mod import;
 mod menu;
 mod monitor;
 #[cfg(feature = "selftest")]
@@ -31,6 +33,8 @@ use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
 use find::FindBar;
 use form::{AskGroup, Form};
+use groups::ManageGroups;
+use import::ImportState;
 use futures::{StreamExt as _, channel::mpsc as ui_mpsc};
 use gpui::{
     App, ClickEvent, Context, DismissEvent, Entity, FocusHandle, Focusable as _, KeyBinding,
@@ -114,9 +118,15 @@ enum Tab {
     Monitor,
 }
 
+/// 会话是连远端 SSH 还是本机终端。
+pub(super) enum SessionKind {
+    Ssh(Host),
+    Local { shell: String },
+}
+
 struct Session {
     id: usize,
-    host: Host,
+    kind: SessionKind,
     status: Status,
     pending_key: Option<PendingKey>,
     /// 登录成功后要存进钥匙串的密码。
@@ -125,17 +135,51 @@ struct Session {
     view: Entity<TerminalView>,
     find: Option<FindBar>,
     tab: Tab,
-    files: Entity<Files>,
-    monitor: Entity<Monitor>,
-    _wishes: Subscription,
+    files: Option<Entity<Files>>,
+    monitor: Option<Entity<Monitor>>,
+    _wishes: Option<Subscription>,
     _events: Task<()>,
 }
 
 impl Session {
+    fn is_local(&self) -> bool {
+        matches!(self.kind, SessionKind::Local { .. })
+    }
+
+    fn host(&self) -> Option<&Host> {
+        match &self.kind {
+            SessionKind::Ssh(host) => Some(host),
+            SessionKind::Local { .. } => None,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match &self.kind {
+            SessionKind::Ssh(host) => &host.name,
+            SessionKind::Local { .. } => crate::copy::LOCAL_TITLE,
+        }
+    }
+
+    fn subtitle(&self) -> String {
+        match &self.kind {
+            SessionKind::Ssh(host) => format!("{}@{}:{}", host.user, host.addr, host.port),
+            SessionKind::Local { shell } if shell.is_empty() => "localhost".into(),
+            SessionKind::Local { shell } => format!("localhost · {shell}"),
+        }
+    }
+
+    fn unfinished(&self, cx: &App) -> usize {
+        self.files.as_ref().map_or(0, |files| files.read(cx).unfinished())
+    }
+
     /// 断开了：文件和监控都放手，连接才真的关掉。
     fn let_go(&self, cx: &mut App) {
-        self.files.update(cx, |files, cx| files.disconnected(cx));
-        self.monitor.update(cx, |monitor, _| monitor.disconnected());
+        if let Some(files) = &self.files {
+            files.update(cx, |files, cx| files.disconnected(cx));
+        }
+        if let Some(monitor) = &self.monitor {
+            monitor.update(cx, |monitor, _| monitor.disconnected());
+        }
     }
 }
 
@@ -149,6 +193,8 @@ enum Dialog {
     Form(Form),
     Secret(AskSecret),
     Group(AskGroup),
+    ManageGroups(ManageGroups),
+    Import(ImportState),
     Delete(Doomed),
     File(FileDialog),
     Shortcut(AskShortcut),
@@ -304,10 +350,7 @@ impl AppView {
     }
 
     fn unfinished_all(&self, cx: &App) -> usize {
-        self.sessions
-            .iter()
-            .map(|session| session.files.read(cx).unfinished())
-            .sum()
+        self.sessions.iter().map(|session| session.unfinished(cx)).sum()
     }
 
     fn session(&self, id: usize) -> Option<&Session> {
@@ -324,9 +367,9 @@ impl AppView {
     }
 
     fn is_online(&self, host: &Host) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.host.id == host.id && matches!(s.status, Status::Connected))
+        self.sessions.iter().any(|s| {
+            s.host().is_some_and(|h| h.id == host.id) && matches!(s.status, Status::Connected)
+        })
     }
 
     fn show(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -335,7 +378,10 @@ impl AppView {
             Some(session) => {
                 let to = match session.tab {
                     Tab::Terminal => session.view.focus_handle(cx),
-                    Tab::Files => session.files.read(cx).focus_handle(),
+                    Tab::Files => session
+                        .files
+                        .as_ref()
+                        .map_or_else(|| self.focus.clone(), |files| files.read(cx).focus_handle()),
                     // 监控页没有要打字的地方。
                     Tab::Monitor => self.focus.clone(),
                 };
@@ -351,18 +397,29 @@ impl AppView {
         let Some(session) = self.session_mut(id) else {
             return;
         };
+        if session.is_local() && tab != Tab::Terminal {
+            return;
+        }
         session.tab = tab;
         match tab {
             Tab::Terminal => {}
-            Tab::Files => session.files.clone().update(cx, |files, cx| files.shown(window, cx)),
-            Tab::Monitor => session.monitor.clone().update(cx, |monitor, cx| monitor.shown(cx)),
+            Tab::Files => {
+                if let Some(files) = session.files.clone() {
+                    files.update(cx, |files, cx| files.shown(window, cx));
+                }
+            }
+            Tab::Monitor => {
+                if let Some(monitor) = session.monitor.clone() {
+                    monitor.update(cx, |monitor, cx| monitor.shown(cx));
+                }
+            }
         }
         self.show(Some(id), window, cx);
     }
 
-    /// 首页的“文件管理”：去最近打开的那个连着的会话。
+    /// 首页的“文件管理”：去最近打开的那个连着的 SSH 会话。
     fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on = |s: &&Session| matches!(s.status, Status::Connected);
+        let on = |s: &&Session| !s.is_local() && matches!(s.status, Status::Connected);
         match self.sessions.iter().rfind(on).map(|s| s.id) {
             Some(id) => self.switch(id, Tab::Files, window, cx),
             None => self.warn(crate::copy::FILES_NEED_HOST, window, cx),
@@ -385,16 +442,25 @@ impl AppView {
         })
     }
 
-    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 偏好设置：取消要把实时预览过的主题和字号退回去。
-        if matches!(self.dialog, Some(Dialog::Settings(_))) {
-            self.revert_settings(window, cx);
+    /// 按 Esc 时先退弹窗里的子层（管理分组的原地改名/删除确认、测试连接的核对指纹），再关整个弹窗。
+    pub(super) fn escape_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::ManageGroups(mg)) = &self.dialog
+            && (mg.editing.is_some() || mg.confirming_delete.is_some())
+        {
+            return self.cancel_edit_group(window, cx);
         }
-        // 测试连接正停在核对指纹：先只关那一层，填好的表留着。
         if let Some(Dialog::Form(form)) = &self.dialog
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
         {
             return self.answer_test_key(false, cx);
+        }
+        self.close_dialog(window, cx);
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 偏好设置：取消要把实时预览过的主题和字号退回去。
+        if matches!(self.dialog, Some(Dialog::Settings(_))) {
+            self.revert_settings(window, cx);
         }
         self.dialog = None;
         self.show(self.active, window, cx);
@@ -431,7 +497,7 @@ impl AppView {
         let Some(session) = self.session(id) else {
             return;
         };
-        if session.files.read(cx).unfinished() == 0 {
+        if session.unfinished(cx) == 0 {
             return self.close_session(id, window, cx);
         }
         self.dialog = Some(Dialog::Close(id));
@@ -638,7 +704,7 @@ impl AppView {
                                                     Status::Failed(_) => p.danger,
                                                 },
                                             )))
-                                            .child(text(session.host.name.clone(), 13., tone(active)))
+                                            .child(text(session.title().to_string(), 13., tone(active)))
                                             .child(
                                                 row()
                                                     .id(("close-tab", id))

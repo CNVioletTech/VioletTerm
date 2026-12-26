@@ -23,7 +23,7 @@ fn switch(app: &App_, cx: &mut Cx, id: usize, tab: Tab) -> anyhow::Result<()> {
 }
 
 fn monitor(app: &App_, cx: &mut Cx, id: usize) -> anyhow::Result<Entity<Monitor>> {
-    let found = app.update(cx, |app, _| app.session(id).map(|session| session.monitor.clone()))?;
+    let found = app.update(cx, |app, _| app.session(id).and_then(|session| session.monitor.clone()))?;
     found.ok_or_else(|| anyhow::anyhow!("会话没了"))
 }
 
