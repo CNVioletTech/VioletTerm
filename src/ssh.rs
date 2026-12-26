@@ -2,7 +2,8 @@
 
 use crate::{
     files::Trouble,
-    store::{KeyCheck, KnownHosts, fingerprint},
+    proxy::{self, ProxyError, ProxyTarget},
+    store::{KeyCheck, KnownHosts, Protocol, fingerprint},
     term::{Shared, TermSize},
 };
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
@@ -26,6 +27,7 @@ pub struct Target {
     pub addr: String,
     pub port: u16,
     pub user: String,
+    pub proxy: Option<ProxyTarget>,
 }
 
 /// 用什么登录。里面有密码，故意不实现 Debug，免得不小心打进日志。
@@ -66,6 +68,12 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     Connect(String),
+    /// 代理认证失败。
+    ProxyAuth,
+    /// 连不上代理或代理连不上目标。
+    Proxy(String),
+    /// SFTP 独立连接，但服务器没开 SFTP 子系统。
+    NoSftp,
     /// 本地终端打不开。
     Local(String),
     /// 密码不对。
@@ -114,10 +122,39 @@ impl Link {
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => return Ok(channel.into_stream()),
-                Some(ChannelMsg::Failure | ChannelMsg::Close) | None => return Err(Trouble::NoSftp),
+                Some(ChannelMsg::Failure | ChannelMsg::Close) => return Err(Trouble::NoSftp),
+                None => return Err(Trouble::Lost),
                 Some(_) => {}
             }
         }
+    }
+
+    /// 确认服务器开了 SFTP 子系统并干净关闭探针通道（避免 MaxSessions 1 服务器残留占位）。
+    pub async fn probe_sftp(&self) -> Result<(), Trouble> {
+        let failed = |err: russh::Error| match err {
+            russh::Error::ChannelOpenFailure(_) => Trouble::NoSftp,
+            _ => Trouble::Lost,
+        };
+        let mut channel = self.handle().channel_open_session().await.map_err(failed)?;
+        channel.request_subsystem(true, "sftp").await.map_err(failed)?;
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure | ChannelMsg::Close) => return Err(Trouble::NoSftp),
+                None => return Err(Trouble::Lost),
+                Some(_) => {}
+            }
+        }
+        let _ = channel.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = channel.wait().await {
+                if matches!(msg, ChannelMsg::Close) {
+                    break;
+                }
+            }
+        })
+        .await;
+        Ok(())
     }
 
     /// 另开一条通道跑一条命令，不影响用户的终端。让不让跑、说了什么，从通道里看。
@@ -146,6 +183,8 @@ struct Client {
     refused: Arc<Mutex<Option<Failure>>>,
     /// 正在等用户核对指纹。
     asking: Arc<AtomicBool>,
+    /// 连接真正断开时通知（给不开终端的 SFTP 连接感知断线用）。
+    disconnected: Arc<Mutex<Option<oneshot::Sender<Option<String>>>>>,
 }
 
 impl Client {
@@ -157,6 +196,23 @@ impl Client {
 
 impl client::Handler for Client {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let why = match &reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => None,
+            client::DisconnectReason::Error(err) => Some(err.to_string()),
+        };
+        if let Some(tx) = self.disconnected.lock().unwrap().take() {
+            let _ = tx.send(why);
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(err) => Err(err),
+        }
+    }
 
     // 之后重新协商密钥时，russh 默认只接受同一把服务器密钥，不用另写。
     async fn check_server_key(
@@ -208,16 +264,71 @@ pub fn connect(
 ) {
     let events = ui.clone();
     spawn(ui, async move {
-        let link = open(target, login, known, &events).await?;
+        let (link, _) = open(target, login, known, &events).await?;
         shell(link, shared, commands, events).await
     });
 }
 
-/// 只试能不能登录，不开终端。能登录就发 Connected，然后断开。
-pub fn test(target: Target, login: Login, known: KnownHosts, ui: ui_mpsc::UnboundedSender<Event>) {
+/// 打开一条只传文件的 SFTP 连接，不开 PTY 也不开 Shell（禁用 Shell 的 SFTP 账号也能用）。
+pub fn connect_sftp(
+    target: Target,
+    login: Login,
+    known: KnownHosts,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
     let events = ui.clone();
     spawn(ui, async move {
-        let link = open(target, login, known, &events).await?;
+        let (link, closed_rx) = open(target, login, known, &events).await?;
+        // 登录成功后立即验证 SFTP 子系统能打开，避免连上后才发现服务器没开 SFTP。
+        match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(Trouble::NoSftp)) => return Err(Failure::NoSftp),
+            Ok(Err(_)) => return Err(Failure::Connect("服务器断开了连接".into())),
+            Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+        }
+        let _ = events.unbounded_send(Event::Connected(link.clone()));
+
+        let end = tokio::select! {
+            reason = closed_rx => match reason {
+                Ok(None) | Err(_) => Ok(()),
+                Ok(Some(why)) => Err(Failure::Lost(why)),
+            },
+            cmd = async {
+                while let Some(cmd) = commands.recv().await {
+                    if matches!(cmd, Command::Close) {
+                        break;
+                    }
+                }
+            } => {
+                let _ = cmd;
+                Ok(())
+            }
+        };
+        drop(link);
+        end
+    });
+}
+
+/// 只试能不能登录，不开终端；SFTP 模式还会顺带确认服务器开了 SFTP 子系统。
+pub fn test(
+    protocol: Protocol,
+    target: Target,
+    login: Login,
+    known: KnownHosts,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    let events = ui.clone();
+    spawn(ui, async move {
+        let (link, _) = open(target, login, known, &events).await?;
+        if protocol == Protocol::Sftp {
+            match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(Trouble::NoSftp)) => return Err(Failure::NoSftp),
+                Ok(Err(_)) => return Err(Failure::Connect("SFTP 通道打不开".into())),
+                Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+            }
+        }
         let _ = events.unbounded_send(Event::Connected(link));
         Ok(())
     });
@@ -279,7 +390,7 @@ async fn open(
     login: Login,
     known: KnownHosts,
     ui: &ui_mpsc::UnboundedSender<Event>,
-) -> Result<Arc<Link>, Failure> {
+) -> Result<(Arc<Link>, oneshot::Receiver<Option<String>>), Failure> {
     // 密钥文件有问题就别去连了。解口令很费 CPU，放到专门的线程里。
     let ready = match login {
         Login::Password(password) => Ready::Password(password),
@@ -298,12 +409,14 @@ async fn open(
     let config = Arc::new(config);
     let refused = Arc::new(Mutex::new(None));
     let asking = Arc::new(AtomicBool::new(false));
+    let (closed_tx, closed_rx) = oneshot::channel();
     let handler = Client {
         target: target.clone(),
         known,
         ui: ui.clone(),
         refused: refused.clone(),
         asking: asking.clone(),
+        disconnected: Arc::new(Mutex::new(Some(closed_tx))),
     };
 
     // 光看“网络通不通”不够：开着代理软件时，什么地址都能马上接通，然后没有下文。
@@ -316,12 +429,30 @@ async fn open(
             }
         }
     };
+    let via_proxy_pending = Arc::new(AtomicBool::new(target.proxy.is_some()));
+    let proxy_flag = via_proxy_pending.clone();
     let greet = async {
-        let address = (target.addr.as_str(), target.port);
-        let socket = tokio::net::TcpStream::connect(address)
-            .await
-            .map_err(|err| Failure::Connect(err.to_string()))?;
-        let _ = socket.set_nodelay(true);
+        let target_addr = crate::store::normalize_addr(&target.addr);
+        let socket = match &target.proxy {
+            Some(proxy) => {
+                let s = proxy::connect(proxy, &target_addr, target.port)
+                    .await
+                    .map_err(|err| match err {
+                        ProxyError::Auth => Failure::ProxyAuth,
+                        other => Failure::Proxy(other.to_string()),
+                    })?;
+                proxy_flag.store(false, Ordering::Relaxed);
+                s
+            }
+            None => {
+                let address = (target_addr.as_str(), target.port);
+                let s = tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(|err| Failure::Connect(err.to_string()))?;
+                let _ = s.set_nodelay(true);
+                s
+            }
+        };
         client::connect_stream(config, socket, handler).await.map_err(|err| {
             let why = refused.lock().unwrap().take();
             why.unwrap_or_else(|| Failure::Connect(err.to_string()))
@@ -329,7 +460,12 @@ async fn open(
     };
     let mut session = tokio::select! {
         session = greet => session?,
-        _ = silence => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+        _ = silence => {
+            if via_proxy_pending.load(Ordering::Relaxed) {
+                return Err(Failure::Proxy(format!("连接代理等了 {PATIENCE} 秒没有回应")));
+            }
+            return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应")));
+        }
     };
 
     let refused = match ready {
@@ -341,7 +477,7 @@ async fn open(
         }
     };
     match refused {
-        None => Ok(Arc::new(Link(Some(session)))),
+        None => Ok((Arc::new(Link(Some(session))), closed_rx)),
         Some(why) => {
             let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
             Err(why)
@@ -551,10 +687,10 @@ mod tests {
     fn silent_server() -> (std::net::TcpListener, ui_mpsc::UnboundedReceiver<Event>) {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
-        let target = Target { addr: "127.0.0.1".into(), port, user: "nobody".into() };
+        let target = Target { addr: "127.0.0.1".into(), port, user: "nobody".into(), proxy: None };
         let (ui, events) = ui_mpsc::unbounded();
         let known = KnownHosts::open(&std::env::temp_dir().join("ssh-tool-no-such-dir"));
-        test(target, Login::Password("only-for-this-test".into()), known, ui);
+        test(Protocol::Ssh, target, Login::Password("only-for-this-test".into()), known, ui);
         (server, events)
     }
 

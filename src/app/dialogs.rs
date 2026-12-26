@@ -72,6 +72,12 @@ impl AppView {
             }),
             _ => None,
         };
+        let proxy_overlay = match self.dialog.as_ref()? {
+            Dialog::Form(Form { proxy_modal: Some(modal), .. }) => {
+                Some(self.proxy_modal_overlay(modal, cx))
+            }
+            _ => None,
+        };
         Some(
             div()
                 .key_context("SshDialog")
@@ -83,6 +89,7 @@ impl AppView {
                 }))
                 .child(overlay(p, content))
                 .children(checking)
+                .children(proxy_overlay)
                 .into_any_element(),
         )
     }
@@ -141,6 +148,8 @@ impl AppView {
                 .child(icon(name, 18., tone))
                 .child(text(label, 13.5, tone))
         };
+        let is_ssh = form.protocol == Protocol::Ssh;
+        let is_sftp = form.protocol == Protocol::Sftp;
         dialog(p, 720.)
             .h(px(620.))
             .child(
@@ -171,10 +180,30 @@ impl AppView {
                             .bg(gradient(180., p.side_end, p.side))
                             .border_r_1()
                             .border_color(rgb(p.line))
-                            .child(kind("k-ssh", "hard-drive", "SSH 连接", true))
+                            .child(
+                                clickable(p, kind("k-ssh", "hard-drive", "SSH 连接", is_ssh))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.edit_form(cx, |form| {
+                                            if form.protocol != Protocol::Ssh {
+                                                form.protocol = Protocol::Ssh;
+                                                form.test = None;
+                                            }
+                                        });
+                                    })),
+                            )
                             .child(soon(kind("k-telnet", "square-terminal", "Telnet 连接", false)))
                             .child(soon(kind("k-rdp", "monitor", "RDP 连接", false)))
-                            .child(soon(kind("k-sftp", "folder", "SFTP 连接", false)))
+                            .child(
+                                clickable(p, kind("k-sftp", "folder", "SFTP 连接", is_sftp))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.edit_form(cx, |form| {
+                                            if form.protocol != Protocol::Sftp {
+                                                form.protocol = Protocol::Sftp;
+                                                form.test = None;
+                                            }
+                                        });
+                                    })),
+                            )
                             .child(soon(kind("k-serial", "cable", "串口连接", false)))
                             .child(div().flex_1())
                             .child(
@@ -324,21 +353,80 @@ impl AppView {
                     })),
             )
             .when(form.advanced, |this| {
-                this.child(row().gap(px(18.)).child(choice(p, "认证方式", &form.auth)).child(div().flex_1()))
-                    .child(
-                        row()
-                            .gap(px(12.))
-                            .child(
-                                button("test", "测试连接")
-                                    .icon("refresh-cw")
-                                    .height(34.)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_test(window, cx)
-                                    }))
-                                    .build(p),
-                            )
-                            .children(form.test.as_ref().map(|test| test_result(p, test))),
-                    )
+                let picked_proxy = form.selected_proxy_id(cx);
+                let danger_hover = p.danger_soft;
+                this.child(
+                    row()
+                        .gap(px(18.))
+                        .child(choice(p, "认证方式", &form.auth))
+                        .child(div().flex_1()),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(text("代理", 12.5, p.text))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    div().flex_1().min_w_0().h(px(36.)).child(
+                                        Select::new(&form.proxy).h(px(36.)).text_size(px(13.)),
+                                    ),
+                                )
+                                .when_some(picked_proxy, |this, pid| {
+                                    let edit_proxy = self.hosts.proxy(pid).cloned();
+                                    this.when_some(edit_proxy, |this, proxy| {
+                                        this.child(
+                                            clickable(p, icon_button(p, "edit-proxy", "pencil", 15.))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_proxy_form(
+                                                        Some(proxy.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        row()
+                                            .id("del-proxy")
+                                            .flex_none()
+                                            .justify_center()
+                                            .size(px(28.))
+                                            .rounded(px(7.))
+                                            .cursor_pointer()
+                                            .hover(move |style| style.bg(rgb(danger_hover)))
+                                            .child(icon("trash", 15., p.danger))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.ask_delete_proxy(pid, window, cx)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    button("add-proxy", "添加代理")
+                                        .icon("plus")
+                                        .height(36.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_proxy_form(None, window, cx)
+                                        }))
+                                        .build(p),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(12.))
+                        .child(
+                            button("test", "测试连接")
+                                .icon("refresh-cw")
+                                .height(34.)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_test(window, cx)
+                                }))
+                                .build(p),
+                        )
+                        .children(form.test.as_ref().map(|test| test_result(p, test))),
+                )
             })
     }
 

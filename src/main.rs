@@ -4,6 +4,7 @@ mod app;
 mod copy;
 mod files;
 mod monitor;
+mod proxy;
 mod pty;
 mod secret;
 mod ssh;

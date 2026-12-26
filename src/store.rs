@@ -22,6 +22,66 @@ pub fn data_dir() -> PathBuf {
 
 pub const DEFAULT_GROUP: &str = "默认分组";
 
+/// 连接协议。第一版只有 SSH，第二版加上只传文件的 SFTP 连接。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    Sftp,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Sftp => "SFTP",
+        }
+    }
+}
+
+/// 代理协议类型。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyKind {
+    #[default]
+    Socks5,
+    Http,
+}
+
+impl ProxyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+        }
+    }
+}
+
+/// 一条保存好的代理配置。密码不在配置文件里，在系统钥匙串里（见 secret.rs）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proxy {
+    /// 保存时由 HostStore 编号，0 表示还没保存过。
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub kind: ProxyKind,
+    pub addr: String,
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    /// 是否在系统钥匙串里存了这条代理的密码。
+    #[serde(default)]
+    pub has_password: bool,
+}
+
 /// 用什么登录。密码和密钥口令都不在这里，在系统钥匙串里（见 secret.rs）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +101,10 @@ pub struct Host {
     pub port: u16,
     pub user: String,
     pub group: String,
+    #[serde(default)]
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub proxy_id: Option<u64>,
     #[serde(default)]
     pub auth: Auth,
     /// 密码或口令要不要存进系统钥匙串。
@@ -71,9 +135,24 @@ struct Saved {
     /// 除了“默认分组”以外的分组，空的也留着。
     groups: Vec<String>,
     hosts: Vec<Host>,
+    #[serde(default)]
+    next_proxy_id: u64,
+    #[serde(default)]
+    proxies: Vec<Proxy>,
 }
 
-/// 主机和分组。每次改动都先写进文件，写成了才算数。
+/// 把 `[::1]` 这样的方括号 IPv6 规范成裸地址 `::1`，其它地址只去首尾空白。
+pub fn normalize_addr(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'))
+        && inner.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return inner.to_string();
+    }
+    s.to_string()
+}
+
+/// 主机、分组和代理。每次改动都先写进文件，写成了才算数。
 pub struct HostStore {
     path: PathBuf,
     saved: Saved,
@@ -82,12 +161,46 @@ pub struct HostStore {
 impl HostStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join("hosts.json");
-        let saved = match fs::read(&path) {
+        let mut saved: Saved = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("主机列表读不懂：{}", path.display()))?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Saved::default(),
             Err(err) => return Err(err.into()),
         };
+        // 防手改文件造成编号倒退、重复/零编号、坏代理字段或悬空代理引用。
+        let max_host = saved.hosts.iter().map(|h| h.id).max().unwrap_or(0);
+        saved.next_id = saved.next_id.max(max_host);
+
+        saved.proxies.retain(|p| {
+            let addr = normalize_addr(&p.addr);
+            p.port > 0
+                && !addr.is_empty()
+                && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
+        });
+        let max_proxy = saved.proxies.iter().map(|p| p.id).max().unwrap_or(0);
+        saved.next_proxy_id = saved.next_proxy_id.max(max_proxy);
+        let mut seen_proxies = std::collections::HashSet::new();
+        for proxy in &mut saved.proxies {
+            proxy.addr = normalize_addr(&proxy.addr);
+            if proxy.name.trim().is_empty() {
+                proxy.name = format!("{}:{}", proxy.addr, proxy.port);
+            }
+            if proxy.user.is_empty() {
+                proxy.has_password = false;
+            }
+            if proxy.id == 0 || !seen_proxies.insert(proxy.id) {
+                saved.next_proxy_id += 1;
+                proxy.id = saved.next_proxy_id;
+                seen_proxies.insert(proxy.id);
+            }
+        }
+        for host in &mut saved.hosts {
+            if let Some(pid) = host.proxy_id
+                && !seen_proxies.contains(&pid)
+            {
+                host.proxy_id = None;
+            }
+        }
         Ok(Self { path, saved })
     }
 
@@ -232,6 +345,43 @@ impl HostStore {
             saved.groups.retain(|group| group != name);
             for host in saved.hosts.iter_mut().filter(|h| h.group == name) {
                 host.group = DEFAULT_GROUP.to_string();
+            }
+        })
+    }
+
+    pub fn proxies(&self) -> &[Proxy] {
+        &self.saved.proxies
+    }
+
+    pub fn proxy(&self, id: u64) -> Option<&Proxy> {
+        self.saved.proxies.iter().find(|proxy| proxy.id == id)
+    }
+
+    pub fn hosts_using_proxy(&self, id: u64) -> usize {
+        self.saved.hosts.iter().filter(|host| host.proxy_id == Some(id)).count()
+    }
+
+    /// 新代理（编号 0）加到最后，老代理原地替换。返回带编号的代理。
+    pub fn put_proxy(&mut self, mut proxy: Proxy) -> Result<Proxy> {
+        self.change(|saved| {
+            match saved.proxies.iter_mut().find(|p| p.id == proxy.id && proxy.id != 0) {
+                Some(old) => *old = proxy.clone(),
+                None => {
+                    saved.next_proxy_id += 1;
+                    proxy.id = saved.next_proxy_id;
+                    saved.proxies.push(proxy.clone());
+                }
+            }
+            proxy
+        })
+    }
+
+    /// 删掉一条代理，同时把引用它的主机改成“不使用代理”，同一次原子落盘。
+    pub fn remove_proxy(&mut self, id: u64) -> Result<()> {
+        self.change(|saved| {
+            saved.proxies.retain(|proxy| proxy.id != id);
+            for host in saved.hosts.iter_mut().filter(|h| h.proxy_id == Some(id)) {
+                host.proxy_id = None;
             }
         })
     }
@@ -443,7 +593,7 @@ impl KnownHosts {
     }
 
     fn label(addr: &str, port: u16) -> String {
-        format!("[{}]:{port}", addr.to_ascii_lowercase())
+        format!("[{}]:{port}", normalize_addr(addr).to_ascii_lowercase())
     }
 
     /// 文件读不出来或某一行看不懂时返回错误，不当成“没见过”放过去。
@@ -550,6 +700,8 @@ mod tests {
             port: 22,
             user: "ops".into(),
             group: group.into(),
+            protocol: Protocol::Ssh,
+            proxy_id: None,
             auth: Auth::Key("/tmp/key".into()),
             remember: true,
             last: None,
@@ -585,6 +737,83 @@ mod tests {
         assert!(added[1].id > added[0].id);
         let reopened = HostStore::open(&dir).unwrap();
         assert!(reopened.groups().iter().any(|(g, n)| g == "导入组" && *n == 2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proxies_and_sftp_protocol_survive_and_clean_references() {
+        let dir = temp("proxies");
+        let mut store = HostStore::open(&dir).unwrap();
+        let p = store
+            .put_proxy(Proxy {
+                id: 0,
+                name: "办公网".into(),
+                kind: ProxyKind::Socks5,
+                addr: "127.0.0.1".into(),
+                port: 1080,
+                user: "ops".into(),
+                has_password: true,
+            })
+            .unwrap();
+        let sftp_host = store
+            .put(Host {
+                protocol: Protocol::Sftp,
+                proxy_id: Some(p.id),
+                ..host("静态文件", DEFAULT_GROUP)
+            })
+            .unwrap();
+        assert_eq!(store.hosts_using_proxy(p.id), 1);
+
+        let mut reopened = HostStore::open(&dir).unwrap();
+        assert_eq!(reopened.proxy(p.id), Some(&p));
+        let loaded = reopened.get(sftp_host.id).unwrap();
+        assert_eq!(loaded.protocol, Protocol::Sftp);
+        assert_eq!(loaded.proxy_id, Some(p.id));
+
+        // 删除代理后，引用它的主机自动回到“不使用代理”。
+        reopened.remove_proxy(p.id).unwrap();
+        assert!(reopened.proxy(p.id).is_none());
+        assert_eq!(reopened.get(sftp_host.id).unwrap().proxy_id, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn normalize_addr_and_sanitize_hand_edited_proxies() {
+        assert_eq!(normalize_addr(" [::1] "), "::1");
+        assert_eq!(normalize_addr("[[::1]]"), "[[::1]]");
+        assert_eq!(normalize_addr("example.com"), "example.com");
+
+        let dir = temp("sanitize-proxies");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hosts.json"),
+            r#"{
+  "next_id": 1,
+  "groups": [],
+  "hosts": [
+    {"id": 1, "name": "机1", "addr": "10.0.0.1", "port": 22, "user": "ops", "group": "默认分组", "auth": "password", "remember": false, "proxy_id": 99}
+  ],
+  "next_proxy_id": 1,
+  "proxies": [
+    {"id": 0, "name": "", "kind": "socks5", "addr": "[::1]", "port": 1080, "user": "", "has_password": true},
+    {"id": 2, "name": "甲", "kind": "socks5", "addr": "127.0.0.1", "port": 1080, "user": "u", "has_password": true},
+    {"id": 2, "name": "乙重复", "kind": "http", "addr": "127.0.0.1", "port": 8080, "user": "", "has_password": false},
+    {"id": 3, "name": "坏端口", "kind": "http", "addr": "127.0.0.1", "port": 0, "user": "", "has_password": false},
+    {"id": 4, "name": "空地址", "kind": "http", "addr": "  ", "port": 8080, "user": "", "has_password": false}
+  ]
+}"#,
+        )
+        .unwrap();
+        let store = HostStore::open(&dir).unwrap();
+        assert_eq!(store.proxies().len(), 3);
+        let ids: std::collections::HashSet<u64> = store.proxies().iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(!ids.contains(&0));
+        let first = &store.proxies()[0];
+        assert_eq!(first.addr, "::1");
+        assert_eq!(first.name, "::1:1080");
+        assert!(!first.has_password);
+        assert_eq!(store.get(1).unwrap().proxy_id, None);
         fs::remove_dir_all(dir).unwrap();
     }
 

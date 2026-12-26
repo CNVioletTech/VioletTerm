@@ -1,7 +1,13 @@
 //! 从“点了连接”到“连上了”：密码从哪来、要不要记住、连上以后记一笔。
 
 use super::*;
-use crate::{copy, secret::Slot, ssh::Login, store::Auth};
+use crate::{
+    copy,
+    proxy::ProxyTarget,
+    secret::Slot,
+    ssh::Login,
+    store::{Auth, Protocol, Proxy},
+};
 use gpui_component::{WindowExt as _, notification::{Notification, NotificationType}};
 use std::{path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
 
@@ -14,8 +20,47 @@ pub(super) struct AskSecret {
     _enter: Subscription,
 }
 
-pub(super) fn target(host: &Host) -> Target {
-    Target { addr: host.addr.clone(), port: host.port, user: host.user.clone() }
+pub(super) fn target(host: &Host, proxy: Option<ProxyTarget>) -> Target {
+    Target {
+        addr: host.addr.clone(),
+        port: host.port,
+        user: host.user.clone(),
+        proxy,
+    }
+}
+
+/// 在后台线程里解析代理配置并读取代理密码（如有），不阻塞界面。
+/// 记了密码但钥匙串读不到或拒绝访问时直接报错，不静默发空密码。
+pub(super) fn resolve_proxy_target(proxy: Option<Proxy>) -> Result<Option<ProxyTarget>, Failure> {
+    let Some(proxy) = proxy else {
+        return Ok(None);
+    };
+    let auth = if proxy.user.is_empty() {
+        None
+    } else {
+        let password = if proxy.has_password {
+            match Slot::of_proxy(&proxy).read() {
+                Ok(Some(pw)) => pw,
+                Ok(None) => {
+                    return Err(Failure::Proxy(
+                        "钥匙串里找不到这条代理的密码，请编辑代理重新填写。".into(),
+                    ));
+                }
+                Err(err) => {
+                    return Err(Failure::Proxy(format!("没能从系统钥匙串读出代理密码：{err}")));
+                }
+            }
+        } else {
+            String::new()
+        };
+        Some((proxy.user, password))
+    };
+    Ok(Some(ProxyTarget {
+        kind: proxy.kind,
+        addr: proxy.addr,
+        port: proxy.port,
+        auth,
+    }))
 }
 
 /// 空着的口令当成没有口令。
@@ -49,6 +94,9 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
         Failure::NotAKey => ("密钥文件不能用", copy::NOT_A_KEY.into()),
         Failure::KeyDeclined => ("已取消连接", "你没有确认这台服务器的指纹。".into()),
         Failure::Connect(why) => ("连接失败", format!("{}\n{why}", copy::CONNECT_FAILED)),
+        Failure::ProxyAuth => ("代理认证失败", copy::PROXY_AUTH_FAILED.into()),
+        Failure::Proxy(why) => ("代理连接失败", why.clone()),
+        Failure::NoSftp => ("不支持 SFTP", copy::NO_SFTP.into()),
         Failure::Local(why) => ("本地终端打不开", why.clone()),
         Failure::Lost(why) => ("连接断开了", why.clone()),
         Failure::KeyChanged { saved, got } => (
@@ -239,9 +287,9 @@ impl AppView {
             let keep =
                 old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
             if !keep {
-                // 改过地址或用户名的就是另一台了，不能把没传完的接着往那边传。
-                let was = (&old.addr, old.port, &old.user);
-                if was == (&host.addr, host.port, &host.user)
+                // 改过地址、端口、用户名或代理就是另一台了，不能把没传完的接着往那边传。
+                let was = (&old.addr, old.port, &old.user, old.proxy_id);
+                if was == (&host.addr, host.port, &host.user, host.proxy_id)
                     && let Some(files) = s.files.clone()
                 {
                     before = Some((files, s.tab));
@@ -249,21 +297,27 @@ impl AppView {
             }
             keep
         });
+        let is_sftp = host.protocol == Protocol::Sftp;
         let (files, tab) = before.unwrap_or_else(|| {
             let name = host.name.clone().into();
-            let server = (host.addr.clone(), host.port, host.user.clone());
+            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
             let left = self.leftovers.entry(server).or_default().clone();
-            (cx.new(|cx| Files::new(name, left, window, cx)), Tab::Terminal)
+            let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
+            (cx.new(|cx| Files::new(name, left, window, cx)), initial)
         });
+        let tab = if is_sftp { Tab::Files } else { tab };
         files.update(cx, |files, _| files.title = host.name.clone().into());
         let _wishes = cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
             this.grant(files, wish, window, cx)
         });
         // 有同名文件要问时，弹窗画在整个窗口上。
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
-        let monitor = cx.new(|_| Monitor::new());
-        // 读不到时的说明画在会话页上。
-        cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
+        let monitor = (!is_sftp).then(|| {
+            let monitor = cx.new(|_| Monitor::new());
+            // 读不到时的说明画在会话页上。
+            cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
+            monitor
+        });
         let id = self.next_id;
         self.next_id += 1;
 
@@ -273,9 +327,31 @@ impl AppView {
         let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
         let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
 
+        let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
+        let known = self.known.clone();
+        let connect_host = host.clone();
         let screen = view.downgrade();
         let redraw = shared.clone();
         let _events = cx.spawn_in(window, async move |this, cx| {
+            let proxy = match cx
+                .background_executor()
+                .spawn(async move { resolve_proxy_target(proxy_cfg) })
+                .await
+            {
+                Ok(proxy) => proxy,
+                Err(why) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_event(id, Event::Failed(why), window, cx);
+                    });
+                    return;
+                }
+            };
+            let tgt = target(&connect_host, proxy);
+            if is_sftp {
+                ssh::connect_sftp(tgt, login, known, commands_rx, events);
+            } else {
+                ssh::connect(tgt, login, known, shared, commands_rx, events);
+            }
             while let Some(event) = events_rx.next().await {
                 if matches!(event, Event::Wakeup) {
                     redraw.woken();
@@ -295,7 +371,6 @@ impl AppView {
             }
         });
 
-        ssh::connect(target(&host), login, self.known.clone(), shared, commands_rx, events);
         self.sessions.push(Session {
             id,
             kind: SessionKind::Ssh(host),
@@ -307,7 +382,7 @@ impl AppView {
             find: None,
             tab,
             files: Some(files),
-            monitor: Some(monitor),
+            monitor,
             _wishes: Some(_wishes),
             _events,
         });

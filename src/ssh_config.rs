@@ -1,7 +1,7 @@
 //! 解析 OpenSSH 配置文件（~/.ssh/config 这种格式）。
 //! 只读取用户自己选的文件里的文本，绝不读取或复制密钥文件内容，也不自动展开 Include 外部文件。
 
-use crate::store::{Auth, Host};
+use crate::store::{Auth, Host, Protocol};
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::HashSet,
@@ -36,6 +36,8 @@ impl ParsedHost {
             port: self.port,
             user: self.user,
             group,
+            protocol: Protocol::Ssh,
+            proxy_id: None,
             auth: self.auth,
             remember: true,
             last: None,
@@ -538,6 +540,8 @@ mod tests {
             port: 22,
             user: "ops".into(),
             group: DEFAULT_GROUP.into(),
+            protocol: Protocol::Ssh,
+            proxy_id: None,
             auth: Auth::Password,
             remember: true,
             last: None,

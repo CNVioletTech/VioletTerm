@@ -14,6 +14,7 @@ mod home;
 mod import;
 mod menu;
 mod monitor;
+mod proxy;
 #[cfg(feature = "selftest")]
 pub mod selftest;
 mod session;
@@ -22,7 +23,7 @@ mod shortcuts;
 
 use crate::{
     ssh::{self, Command, Event, Failure, PendingKey, Target},
-    store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Settings, ShortcutStore},
+    store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Protocol, Settings, ShortcutStore},
     term::{Shared, TermSize},
     term_view::{FontSize, TerminalView},
     theme::{self, ON_PRIMARY},
@@ -146,6 +147,10 @@ impl Session {
         matches!(self.kind, SessionKind::Local { .. })
     }
 
+    fn is_sftp(&self) -> bool {
+        self.host().is_some_and(|h| h.protocol == Protocol::Sftp)
+    }
+
     fn host(&self) -> Option<&Host> {
         match &self.kind {
             SessionKind::Ssh(host) => Some(host),
@@ -162,6 +167,9 @@ impl Session {
 
     fn subtitle(&self) -> String {
         match &self.kind {
+            SessionKind::Ssh(host) if host.protocol == Protocol::Sftp => {
+                format!("SFTP · {}@{}:{}", host.user, host.addr, host.port)
+            }
             SessionKind::Ssh(host) => format!("{}@{}:{}", host.user, host.addr, host.port),
             SessionKind::Local { shell } if shell.is_empty() => "localhost".into(),
             SessionKind::Local { shell } => format!("localhost · {shell}"),
@@ -216,8 +224,8 @@ pub struct AppView {
     hosts: HostStore,
     known: KnownHosts,
     shortcuts: ShortcutStore,
-    /// 每台服务器上没来得及收拾的，按地址、端口、用户名分开。
-    leftovers: HashMap<(String, u16, String), Leftovers>,
+    /// 每台服务器上没来得及收拾的，按地址、端口、用户名和代理分开。
+    leftovers: HashMap<(String, u16, String, Option<u64>), Leftovers>,
     /// 启动时读不出主机列表的原因。这时不允许保存，免得盖掉原文件。
     broken: Option<SharedString>,
     sessions: Vec<Session>,
@@ -400,6 +408,9 @@ impl AppView {
         if session.is_local() && tab != Tab::Terminal {
             return;
         }
+        if session.is_sftp() && tab != Tab::Files {
+            return;
+        }
         session.tab = tab;
         match tab {
             Tab::Terminal => {}
@@ -448,6 +459,11 @@ impl AppView {
             && (mg.editing.is_some() || mg.confirming_delete.is_some())
         {
             return self.cancel_edit_group(window, cx);
+        }
+        if let Some(Dialog::Form(form)) = &self.dialog
+            && form.proxy_modal.is_some()
+        {
+            return self.close_proxy_modal(window, cx);
         }
         if let Some(Dialog::Form(form)) = &self.dialog
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())

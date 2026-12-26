@@ -1006,6 +1006,9 @@ impl Files {
             return say("triangle-alert", p.danger, explain(why, true));
         }
         if !pane.loaded {
+            if side == Side::Remote && self.browse.is_none() {
+                return say("wifi-off", p.text_3, "未连接到服务器".into());
+            }
             return row()
                 .size_full()
                 .justify_center()

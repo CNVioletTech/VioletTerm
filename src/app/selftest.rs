@@ -18,6 +18,7 @@ mod daily;
 mod filing;
 mod polish;
 mod v2_batch1;
+mod v2_batch2;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -353,6 +354,8 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
             port,
             user: "tester".into(),
             group: DEFAULT_GROUP.into(),
+            protocol: Protocol::Ssh,
+            proxy_id: None,
             auth: Auth::Password,
             remember: false,
             last: None,
@@ -693,11 +696,12 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     close(&app, cx, blocked)?;
     app.update_in(cx, |app, window, cx| app.show(Some(id), window, cx))?;
 
-    // 监控、快捷命令、关标签、文件管理、第二版第一批（本地终端/导入配置/管理分组），最后测主题、偏好设置和退出先问。1 GB 的单独跑
+    // 监控、快捷命令、关标签、文件管理、第二版第一/二批，最后测主题、偏好设置和退出先问。1 GB 的单独跑
     if hold.is_empty() {
         daily::check(&app, cx, id, &host, password).await?;
         filing::check(&app, cx, id, &host, password).await?;
         v2_batch1::check(&app, cx, &host).await?;
+        v2_batch2::check(&app, cx, &host, password).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -733,6 +737,10 @@ async fn show(
         "daily" => return daily::check(app, cx, id, host, password).await,
         "polish" => return polish::check(app, cx, id, host, password).await,
         "v2-batch1" => return v2_batch1::check(app, cx, host).await,
+        "v2-batch2" => return v2_batch2::check(app, cx, host, password).await,
+        _ if ["v2-sftp-", "v2-proxy-", "v2-batch2-"].iter().any(|p| hold.starts_with(p)) => {
+            return v2_batch2::pose(app, cx, hold, host, password).await;
+        }
         _ if hold.starts_with("v2-") => return v2_batch1::pose(app, cx, hold, host).await,
         _ if ["prefs", "theme", "quit", "win-home"].iter().any(|start| hold.starts_with(start)) => {
             return polish::pose(app, cx, id, hold, host).await;

@@ -32,6 +32,7 @@ impl AppView {
                 .child(text(label, 13., tone))
         };
         let local = session.is_local();
+        let sftp = session.is_sftp();
         let tools = row()
             .h(px(48.))
             .flex_none()
@@ -39,9 +40,15 @@ impl AppView {
             .gap(px(6.))
             .border_b_1()
             .border_color(rgb(p.line))
-            .child(clickable(p, tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
-                cx.listener(move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx)),
-            ))
+            .child(if sftp {
+                disabled_tab(tab("t-term", "square-terminal", "终端", false), copy::SFTP_NO_TERM)
+            } else {
+                clickable(p, tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.switch(id, Tab::Terminal, window, cx)
+                    }),
+                )
+            })
             .child(if local {
                 disabled_tab(tab("t-files", "folder", "文件管理", false), copy::LOCAL_NO_FILES)
             } else {
@@ -52,6 +59,8 @@ impl AppView {
             })
             .child(if local {
                 disabled_tab(tab("t-monitor", "activity", "监控", false), copy::LOCAL_NO_MONITOR)
+            } else if sftp {
+                disabled_tab(tab("t-monitor", "activity", "监控", false), copy::SFTP_NO_MONITOR)
             } else {
                 clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor))
                     .on_click(cx.listener(move |this, _, window, cx| {

@@ -1,9 +1,15 @@
 //! 密码和密钥口令，只存在系统钥匙串里：Mac 的“钥匙串”、Windows 的“凭据管理器”。
 //! 系统可能会弹窗让用户确认，所以都要在后台线程里调用。
 
-use crate::store::{Auth, Host};
+use crate::store::{Auth, Host, Proxy, normalize_addr};
 use keyring_core::{Entry, Error, Result};
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+
+/// 串行化后台钥匙串读写删，避免刚写完马上读或删改交错竞态。
+static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
 
 /// 自动验收用另一个名字，不碰用户真存的密码。
 const SERVICE: &str = if cfg!(feature = "selftest") { "ssh-tool-selftest" } else { "ssh-tool" };
@@ -17,11 +23,16 @@ impl Slot {
     pub fn of(host: &Host) -> Self {
         Self(match &host.auth {
             Auth::Password => {
-                let addr = host.addr.to_ascii_lowercase();
+                let addr = normalize_addr(&host.addr).to_ascii_lowercase();
                 format!("password {}@[{addr}]:{}", host.user, host.port)
             }
             Auth::Key(path) => format!("key {path}"),
         })
+    }
+
+    pub fn of_proxy(proxy: &Proxy) -> Self {
+        let addr = normalize_addr(&proxy.addr).to_ascii_lowercase();
+        Self(format!("proxy {} {}@[{addr}]:{}", proxy.kind.as_str(), proxy.user, proxy.port))
     }
 
     fn entry(&self) -> Result<Entry> {
@@ -39,6 +50,7 @@ impl Slot {
     }
 
     pub fn read(&self) -> Result<Option<String>> {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match self.entry()?.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(Error::NoEntry) => Ok(None),
@@ -47,10 +59,12 @@ impl Slot {
     }
 
     pub fn write(&self, secret: &str) -> Result<()> {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.entry()?.set_password(secret)
     }
 
     pub fn delete(&self) -> Result<()> {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match self.entry()?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(err) => Err(err),
@@ -79,6 +93,8 @@ mod tests {
             port: 22,
             user: "ops".into(),
             group: "默认分组".into(),
+            protocol: crate::store::Protocol::Ssh,
+            proxy_id: None,
             auth: Auth::Password,
             remember: true,
             last: None,
@@ -95,5 +111,27 @@ mod tests {
         ] {
             assert_ne!(Slot::of(&other), slot);
         }
+
+        // 代理密码槽和主机密码槽彼此隔离。
+        let proxy = Proxy {
+            id: 1,
+            name: "办公网".into(),
+            kind: crate::store::ProxyKind::Socks5,
+            addr: "Example.com".into(),
+            port: 22,
+            user: "ops".into(),
+            has_password: true,
+        };
+        let pslot = Slot::of_proxy(&proxy);
+        assert_ne!(pslot, slot);
+        assert_ne!(
+            Slot::of_proxy(&Proxy { kind: crate::store::ProxyKind::Http, ..proxy.clone() }),
+            pslot
+        );
+        // 方括号 IPv6 与裸 IPv6 落到同一个钥匙串槽位。
+        assert_eq!(
+            Slot::of_proxy(&Proxy { addr: "[::1]".into(), ..proxy.clone() }),
+            Slot::of_proxy(&Proxy { addr: "::1".into(), ..proxy })
+        );
     }
 }

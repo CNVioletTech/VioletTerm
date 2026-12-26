@@ -389,7 +389,11 @@ impl AppView {
             .gap(px(8.))
             .rounded(px(8.))
             .when(on, |this| this.bg(rgb(p.active)))
-            .child(icon("server", 15., if self.is_online(&host) { p.ok } else { p.text_3 }))
+            .child(icon(
+                if host.protocol == Protocol::Sftp { "folder" } else { "server" },
+                15.,
+                if self.is_online(&host) { p.ok } else { p.text_3 },
+            ))
             .child(text(host.name.clone(), 12.5, p.text_2).flex_1().truncate())
             .on_mouse_down(MouseButton::Right, open_menu(owner, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.visit(&host, window, cx)))
@@ -559,6 +563,16 @@ impl AppView {
                             let owner = Owner::Host(host.id);
                             let menu = self.menu_open_for(&owner);
                             let hover = p.active_hover;
+                            let is_sftp = host.protocol == Protocol::Sftp;
+                            let sub = match host.proxy_id.and_then(|pid| self.hosts.proxy(pid)) {
+                                Some(proxy) => format!(
+                                    "{} · {} · 经 {}",
+                                    host.protocol.label(),
+                                    host.addr,
+                                    proxy.name
+                                ),
+                                None => format!("{} · {}", host.protocol.label(), host.addr),
+                            };
                             row()
                                 .flex_none()
                                 .h(px(50.))
@@ -567,11 +581,12 @@ impl AppView {
                                 .rounded(px(9.))
                                 .on_mouse_down(MouseButton::Right, open_menu(owner.clone(), cx))
                                 .bg(rgb(if index % 2 == 0 { p.row_alt } else { p.card }))
-                                .child(chip("server", 28., CHIP_BLUE))
-                                .child(
-                                    two_lines(p, host.name.clone(), format!("SSH · {}", host.addr))
-                                        .flex_1(),
-                                )
+                                .child(if is_sftp {
+                                    chip("folder", 28., CHIP_FOLDER)
+                                } else {
+                                    chip("server", 28., CHIP_BLUE)
+                                })
+                                .child(two_lines(p, host.name.clone(), sub).flex_1())
                                 .child(text(state, 12., if online { p.ok_text } else { p.text_3 }))
                                 .child(
                                     row()

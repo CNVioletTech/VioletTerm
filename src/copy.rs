@@ -92,3 +92,7 @@ pub const IMPORT_NOTE: &str = "读取 OpenSSH 配置里的 Host、HostName、Por
 pub const IMPORT_EMPTY: &str = "这个文件里没有找到可以导入的主机配置";
 pub const IMPORT_TRUNCATED: &str = "配置文件里的主机较多，先显示前 500 台";
 pub const MANAGE_GROUPS_NOTE: &str = "删除分组不会删掉主机，组里的主机会自动移回「默认分组」。";
+pub const SFTP_NO_TERM: &str = "SFTP 连接只管传文件，不开终端";
+pub const SFTP_NO_MONITOR: &str = "SFTP 连接不支持服务器监控";
+pub const PROXY_NOTE: &str = "代理配置保存在本机，密码只存进系统钥匙串，不会写进配置文件。";
+pub const PROXY_AUTH_FAILED: &str = "代理需要认证，或者代理用户名和密码不对，请在高级设置里检查代理配置。";
