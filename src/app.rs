@@ -308,6 +308,9 @@ pub struct AppView {
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dir = store::data_dir();
+        cx.background_executor()
+            .spawn(async move { crate::rdp::sweep_stale_rdp_files() })
+            .detach();
         let (hosts, broken) = match HostStore::open(&dir) {
             Ok(hosts) => (hosts, None),
             Err(err) => (HostStore::empty(&dir), Some(format!("{err:#}").into())),
@@ -428,8 +431,13 @@ impl AppView {
     }
 
     fn is_online(&self, host: &Host) -> bool {
+        if host.protocol == Protocol::Rdp {
+            return false;
+        }
         self.sessions.iter().any(|s| {
-            s.host().is_some_and(|h| h.id == host.id) && matches!(s.status, Status::Connected)
+            s.host()
+                .is_some_and(|h| h.id == host.id && h.protocol == host.protocol)
+                && matches!(s.status, Status::Connected)
         })
     }
 

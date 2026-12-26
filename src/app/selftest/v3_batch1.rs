@@ -537,6 +537,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 proxy_id: None,
                 auth: Auth::Password,
                 serial: None,
+                rdp: None,
                 remember: false,
                 last: None,
             });
@@ -551,6 +552,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 proxy_id: None,
                 auth: Auth::Password,
                 serial: None,
+                rdp: None,
                 remember: false,
                 last: None,
             });
@@ -565,6 +567,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 proxy_id: None,
                 auth: Auth::Password,
                 serial: None,
+                rdp: None,
                 remember: false,
                 last: None,
             });
@@ -589,6 +592,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     stop_bits: 1,
                     flow: SerialFlow::None,
                 }),
+                rdp: None,
                 remember: false,
                 last: None,
             });
@@ -671,6 +675,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     proxy_id: None,
                     auth: Auth::Password,
                     serial: None,
+                    rdp: None,
                     remember: false,
                     last: None,
                 })

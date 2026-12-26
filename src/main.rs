@@ -8,6 +8,7 @@ mod forward;
 mod monitor;
 mod proxy;
 mod pty;
+mod rdp;
 mod secret;
 mod serial;
 mod ssh;
@@ -117,6 +118,7 @@ fn main() {
                     if !forced && !forward::is_idle() {
                         forward::wait_idle(Duration::from_secs(2));
                     }
+                    rdp::cleanup_all_temp_files();
                     async {}
                 })
                 .detach();

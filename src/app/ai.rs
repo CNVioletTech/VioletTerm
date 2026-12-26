@@ -895,14 +895,51 @@ impl AppView {
         if event.keystroke.key != "tab" {
             return;
         }
-        let Some(Dialog::AiSettings(modal)) = &self.dialog else {
-            return;
+        let fields: Vec<Entity<InputState>> = match &self.dialog {
+            Some(Dialog::AiSettings(modal)) => {
+                cx.stop_propagation();
+                if modal.tab != AiSettingsTab::Custom || modal.saving {
+                    return;
+                }
+                vec![modal.base_url.clone(), modal.model.clone(), modal.api_key.clone()]
+            }
+            Some(Dialog::Form(form)) => {
+                if form.proxy_modal.is_some() {
+                    return;
+                }
+                cx.stop_propagation();
+                match form.protocol {
+                    Protocol::Ssh | Protocol::Sftp => {
+                        let mut v = vec![
+                            form.name.clone(),
+                            form.addr.clone(),
+                            form.port.clone(),
+                            form.user.clone(),
+                        ];
+                        if form.uses_key(cx) {
+                            v.push(form.key_file.clone());
+                            v.push(form.passphrase.clone());
+                        } else {
+                            v.push(form.password.clone());
+                        }
+                        v
+                    }
+                    Protocol::Telnet => vec![form.name.clone(), form.addr.clone(), form.port.clone()],
+                    Protocol::Serial => vec![form.name.clone(), form.serial_device.clone()],
+                    Protocol::Rdp => vec![
+                        form.name.clone(),
+                        form.addr.clone(),
+                        form.port.clone(),
+                        form.rdp_user.clone(),
+                        form.rdp_password.clone(),
+                    ],
+                }
+            }
+            _ => return,
         };
-        cx.stop_propagation();
-        if modal.tab != AiSettingsTab::Custom || modal.saving {
+        if fields.is_empty() {
             return;
         }
-        let fields = [&modal.base_url, &modal.model, &modal.api_key];
         let pos = fields
             .iter()
             .position(|f| f.focus_handle(cx).is_focused(window));

@@ -6,9 +6,10 @@ use super::{
     *,
 };
 use crate::{
+    rdp::{self, DISPLAY_OPTIONS},
     secret::Slot,
     serial::{self, BAUD_RATES, SerialPortInfo},
-    store::{Auth, Protocol, SerialConfig, SerialFlow, SerialParity},
+    store::{Auth, Protocol, RdpConfig, RdpDisplay, SerialConfig, SerialFlow, SerialParity},
 };
 use gpui::{PathPromptOptions, ScrollHandle};
 use gpui_component::{IndexPath, select::{SelectEvent, SelectState}};
@@ -43,6 +44,14 @@ pub(super) struct Form {
     pub serial_parity: Choice,
     pub serial_stop_bits: Choice,
     pub serial_flow: Choice,
+    pub rdp_user: Entity<InputState>,
+    pub rdp_password: Entity<InputState>,
+    pub rdp_has_saved_pw: bool,
+    pub rdp_clear_saved: bool,
+    pub rdp_display: Choice,
+    pub rdp_clipboard: bool,
+    pub rdp_admin: bool,
+    pub rdp_client_found: Option<&'static str>,
     pub remember: bool,
     pub advanced: bool,
     pub scroll: ScrollHandle,
@@ -98,16 +107,78 @@ impl Form {
             flow,
         }
     }
+
+    pub fn read_rdp_config(&self, cx: &App) -> RdpConfig {
+        let display = self
+            .rdp_display
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|at| DISPLAY_OPTIONS.get(at.row).copied())
+            .unwrap_or(RdpDisplay::FullScreen);
+        RdpConfig {
+            display,
+            clipboard: self.rdp_clipboard,
+            admin_session: self.rdp_admin,
+        }
+    }
+
+    /// 当前表单里的 RDP 目标端点是否仍对应编辑前已保存的那个钥匙串槽位（且未点“清除”）。
+    pub fn rdp_slot_still_saved(&self, cx: &App) -> bool {
+        if !self.rdp_has_saved_pw || self.rdp_clear_saved {
+            return false;
+        }
+        let Some(old) = self.old.as_ref() else {
+            return false;
+        };
+        if old.protocol != Protocol::Rdp || !old.remember {
+            return false;
+        }
+        let addr = crate::store::normalize_addr(self.addr.read(cx).value().trim());
+        let port = self
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        let user = self.rdp_user.read(cx).value().trim().to_string();
+        let probe = Host {
+            addr,
+            port,
+            user,
+            protocol: Protocol::Rdp,
+            auth: Auth::Password,
+            ..old.clone()
+        };
+        Slot::of(old) == Slot::of(&probe)
+    }
+
+    pub fn rdp_pw_placeholder(&self, cx: &App) -> &'static str {
+        if self.rdp_slot_still_saved(cx) {
+            "留空则保留已保存的密码"
+        } else {
+            "可选，输入后仅存进系统钥匙串"
+        }
+    }
 }
 
-/// 正在进行或刚做完的“测试连接”。弹窗一关就跟着停。
+/// 正在进行或刚做完的“测试连接”。弹窗一关或字段改动时立刻中止后台探测。
 pub(super) struct Test {
     pub state: TestState,
     pub pending_key: Option<PendingKey>,
     pub server: String,
     /// 从什么时候开始算耗时。用户核对指纹花的时间不算。
     since: Instant,
+    abort: Option<tokio::task::AbortHandle>,
     _events: Task<()>,
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        if let Some(handle) = self.abort.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub(super) enum TestState {
@@ -251,19 +322,68 @@ impl AppView {
                 || serial_cfg.stop_bits != 1
                 || serial_cfg.flow != SerialFlow::None);
 
+        let rdp_cfg = old.as_ref().and_then(|h| h.rdp.clone()).unwrap_or_default();
+        let rdp_has_saved_pw = old
+            .as_ref()
+            .is_some_and(|h| h.protocol == Protocol::Rdp && h.remember);
+        let rdp_user_initial = if protocol == Protocol::Rdp {
+            get(|h| h.user.clone())
+        } else {
+            String::new()
+        };
+        let rdp_user = Self::input(
+            r"例如 Administrator 或 域\用户名",
+            &rdp_user_initial,
+            false,
+            window,
+            cx,
+        );
+        let rdp_pw_hint = if rdp_has_saved_pw {
+            "留空则保留已保存的密码"
+        } else {
+            "可选，输入后仅存进系统钥匙串"
+        };
+        let rdp_password = Self::input(rdp_pw_hint, "", true, window, cx);
+        let rdp_display_labels: Vec<SharedString> =
+            DISPLAY_OPTIONS.iter().map(|d| d.label().into()).collect();
+        let rdp_display_sel = DISPLAY_OPTIONS
+            .iter()
+            .position(|&d| d == rdp_cfg.display)
+            .unwrap_or(0);
+        let rdp_display = Self::choice(rdp_display_labels, rdp_display_sel, window, cx);
+        let rdp_client_found = if protocol == Protocol::Rdp {
+            rdp::detect_client_fast().map(|c| c.name)
+        } else {
+            None
+        };
+        let rdp_non_default = protocol == Protocol::Rdp
+            && (rdp_cfg.display != RdpDisplay::FullScreen
+                || !rdp_cfg.clipboard
+                || rdp_cfg.admin_session);
+
         let addr_initial = if protocol == Protocol::Serial {
             String::new()
         } else {
             get(|h| h.addr.clone())
         };
+        let user_initial = if protocol == Protocol::Rdp {
+            String::new()
+        } else {
+            get(|h| h.user.clone())
+        };
+        let port_placeholder = match protocol {
+            Protocol::Telnet => "23",
+            Protocol::Rdp => "3389",
+            _ => "22",
+        };
         let form = Form {
             protocol,
             name: Self::input("给它起个名字", &get(|h| h.name.clone()), false, window, cx),
             addr: Self::input("IP 或域名，比如 example.com", &addr_initial, false, window, cx),
-            port: Self::input("22", &port, false, window, cx),
+            port: Self::input(port_placeholder, &port, false, window, cx),
             port_edited,
             group: Self::choice(groups, group, window, cx),
-            user: Self::input("登录用的用户名", &get(|h| h.user.clone()), false, window, cx),
+            user: Self::input("登录用的用户名", &user_initial, false, window, cx),
             auth: Self::choice(
                 vec!["密码".into(), "密钥文件".into()],
                 !key.is_empty() as usize,
@@ -285,8 +405,16 @@ impl AppView {
             serial_parity,
             serial_stop_bits,
             serial_flow,
+            rdp_user,
+            rdp_password,
+            rdp_has_saved_pw,
+            rdp_clear_saved: false,
+            rdp_display,
+            rdp_clipboard: rdp_cfg.clipboard,
+            rdp_admin: rdp_cfg.admin_session,
+            rdp_client_found,
             remember: old.as_ref().is_none_or(|host| host.remember),
-            advanced: !key.is_empty() || has_proxy || serial_non_default,
+            advanced: !key.is_empty() || has_proxy || serial_non_default || rdp_non_default,
             scroll: ScrollHandle::new(),
             key_file: Self::input("私钥文件的位置", &key, false, window, cx),
             test: None,
@@ -303,12 +431,17 @@ impl AppView {
             &form.key_file,
             &form.passphrase,
             &form.serial_device,
+            &form.rdp_user,
+            &form.rdp_password,
         ];
         let mut _events: Vec<_> = inputs
             .into_iter()
             .enumerate()
             .map(|(idx, input)| {
+                let is_addr = idx == 1;
                 let is_port = idx == 2;
+                let is_rdp_user = idx == 8;
+                let is_rdp_pw = idx == 9;
                 cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { .. } => this.submit_form(true, window, cx),
@@ -320,6 +453,15 @@ impl AppView {
                                 let v = f.port.read(cx).value().trim().to_string();
                                 let def = f.protocol.default_port();
                                 f.port_edited = !v.is_empty() && v != def.to_string();
+                            }
+                            if is_rdp_pw
+                                && let Some(Dialog::Form(f)) = &mut this.dialog
+                                && !f.rdp_password.read(cx).value().is_empty()
+                            {
+                                f.rdp_clear_saved = false;
+                            }
+                            if is_addr || is_port || is_rdp_user || is_rdp_pw {
+                                this.sync_rdp_pw_placeholder(window, cx);
                             }
                             this.drop_test(cx);
                         }
@@ -335,6 +477,7 @@ impl AppView {
             &form.serial_parity,
             &form.serial_stop_bits,
             &form.serial_flow,
+            &form.rdp_display,
         ] {
             _events.push(cx.subscribe(ch, |this, _, _: &SelectEvent<_>, cx| this.drop_test(cx)));
         }
@@ -373,20 +516,58 @@ impl AppView {
         form.protocol = next;
         form.test = None;
         form.error = None;
-        // 只要用户没手改过端口（或刚从 Serial 切过来端口为空），就自动填新协议的默认端口。
-        let next_def = next.default_port();
-        if next_def > 0 {
-            let cur_port = form.port.read(cx).value().trim().to_string();
-            if cur_port.is_empty() || !form.port_edited {
-                form.port
-                    .update(cx, |s, cx| s.set_value(next_def.to_string(), window, cx));
-                form.port_edited = false;
-            }
-        }
         if next == Protocol::Serial {
+            form.port_edited = false;
             self.refresh_serial_ports(window, cx);
             return;
         }
+        // 只要用户没手改过端口（或刚从 Serial 切过来端口为空），就自动填新协议的默认端口，并同步占位提示。
+        let next_def = next.default_port();
+        if next_def > 0 {
+            let def_str = next_def.to_string();
+            form.port
+                .update(cx, |s, cx| s.set_placeholder(def_str.clone(), window, cx));
+            let cur_port = form.port.read(cx).value().trim().to_string();
+            if cur_port.is_empty() || !form.port_edited {
+                form.port
+                    .update(cx, |s, cx| s.set_value(def_str, window, cx));
+                form.port_edited = false;
+            }
+        }
+        if next == Protocol::Rdp {
+            form.rdp_client_found = rdp::detect_client_fast().map(|c| c.name);
+            if form.remember {
+                form.rdp_clear_saved = false;
+            }
+            self.sync_rdp_pw_placeholder(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_rdp_pw_placeholder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Dialog::Form(form)) = &self.dialog else {
+            return;
+        };
+        let hint = form.rdp_pw_placeholder(cx);
+        form.rdp_password
+            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+    }
+
+    pub(super) fn clear_rdp_saved_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pw = match &mut self.dialog {
+            Some(Dialog::Form(form)) => {
+                form.rdp_clear_saved = true;
+                form.remember = false;
+                form.rdp_password.clone()
+            }
+            _ => return,
+        };
+        pw.update(cx, |input, cx| input.set_value("", window, cx));
+        self.sync_rdp_pw_placeholder(window, cx);
         cx.notify();
     }
 
@@ -465,6 +646,7 @@ impl AppView {
                 proxy_id: None,
                 auth: Auth::Password,
                 serial: Some(serial_cfg),
+                rdp: None,
                 remember: false,
                 last: form.old.as_ref().and_then(|old| old.last),
             };
@@ -481,6 +663,28 @@ impl AppView {
             .filter(|port| *port > 0)
             .ok_or_else(|| "端口要填 1 到 65535 的数字".to_string())?;
 
+        if form.protocol == Protocol::Rdp {
+            let (addr, user) = rdp::validate_rdp_fields(&addr, port, &read(&form.rdp_user))?;
+            let rdp_cfg = form.read_rdp_config(cx);
+            let secret = form.rdp_password.read(cx).value().to_string();
+            let host = Host {
+                id: form.old.as_ref().map_or(0, |old| old.id),
+                name: or(read(&form.name), &addr),
+                addr,
+                port,
+                user,
+                group,
+                protocol: Protocol::Rdp,
+                proxy_id: None,
+                auth: Auth::Password,
+                serial: None,
+                rdp: Some(rdp_cfg),
+                remember: form.remember && !form.rdp_clear_saved,
+                last: form.old.as_ref().and_then(|old| old.last),
+            };
+            return Ok((host, secret));
+        }
+
         if form.protocol == Protocol::Telnet {
             let host = Host {
                 id: form.old.as_ref().map_or(0, |old| old.id),
@@ -493,6 +697,7 @@ impl AppView {
                 proxy_id: form.selected_proxy_id(cx),
                 auth: Auth::Password,
                 serial: None,
+                rdp: None,
                 remember: false,
                 last: form.old.as_ref().and_then(|old| old.last),
             };
@@ -523,6 +728,7 @@ impl AppView {
             proxy_id: form.selected_proxy_id(cx),
             auth,
             serial: None,
+            rdp: None,
             remember: form.remember,
             last: form.old.as_ref().and_then(|old| old.last),
         };
@@ -537,13 +743,18 @@ impl AppView {
             return;
         }
         let old = form.old.clone();
+        let clear_saved = form.rdp_clear_saved;
         let read = self.read_form(form, cx);
-        let saved = read.and_then(|(host, secret)| {
+        let saved = read.and_then(|(mut host, secret)| {
             let needs_ssh_pw = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp)
                 && host.auth == Auth::Password;
             let same_slot = old.as_ref().is_some_and(|old| {
                 old.remember && host.remember && Slot::of(old) == Slot::of(&host)
             });
+            if host.protocol == Protocol::Rdp && secret.is_empty() {
+                // RDP 密码可选：新建不填密码或改了端点/点了清除时，不虚标“已记住密码”。
+                host.remember = same_slot && !clear_saved;
+            }
             if connect && secret.is_empty() && needs_ssh_pw && !same_slot {
                 return Err("密码没填".into());
             }
@@ -574,6 +785,18 @@ impl AppView {
         {
             self.forget(Slot::of(&old), window, cx);
         }
+        if host.protocol == Protocol::Rdp {
+            if host.remember && !secret.is_empty() {
+                self.keep_saved(Slot::of(&host), secret.clone(), window, cx);
+            }
+            if connect {
+                self.launch_rdp(host, (!secret.is_empty()).then_some(secret), window, cx);
+            } else {
+                self.show(self.active, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         match (connect, secret.is_empty()) {
             (true, true) => self.start(host, window, cx),
             (true, false) => {
@@ -583,7 +806,7 @@ impl AppView {
             }
             (false, empty) => {
                 if host.remember && !empty {
-                    self.keep(Slot::of(&host), secret, window, cx);
+                    self.keep_saved(Slot::of(&host), secret, window, cx);
                 }
                 self.show(self.active, window, cx);
             }
@@ -628,6 +851,42 @@ impl AppView {
             Ok(read) => read,
             Err(why) => return self.edit_form(cx, |form| form.error = Some(why.into())),
         };
+        if host.protocol == Protocol::Rdp {
+            let addr = host.addr.clone();
+            let port = host.port;
+            let server = format!("{addr}:{port}");
+            let (abort, rx) = rdp::test_spawn(addr, port);
+            let _events = cx.spawn_in(window, async move |this, cx| {
+                let Ok(res) = rx.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.edit_form(cx, |form| {
+                        let Some(test) = &mut form.test else { return };
+                        test.abort = None;
+                        match res {
+                            Ok(()) => test.state = TestState::Passed(test.since.elapsed()),
+                            Err(why) => {
+                                test.state = TestState::Failed(why.into());
+                                form.scroll.scroll_to_bottom();
+                            }
+                        }
+                    })
+                });
+            });
+            self.edit_form(cx, |form| {
+                form.error = None;
+                form.test = Some(Test {
+                    state: TestState::Running,
+                    pending_key: None,
+                    server,
+                    since: Instant::now(),
+                    abort: Some(abort),
+                    _events,
+                });
+            });
+            return;
+        }
         if host.protocol == Protocol::Serial {
             let dev = host.addr.clone();
             let cfg = host.serial.clone().unwrap_or_default();
@@ -655,6 +914,7 @@ impl AppView {
                     pending_key: None,
                     server,
                     since: Instant::now(),
+                    abort: None,
                     _events,
                 });
             });
@@ -749,6 +1009,7 @@ impl AppView {
                 pending_key: None,
                 server,
                 since: Instant::now(),
+                abort: None,
                 _events,
             });
         });

@@ -99,8 +99,9 @@ impl AppView {
                 };
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let [connect, edit, doomed] = [(); 3].map(|_| host.clone());
+                    let conn_icon = if host.protocol == Protocol::Rdp { "monitor" } else { "terminal" };
                     menu.min_w(px(148.))
-                        .item(item(&app, "terminal", "连接", false, move |this, window, cx| {
+                        .item(item(&app, conn_icon, "连接", false, move |this, window, cx| {
                             this.start(connect.clone(), window, cx)
                         }))
                         .item(item(&app, "pencil", "编辑", false, move |this, window, cx| {

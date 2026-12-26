@@ -627,6 +627,7 @@ mod tests {
             proxy_id: None,
             auth: Auth::Password,
             serial: None,
+            rdp: None,
             remember: false,
             last: None,
         }

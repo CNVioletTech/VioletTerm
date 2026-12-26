@@ -693,6 +693,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host, password: &s
                     proxy_id: Some(proxy.id),
                     auth: Auth::Password,
                     serial: None,
+                    rdp: None,
                     remember: true,
                     last: None,
                 };

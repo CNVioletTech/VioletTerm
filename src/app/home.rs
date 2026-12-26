@@ -395,6 +395,7 @@ impl AppView {
                     Protocol::Sftp => "folder",
                     Protocol::Telnet => "square-terminal",
                     Protocol::Serial => "cable",
+                    Protocol::Rdp => "monitor",
                 },
                 15.,
                 if self.is_online(&host) { p.ok } else { p.text_3 },
@@ -404,10 +405,15 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| this.visit(&host, window, cx)))
     }
 
-    /// 已经连着（或正在连）就切过去，不再多开一个。
+    /// 已经连着（或正在连）就切过去，不再多开一个；RDP 总是唤起系统外部客户端。
     pub(super) fn visit(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
+        if host.protocol == Protocol::Rdp {
+            self.start(host.clone(), window, cx);
+            return;
+        }
         let alive = |s: &&Session| {
-            s.host().is_some_and(|h| h.id == host.id)
+            s.host()
+                .is_some_and(|h| h.id == host.id && h.protocol == host.protocol)
                 && matches!(s.status, Status::Connecting | Status::Connected)
         };
         match self.sessions.iter().rfind(alive).map(|s| s.id) {
@@ -564,7 +570,13 @@ impl AppView {
                         .px(px(12.))
                         .children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let online = self.is_online(&host);
-                            let state = if online { "已连接" } else { "未连接" };
+                            let state = if host.protocol == Protocol::Rdp {
+                                "外部客户端"
+                            } else if online {
+                                "已连接"
+                            } else {
+                                "未连接"
+                            };
                             let owner = Owner::Host(host.id);
                             let menu = self.menu_open_for(&owner);
                             let hover = p.active_hover;
@@ -572,6 +584,11 @@ impl AppView {
                                 Protocol::Serial => {
                                     let cfg = host.serial.clone().unwrap_or_default();
                                     format!("串口 · {} · {} bps", host.addr, cfg.baud)
+                                }
+                                Protocol::Rdp => {
+                                    let cfg = host.rdp.clone().unwrap_or_default();
+                                    let ep = crate::rdp::format_full_address(&host.addr, host.port);
+                                    format!("RDP · {ep} · {}", cfg.display.summary())
                                 }
                                 _ => match host.proxy_id.and_then(|pid| self.hosts.proxy(pid)) {
                                     Some(proxy) => format!(
@@ -588,6 +605,7 @@ impl AppView {
                                 Protocol::Sftp => chip("folder", 28., CHIP_FOLDER),
                                 Protocol::Telnet => chip("square-terminal", 28., CHIP_ORANGE),
                                 Protocol::Serial => chip("cable", 28., CHIP_GREEN),
+                                Protocol::Rdp => chip("monitor", 28., CHIP_PURPLE),
                             };
                             row()
                                 .flex_none()

@@ -1,15 +1,42 @@
 //! 密码和密钥口令，只存在系统钥匙串里：Mac 的“钥匙串”、Windows 的“凭据管理器”。
 //! 系统可能会弹窗让用户确认，所以都要在后台线程里调用。
 
-use crate::store::{Auth, Host, Proxy, normalize_addr, normalize_ai_url};
+use crate::store::{Auth, Host, Protocol, Proxy, normalize_addr, normalize_ai_url};
+use futures::channel::oneshot;
 use keyring_core::{Entry, Error, Result};
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
 };
 
 /// 串行化后台钥匙串读写删，避免刚写完马上读或删改交错竞态。
 static KEYCHAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 严格按提交先后顺序执行钥匙串后台任务（FIFO），防止“保存密码→立即连接”或“清除→重存”乱序竞争。
+pub fn enqueue<T, F>(task: F) -> oneshot::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    static QUEUE: OnceLock<Mutex<mpsc::Sender<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("keychain-fifo".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+        Mutex::new(tx)
+    });
+    let (done_tx, done_rx) = oneshot::channel();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = done_tx.send(task());
+    });
+    let _ = sender.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    done_rx
+}
 
 /// 自动验收用另一个名字，不碰用户真存的密码。
 const SERVICE: &str = if cfg!(feature = "selftest") { "ssh-tool-selftest" } else { "ssh-tool" };
@@ -21,6 +48,10 @@ pub struct Slot(String);
 
 impl Slot {
     pub fn of(host: &Host) -> Self {
+        if host.protocol == Protocol::Rdp {
+            let addr = normalize_addr(&host.addr).to_ascii_lowercase();
+            return Self(format!("rdp {}@[{addr}]:{}", host.user, host.port));
+        }
         Self(match &host.auth {
             Auth::Password => {
                 let addr = normalize_addr(&host.addr).to_ascii_lowercase();
@@ -102,6 +133,7 @@ mod tests {
             proxy_id: None,
             auth: Auth::Password,
             serial: None,
+            rdp: None,
             remember: true,
             last: None,
         };
@@ -138,6 +170,14 @@ mod tests {
         assert_eq!(
             Slot::of_proxy(&Proxy { addr: "[::1]".into(), ..proxy.clone() }),
             Slot::of_proxy(&Proxy { addr: "::1".into(), ..proxy })
+        );
+
+        // RDP 密码槽与 SSH 密码槽彼此隔离，哪怕同地址同端口同用户名也不混用。
+        let rdp_host = Host { protocol: Protocol::Rdp, ..host.clone() };
+        assert_ne!(Slot::of(&rdp_host), slot);
+        assert_eq!(
+            Slot::of(&Host { addr: "example.com".into(), ..rdp_host.clone() }),
+            Slot::of(&rdp_host)
         );
 
         // AI API Key 槽位跟着接口地址走，大小写和末尾斜杠一致，但不同域名彼此隔离。

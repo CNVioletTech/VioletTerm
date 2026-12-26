@@ -108,8 +108,12 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
 }
 
 impl AppView {
-    /// 连一台保存过的主机：有记住的密码就直接连，没有就问；Telnet 与串口不需要先输 SSH 密码。
+    /// 连一台保存过的主机：有记住的密码就直接连，没有就问；Telnet 与串口不需要先输 SSH 密码；RDP 唤起系统原生客户端。
     pub(super) fn start(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        if host.protocol == Protocol::Rdp {
+            self.launch_rdp(host, None, window, cx);
+            return;
+        }
         if host.protocol == Protocol::Serial {
             // 串口设备独占，若已有活着的会话占着同一串口，直接切过去而不是重复打开。
             let norm = crate::serial::validate_device_path(&host.addr).ok();
@@ -138,11 +142,13 @@ impl AppView {
         if !host.remember {
             return self.start_without_saved(host, window, cx);
         }
-        // 系统可能弹窗让用户点“允许”，所以放到后台等，界面不能卡住。
+        // 系统可能弹窗让用户点“允许”，所以放到 FIFO 钥匙串队列里等，界面不能卡住也不乱序。
         let slot = Slot::of(&host);
-        let reading = cx.background_executor().spawn(async move { slot.read() });
+        let reading = crate::secret::enqueue(move || slot.read());
         self.unlocking = Some(cx.spawn_in(window, async move |this, cx| {
-            let saved = reading.await;
+            let Ok(saved) = reading.await else {
+                return;
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unlocking = None;
                 match saved {
@@ -192,6 +198,78 @@ impl AppView {
         } else {
             self.start(host, window, cx);
         }
+    }
+
+    /// 唤起系统原生 RDP 客户端（Windows: mstsc.exe，macOS: Microsoft Windows App），并记入“最近连接”。
+    pub(super) fn launch_rdp(
+        &mut self,
+        host: Host,
+        one_time_password: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_for_bg = host.clone();
+        // 先经 FIFO 钥匙串队列读完（Windows 上保证排在刚提交的写入/删除后面），再在后台线程启动客户端。
+        #[cfg(windows)]
+        let pw_rx = if one_time_password.as_ref().is_some_and(|p| !p.is_empty()) {
+            None
+        } else if host.remember {
+            let slot = Slot::of(&host);
+            Some(crate::secret::enqueue(move || slot.read()))
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let _ = &one_time_password;
+
+        cx.spawn_in(window, async move |this, cx| {
+            #[cfg(windows)]
+            let (pw, keychain_miss) = if let Some(pw) = one_time_password.filter(|p| !p.is_empty()) {
+                (Some(pw), false)
+            } else if let Some(rx) = pw_rx {
+                match rx.await {
+                    Ok(Ok(Some(pw))) if !pw.is_empty() => (Some(pw), false),
+                    _ => (None, true),
+                }
+            } else {
+                (None, false)
+            };
+            #[cfg(not(windows))]
+            let (pw, keychain_miss): (Option<String>, bool) = (None, false);
+
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::rdp::launch(&host_for_bg, pw.as_deref()) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(outcome) => {
+                    if this.broken.is_none() && this.hosts.get(host.id).is_some() {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                        let _ = this.hosts.touch(host.id, now.map_or(0, |now| now.as_secs()));
+                    }
+                    let msg = if keychain_miss {
+                        format!(
+                            "已通过 {} 打开「{}」（未读到已保存密码，请在远程桌面窗口中输入）",
+                            outcome.client_name, host.name
+                        )
+                    } else if outcome.dpapi_fallback {
+                        format!(
+                            "已通过 {} 打开「{}」（本机凭据加密未生效，请在远程桌面窗口中输入密码）",
+                            outcome.client_name, host.name
+                        )
+                    } else {
+                        format!("已通过 {} 打开「{}」", outcome.client_name, host.name)
+                    };
+                    let note = Notification::new().message(msg).with_type(NotificationType::Success);
+                    window.push_notification(note, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.warn(err, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 打开一个本机终端标签。
@@ -568,13 +646,35 @@ impl AppView {
         window.push_notification(note, cx);
     }
 
-    /// 存进系统钥匙串。存不进去要说一声，不影响这次连接。
+    /// 存进系统钥匙串（登录成功后调用）。存不进去要说一声，不影响这次连接。
     pub(super) fn keep(&self, slot: Slot, secret: String, window: &mut Window, cx: &mut Context<Self>) {
-        let writing = cx.background_executor().spawn(async move { slot.write(&secret) });
+        self.keep_with_notice(slot, secret, copy::KEYCHAIN_FAILED, window, cx);
+    }
+
+    /// 存进系统钥匙串（仅保存表单或 RDP 保存时调用）。
+    pub(super) fn keep_saved(
+        &self,
+        slot: Slot,
+        secret: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_with_notice(slot, secret, copy::KEYCHAIN_SAVE_FAILED, window, cx);
+    }
+
+    fn keep_with_notice(
+        &self,
+        slot: Slot,
+        secret: String,
+        prefix: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let writing = crate::secret::enqueue(move || slot.write(&secret));
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(err) = writing.await {
+            if let Ok(Err(err)) = writing.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.warn(format!("{}\n{err}", copy::KEYCHAIN_FAILED), window, cx)
+                    this.warn(format!("{prefix}\n{err}"), window, cx)
                 });
             }
         })
@@ -586,9 +686,9 @@ impl AppView {
         if self.hosts.hosts().iter().any(|host| host.remember && Slot::of(host) == slot) {
             return;
         }
-        let deleting = cx.background_executor().spawn(async move { slot.delete() });
+        let deleting = crate::secret::enqueue(move || slot.delete());
         cx.spawn_in(window, async move |this, cx| {
-            if let Err(err) = deleting.await {
+            if let Ok(Err(err)) = deleting.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.warn(format!("旧密码没能从钥匙串里删掉：{err}"), window, cx)
                 });

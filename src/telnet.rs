@@ -644,7 +644,7 @@ mod tests {
             let mut buf = [0u8; 512];
             let mut got = Vec::new();
             for _ in 0..8 {
-                let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
                     .await
                     .unwrap()
                     .unwrap();

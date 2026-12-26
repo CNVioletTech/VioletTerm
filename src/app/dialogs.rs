@@ -8,7 +8,6 @@ use crate::{
 use form::{Choice, Test, TestState};
 use gpui::{AnyElement, Div, FontWeight, img};
 use gpui_component::{Sizable as _, checkbox::Checkbox, input::Input, select::Select, spinner::Spinner};
-use home::soon;
 
 pub(super) fn field(
     p: &Palette,
@@ -163,6 +162,7 @@ impl AppView {
         };
         let is_ssh = form.protocol == Protocol::Ssh;
         let is_telnet = form.protocol == Protocol::Telnet;
+        let is_rdp = form.protocol == Protocol::Rdp;
         let is_sftp = form.protocol == Protocol::Sftp;
         let is_serial = form.protocol == Protocol::Serial;
         dialog(p, 720.)
@@ -210,7 +210,12 @@ impl AppView {
                                     this.switch_form_protocol(Protocol::Telnet, window, cx)
                                 })),
                             )
-                            .child(soon(kind("k-rdp", "monitor", "RDP 连接", false)))
+                            .child(
+                                clickable(p, kind("k-rdp", "monitor", "RDP 连接", is_rdp))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_form_protocol(Protocol::Rdp, window, cx)
+                                    })),
+                            )
                             .child(
                                 clickable(p, kind("k-sftp", "folder", "SFTP 连接", is_sftp))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -314,6 +319,102 @@ impl AppView {
                 rows.extend(self.secret_fields(form, cx));
                 rows
             }
+            Protocol::Rdp => {
+                let slot_saved = form.rdp_slot_still_saved(cx);
+                let clear_btn = slot_saved.then(|| {
+                    row()
+                        .id("clear-rdp-pw")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover({
+                            let hover = p.danger_soft;
+                            move |s| s.bg(rgb(hover))
+                        })
+                        .child(text("清除已保存密码", 12., p.danger_text))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_rdp_saved_password(window, cx)
+                        }))
+                });
+                let pw_bar = row()
+                    .mt(px(4.))
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        Checkbox::new("rdp-remember")
+                            .label("记住密码")
+                            .checked(form.remember)
+                            .on_click(cx.listener(|this, on: &bool, window, cx| {
+                                let on = *on;
+                                this.edit_form(cx, |form| {
+                                    form.remember = on;
+                                    if on {
+                                        form.rdp_clear_saved = false;
+                                    }
+                                });
+                                this.sync_rdp_pw_placeholder(window, cx);
+                            })),
+                    )
+                    .children(clear_btn)
+                    .when(form.rdp_clear_saved, |this| {
+                        this.child(text("保存后将从系统钥匙串清除旧密码", 12., p.danger_text))
+                    });
+                let client_status = if cfg!(target_os = "macos") {
+                    match form.rdp_client_found {
+                        Some(name) => Some(
+                            row()
+                                .gap(px(5.))
+                                .child(icon("circle-check", 13.5, p.ok))
+                                .child(text(format!("已检测到本机客户端：{name}"), 11.5, p.ok_text)),
+                        ),
+                        None => Some(
+                            row()
+                                .gap(px(5.))
+                                .child(icon("triangle-alert", 13.5, p.warn_text))
+                                .child(text(
+                                    "未检测到 Microsoft Windows App，连接前请先从 Mac App Store 安装",
+                                    11.5,
+                                    p.warn_text,
+                                )),
+                        ),
+                    }
+                } else {
+                    None
+                };
+                vec![
+                    field(p, "服务器名称", &form.name, false).flex_none(),
+                    field(p, "服务器地址", &form.addr, false).flex_none(),
+                    row()
+                        .flex_none()
+                        .gap(px(18.))
+                        .child(field(p, "端口", &form.port, false))
+                        .child(choice(p, "所属分组", &form.group)),
+                    field(p, "Windows 用户名（可选）", &form.rdp_user, false).flex_none(),
+                    field(p, "Windows 登录密码（可选）", &form.rdp_password, true)
+                        .flex_none()
+                        .child(pw_bar),
+                    row()
+                        .flex_none()
+                        .items_start()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .gap(px(9.))
+                        .rounded(px(9.))
+                        .bg(rgb(p.tile))
+                        .border_1()
+                        .border_color(rgb(p.tile_line))
+                        .child(icon("monitor", 16., p.primary).mt(px(1.)))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(text(copy::RDP_NOTE, 12., p.text_2))
+                                .children(client_status),
+                        ),
+                ]
+            }
             Protocol::Telnet => vec![
                 field(p, "设备名称", &form.name, false).flex_none(),
                 field(p, "服务器地址", &form.addr, false).flex_none(),
@@ -393,7 +494,12 @@ impl AppView {
             form.remember,
             cx.listener(|this, on: &bool, _, cx| {
                 let on = *on;
-                this.edit_form(cx, |form| form.remember = on);
+                this.edit_form(cx, |form| {
+                    form.remember = on;
+                    if on {
+                        form.rdp_clear_saved = false;
+                    }
+                });
             }),
         );
         if !key {
@@ -447,7 +553,9 @@ impl AppView {
             )
             .when(form.advanced, |this| {
                 let is_serial = form.protocol == Protocol::Serial;
+                let is_rdp = form.protocol == Protocol::Rdp;
                 let is_ssh_like = matches!(form.protocol, Protocol::Ssh | Protocol::Sftp);
+                let has_proxy_opt = !is_serial && !is_rdp;
                 let picked_proxy = form.selected_proxy_id(cx);
                 let danger_hover = p.danger_soft;
                 let test_label = if is_serial { "测试串口" } else { "测试连接" };
@@ -459,7 +567,7 @@ impl AppView {
                             .child(div().flex_1()),
                     )
                 })
-                .when(!is_serial, |this| {
+                .when(has_proxy_opt, |this| {
                     this.child(
                         col()
                             .gap(px(6.))
@@ -519,6 +627,36 @@ impl AppView {
                                             }))
                                             .build(p),
                                     ),
+                            ),
+                    )
+                })
+                .when(is_rdp, |this| {
+                    this.child(
+                        row()
+                            .gap(px(18.))
+                            .child(choice(p, "显示尺寸", &form.rdp_display))
+                            .child(div().flex_1()),
+                    )
+                    .child(
+                        row()
+                            .gap(px(22.))
+                            .child(
+                                Checkbox::new("rdp-clipboard")
+                                    .label("共享本地剪贴板")
+                                    .checked(form.rdp_clipboard)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.edit_form(cx, |form| form.rdp_clipboard = on);
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("rdp-admin")
+                                    .label("管理员会话（Console）")
+                                    .checked(form.rdp_admin)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        let on = *on;
+                                        this.edit_form(cx, |form| form.rdp_admin = on);
+                                    })),
                             ),
                     )
                 })
@@ -613,6 +751,13 @@ impl AppView {
                     Protocol::Serial => {
                         let cfg = host.serial.clone().unwrap_or_default();
                         format!("串口 · {} · {}", host.addr, cfg.summary())
+                    }
+                    Protocol::Rdp => {
+                        if host.user.is_empty() {
+                            format!("RDP · {}:{}", host.addr, host.port)
+                        } else {
+                            format!("RDP · {}@{}:{}", host.user, host.addr, host.port)
+                        }
                     }
                     Protocol::Ssh | Protocol::Sftp => {
                         format!("{}@{}:{}", host.user, host.addr, host.port)

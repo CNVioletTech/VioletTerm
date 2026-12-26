@@ -40,6 +40,7 @@ impl ParsedHost {
             proxy_id: None,
             auth: self.auth,
             serial: None,
+            rdp: None,
             remember: true,
             last: None,
         }
@@ -545,6 +546,7 @@ mod tests {
             proxy_id: None,
             auth: Auth::Password,
             serial: None,
+            rdp: None,
             remember: true,
             last: None,
         }];

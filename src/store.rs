@@ -26,7 +26,7 @@ pub fn data_dir() -> PathBuf {
 
 pub const DEFAULT_GROUP: &str = "默认分组";
 
-/// 连接协议。第一版 SSH，第二版 SFTP，第三版第一批新增 Telnet 与串口（Serial）。
+/// 连接协议。第一版 SSH，第二版 SFTP，第三版新增 Telnet、串口（Serial）与 RDP 远程桌面。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
@@ -35,6 +35,7 @@ pub enum Protocol {
     Sftp,
     Telnet,
     Serial,
+    Rdp,
 }
 
 impl Protocol {
@@ -44,6 +45,7 @@ impl Protocol {
             Self::Sftp => "SFTP",
             Self::Telnet => "Telnet",
             Self::Serial => "串口",
+            Self::Rdp => "RDP",
         }
     }
 
@@ -52,6 +54,70 @@ impl Protocol {
             Self::Ssh | Self::Sftp => 22,
             Self::Telnet => 23,
             Self::Serial => 0,
+            Self::Rdp => 3389,
+        }
+    }
+}
+
+/// RDP 显示尺寸。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpDisplay {
+    #[default]
+    FullScreen,
+    Fit1920x1080,
+    Fit1600x900,
+    Fit1440x900,
+    Fit1280x800,
+}
+
+impl RdpDisplay {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullScreen => "全屏",
+            Self::Fit1920x1080 => "1920 × 1080",
+            Self::Fit1600x900 => "1600 × 900",
+            Self::Fit1440x900 => "1440 × 900",
+            Self::Fit1280x800 => "1280 × 800",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::FullScreen => "全屏",
+            Self::Fit1920x1080 => "1920×1080",
+            Self::Fit1600x900 => "1600×900",
+            Self::Fit1440x900 => "1440×900",
+            Self::Fit1280x800 => "1280×800",
+        }
+    }
+
+    pub const fn dimensions(self) -> Option<(u16, u16)> {
+        match self {
+            Self::FullScreen => None,
+            Self::Fit1920x1080 => Some((1920, 1080)),
+            Self::Fit1600x900 => Some((1600, 900)),
+            Self::Fit1440x900 => Some((1440, 900)),
+            Self::Fit1280x800 => Some((1280, 800)),
+        }
+    }
+}
+
+/// 仅 `Protocol::Rdp` 使用的远程桌面参数。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdpConfig {
+    pub display: RdpDisplay,
+    pub clipboard: bool,
+    pub admin_session: bool,
+}
+
+impl Default for RdpConfig {
+    fn default() -> Self {
+        Self {
+            display: RdpDisplay::FullScreen,
+            clipboard: true,
+            admin_session: false,
         }
     }
 }
@@ -257,6 +323,9 @@ pub struct Host {
     /// 仅 `Protocol::Serial` 使用的串口参数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<SerialConfig>,
+    /// 仅 `Protocol::Rdp` 使用的远程桌面参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp: Option<RdpConfig>,
     /// 密码或口令要不要存进系统钥匙串。
     #[serde(default)]
     pub remember: bool,
@@ -311,6 +380,13 @@ pub fn normalize_addr(raw: &str) -> String {
         return inner.to_string();
     }
     s.to_string()
+}
+
+/// RDP 用户名里禁止出现的字符：任何控制字符、Unicode 行/段分隔符、BOM 以及除普通空格外的空白符。
+pub fn is_bad_rdp_user_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}')
+        || (c.is_whitespace() && c != ' ')
 }
 
 /// 校验监听/目标主机地址（接受合法 IPv4/IPv6 或干净域名，拒绝带端口、空格、控制字符或 Shell 特殊符号）。
@@ -394,6 +470,7 @@ impl HostStore {
                     let mut cfg = host.serial.take().unwrap_or_default();
                     cfg.sanitize();
                     host.serial = Some(cfg);
+                    host.rdp = None;
                 }
                 Protocol::Telnet => {
                     host.addr = normalize_addr(&host.addr);
@@ -404,6 +481,29 @@ impl HostStore {
                     host.auth = Auth::Password;
                     host.remember = false;
                     host.serial = None;
+                    host.rdp = None;
+                }
+                Protocol::Rdp => {
+                    host.addr = normalize_addr(&host.addr);
+                    if host.port == 0 {
+                        host.port = Protocol::Rdp.default_port();
+                    }
+                    let cleaned: String = host
+                        .user
+                        .trim()
+                        .chars()
+                        .filter(|&c| !is_bad_rdp_user_char(c))
+                        .collect();
+                    // 截断到最多 256 字节并停在合法 UTF-8 字符边界。
+                    let mut end = cleaned.len().min(256);
+                    while !cleaned.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    host.user = cleaned[..end].to_string();
+                    host.proxy_id = None;
+                    host.auth = Auth::Password;
+                    host.serial = None;
+                    host.rdp = Some(host.rdp.take().unwrap_or_default());
                 }
                 Protocol::Ssh | Protocol::Sftp => {
                     host.addr = normalize_addr(&host.addr);
@@ -411,6 +511,7 @@ impl HostStore {
                         host.port = host.protocol.default_port();
                     }
                     host.serial = None;
+                    host.rdp = None;
                 }
             }
         }
@@ -1100,6 +1201,7 @@ mod tests {
             proxy_id: None,
             auth: Auth::Key("/tmp/key".into()),
             serial: None,
+            rdp: None,
             remember: true,
             last: None,
         }
@@ -1272,6 +1374,7 @@ mod tests {
                 proxy_id: None,
                 auth: Auth::Password,
                 serial: None,
+                rdp: None,
                 remember: true,
                 last: None,
             })
@@ -1294,6 +1397,28 @@ mod tests {
                     stop_bits: 2,
                     flow: SerialFlow::RtsCts,
                 }),
+                rdp: None,
+                remember: true,
+                last: None,
+            })
+            .unwrap();
+        let rdp = store
+            .put(Host {
+                id: 0,
+                name: "Windows 办公机".into(),
+                addr: "[::1]".into(),
+                port: 0,
+                user: " Administrator\n".into(),
+                group: DEFAULT_GROUP.into(),
+                protocol: Protocol::Rdp,
+                proxy_id: Some(9),
+                auth: Auth::Key("/ignored".into()),
+                serial: None,
+                rdp: Some(RdpConfig {
+                    display: RdpDisplay::Fit1920x1080,
+                    clipboard: false,
+                    admin_session: true,
+                }),
                 remember: true,
                 last: None,
             })
@@ -1312,6 +1437,19 @@ mod tests {
         assert_eq!(loaded_sr.proxy_id, None);
         assert!(!loaded_sr.remember);
         assert_eq!(loaded_sr.serial.as_ref().unwrap().summary(), "115200 7E2");
+
+        let loaded_rdp = reopened.get(rdp.id).unwrap();
+        assert_eq!(loaded_rdp.protocol, Protocol::Rdp);
+        assert_eq!(loaded_rdp.addr, "::1");
+        assert_eq!(loaded_rdp.port, 3389);
+        assert_eq!(loaded_rdp.user, "Administrator");
+        assert_eq!(loaded_rdp.proxy_id, None);
+        assert_eq!(loaded_rdp.auth, Auth::Password);
+        assert!(loaded_rdp.remember);
+        let rcfg = loaded_rdp.rdp.as_ref().unwrap();
+        assert_eq!(rcfg.display, RdpDisplay::Fit1920x1080);
+        assert!(!rcfg.clipboard);
+        assert!(rcfg.admin_session);
         fs::remove_dir_all(dir).unwrap();
     }
 
