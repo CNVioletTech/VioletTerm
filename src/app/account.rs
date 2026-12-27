@@ -39,6 +39,24 @@ pub(super) struct SyncSession {
     pub remote_meta: Option<VaultMeta>,
     /// 后台检查发现云端有更新或冲突时置为 true，在顶栏标提示点。
     pub attention: bool,
+    /// 当前账号在同步服务端上的云端 AI 额度与可用模型快照。
+    pub ai_quota: Option<sync::CloudAiQuota>,
+}
+
+fn merge_ai_quota(
+    prev: Option<sync::CloudAiQuota>,
+    next: Option<sync::CloudAiQuota>,
+) -> Option<sync::CloudAiQuota> {
+    match (prev, next) {
+        (Some(old), Some(mut fresh)) => {
+            if fresh.recent.is_empty() && !old.recent.is_empty() {
+                fresh.recent = old.recent;
+            }
+            Some(fresh)
+        }
+        (old, None) => old,
+        (None, fresh) => fresh,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -567,14 +585,15 @@ impl AppView {
                 sync::login(&url_bg, &email_bg, &pw).await?
             };
             let vault = sync::get_vault(&url_bg, &auth.token).await.ok().flatten();
-            Ok::<_, SyncError>((auth, vault))
+            let ai_quota = sync::ai_quota(&url_bg, &auth.token).await.ok();
+            Ok::<_, SyncError>((auth, vault, ai_quota))
         });
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let Ok(res) = rx.await else {
                 return;
             };
-            let (auth, remote_vault) = match res {
+            let (auth, remote_vault, ai_quota) = match res {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
@@ -635,6 +654,7 @@ impl AppView {
                     updated_at: v.updated_at,
                     size_bytes: (v.ciphertext_b64.len() * 3) / 4,
                 });
+                this.sync_session_gen = this.sync_session_gen.wrapping_add(1);
                 this.sync_session = Some(SyncSession {
                     server_url: url.clone(),
                     email: auth.email.clone(),
@@ -642,6 +662,7 @@ impl AppView {
                     unlocked: None,
                     remote_meta,
                     attention: false,
+                    ai_quota,
                 });
 
                 let Some(Dialog::Account(modal)) = &mut this.dialog else {
@@ -760,6 +781,11 @@ impl AppView {
                             .as_ref()
                             .filter(|s| s.server_url == url && s.email == email)
                             .and_then(|s| s.unlocked.clone());
+                        let existing_ai = this
+                            .sync_session
+                            .as_ref()
+                            .filter(|s| s.server_url == url && s.email == email)
+                            .and_then(|s| s.ai_quota.clone());
                         let attention = me
                             .vault
                             .as_ref()
@@ -771,6 +797,7 @@ impl AppView {
                             unlocked: existing_unlocked,
                             remote_meta: me.vault,
                             attention,
+                            ai_quota: merge_ai_quota(existing_ai, me.ai),
                         });
                         if let Some(Dialog::Account(modal)) = &mut this.dialog
                             && modal.op_gen == op_id
@@ -798,7 +825,12 @@ impl AppView {
         }
     }
 
-    fn handle_sync_unauthorized(&mut self, msg: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_sync_unauthorized(
+        &mut self,
+        msg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let url = self.settings.sync.server_url.clone();
         let email = self.settings.sync.email.clone();
         if !url.is_empty() && !email.is_empty() {
@@ -809,8 +841,14 @@ impl AppView {
                 let _ = pslot.delete();
             });
         }
+        self.sync_session_gen = self.sync_session_gen.wrapping_add(1);
         self.sync_session = None;
         self.settings.sync.clear_account();
+        if self.settings.ai.mode == crate::store::AiMode::Cloud {
+            self.stop_cloud_ai_streams();
+            self.settings.ai.mode = crate::store::AiMode::Local;
+            self.refresh_ai_placeholders(window, cx);
+        }
         let _ = self.settings.save(&data_dir());
         let auth_form = self.build_auth_form(&url, &email, false, window, cx);
         if let Some(Dialog::Account(modal)) = &mut self.dialog {
@@ -926,6 +964,17 @@ impl AppView {
             .replace_all(payload.shortcuts.clone())
             .map_err(|err| format!("写入同步快捷命令失败：{err}"))?;
         payload.settings.apply_into(&mut self.settings);
+        if self.settings.ai.mode == crate::store::AiMode::Cloud
+            && (!self.settings.sync.is_logged_in()
+                || self
+                    .sync_session
+                    .as_ref()
+                    .and_then(|s| s.ai_quota.as_ref())
+                    .is_some_and(|q| !q.enabled))
+        {
+            self.settings.ai.mode = crate::store::AiMode::Local;
+        }
+        self.refresh_ai_placeholders(window, cx);
         let active_theme = self.settings.resolved_theme(self.system_dark);
         apply_theme(active_theme, cx);
         cx.set_global(
@@ -1383,6 +1432,11 @@ impl AppView {
                                 updated_at: remote.updated_at,
                                 size_bytes: (remote.ciphertext_b64.len() * 3) / 4,
                             };
+                            let existing_ai = this
+                                .sync_session
+                                .as_ref()
+                                .filter(|s| s.server_url == url && s.email == email)
+                                .and_then(|s| s.ai_quota.clone());
                             this.sync_session = Some(SyncSession {
                                 server_url: url,
                                 email,
@@ -1390,6 +1444,7 @@ impl AppView {
                                 unlocked: Some(key),
                                 remote_meta: Some(meta),
                                 attention: true,
+                                ai_quota: existing_ai,
                             });
                             if let Some(Dialog::Account(modal)) = &mut this.dialog
                                 && modal.op_gen == op_id
@@ -1437,6 +1492,11 @@ impl AppView {
         if let Some(h) = local_hash {
             self.settings.sync.last_local_hash = h;
         }
+        let existing_ai = self
+            .sync_session
+            .as_ref()
+            .filter(|s| s.server_url == url && s.email == email)
+            .and_then(|s| s.ai_quota.clone());
         let _ = self.settings.save(&data_dir());
         self.sync_session = Some(SyncSession {
             server_url: url.to_string(),
@@ -1445,7 +1505,99 @@ impl AppView {
             unlocked: Some(key),
             remote_meta: Some(meta),
             attention: false,
+            ai_quota: existing_ai,
         });
+    }
+
+    pub(super) fn apply_cloud_ai_quota(
+        &mut self,
+        expected_gen: u64,
+        url: &str,
+        email: &str,
+        token: Zeroizing<String>,
+        quota: sync::CloudAiQuota,
+    ) {
+        if self.sync_session_gen != expected_gen
+            || self.settings.sync.server_url != url
+            || self.settings.sync.email != email
+        {
+            return;
+        }
+        if let Some(sess) = &mut self.sync_session
+            && sess.server_url == url
+            && sess.email == email
+        {
+            sess.ai_quota = Some(quota);
+        } else {
+            self.sync_session = Some(SyncSession {
+                server_url: url.to_string(),
+                email: email.to_string(),
+                token,
+                unlocked: None,
+                remote_meta: None,
+                attention: false,
+                ai_quota: Some(quota),
+            });
+        }
+    }
+
+    pub(super) fn apply_cloud_quota_update(
+        &mut self,
+        expected_gen: u64,
+        url: &str,
+        email: &str,
+        token: Option<Zeroizing<String>>,
+        upd: &crate::ai::CloudQuotaUpdate,
+    ) {
+        if self.sync_session_gen != expected_gen
+            || self.settings.sync.server_url != url
+            || self.settings.sync.email != email
+        {
+            return;
+        }
+        if self.sync_session.is_none()
+            && let Some(tok) = token
+        {
+            self.sync_session = Some(SyncSession {
+                server_url: url.to_string(),
+                email: email.to_string(),
+                token: tok,
+                unlocked: None,
+                remote_meta: None,
+                attention: false,
+                ai_quota: None,
+            });
+        }
+        let Some(sess) = &mut self.sync_session else {
+            return;
+        };
+        if sess.server_url != url || sess.email != email {
+            return;
+        }
+        let q = sess.ai_quota.get_or_insert_with(|| sync::CloudAiQuota {
+            enabled: true,
+            ..Default::default()
+        });
+        q.enabled = true;
+        q.quota_limit = upd.quota_limit;
+        q.quota_used = upd.quota_used;
+        q.quota_remaining = upd.quota_remaining;
+        q.tokens_used = upd.tokens_used;
+        if upd.request_tokens > 0 && !upd.model.is_empty() {
+            q.recent.insert(
+                0,
+                sync::CloudAiUsageItem {
+                    id: 0,
+                    model: upd.model.clone(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: upd.request_tokens,
+                    quota_cost: 1,
+                    created_at: SyncPayload::now_secs() as i64,
+                },
+            );
+            q.recent.truncate(20);
+        }
     }
 
     /// 打开「修改主口令」子界面。
@@ -1934,6 +2086,11 @@ impl AppView {
                     }
                 } else if !remote_newer {
                     // 云端未变、仅本机有改动：直接走常规加密上传，不误弹冲突框。
+                    let existing_ai = this
+                        .sync_session
+                        .as_ref()
+                        .filter(|s| s.server_url == url && s.email == email)
+                        .and_then(|s| s.ai_quota.clone());
                     this.sync_session = Some(SyncSession {
                         server_url: url,
                         email,
@@ -1941,6 +2098,7 @@ impl AppView {
                         unlocked: Some(derived),
                         remote_meta: Some(meta),
                         attention: false,
+                        ai_quota: existing_ai,
                     });
                     if let Some(Dialog::Account(modal)) = &mut this.dialog
                         && modal.op_gen == op_id
@@ -1953,6 +2111,11 @@ impl AppView {
                     this.trigger_sync(window, cx);
                     return;
                 } else {
+                    let existing_ai = this
+                        .sync_session
+                        .as_ref()
+                        .filter(|s| s.server_url == url && s.email == email)
+                        .and_then(|s| s.ai_quota.clone());
                     this.sync_session = Some(SyncSession {
                         server_url: url,
                         email,
@@ -1960,6 +2123,7 @@ impl AppView {
                         unlocked: Some(derived),
                         remote_meta: Some(meta),
                         attention: true,
+                        ai_quota: existing_ai,
                     });
                     if let Some(Dialog::Account(modal)) = &mut this.dialog
                         && modal.op_gen == op_id
@@ -2255,7 +2419,13 @@ impl AppView {
                 }
             });
         }
+        self.sync_session_gen = self.sync_session_gen.wrapping_add(1);
         self.settings.sync.clear_account();
+        if self.settings.ai.mode == crate::store::AiMode::Cloud {
+            self.stop_cloud_ai_streams();
+            self.settings.ai.mode = crate::store::AiMode::Local;
+            self.refresh_ai_placeholders(window, cx);
+        }
         let _ = self.settings.save(&data_dir());
 
         let form = self.build_auth_form(&url, "", false, window, cx);
@@ -2301,10 +2471,15 @@ impl AppView {
     }
 
     /// 渲染个人中心主弹窗及各个子视图。
-    pub(super) fn account_dialog(&self, modal: &AccountModal, cx: &mut Context<Self>) -> Div {
+    pub(super) fn account_dialog(
+        &self,
+        modal: &AccountModal,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match &modal.view {
             AccountView::Auth(form) => self.render_auth_modal(modal, form, cx),
-            AccountView::Overview => self.render_overview_modal(modal, cx),
+            AccountView::Overview => self.render_overview_modal(modal, window, cx),
             AccountView::SetPassphrase(form) => self.render_set_passphrase_modal(modal, form, cx),
             AccountView::Unlock(form) => self.render_unlock_modal(modal, form, cx),
             AccountView::ConfirmRebuild { remote_version } => {
@@ -2606,7 +2781,12 @@ impl AppView {
             )
     }
 
-    fn render_overview_modal(&self, modal: &AccountModal, cx: &mut Context<Self>) -> Div {
+    fn render_overview_modal(
+        &self,
+        modal: &AccountModal,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = theme::current(cx);
         let sync_cfg = &self.settings.sync;
         let unlocked = self
@@ -2716,7 +2896,10 @@ impl AppView {
         };
 
         let busy = modal.is_busy();
+        let max_h = (f32::from(window.viewport_size().height) - 48.0).max(400.0);
         dialog(p, 680.)
+            .max_h(px(max_h))
+            .overflow_hidden()
             .child(
                 row()
                     .flex_none()
@@ -2740,6 +2923,10 @@ impl AppView {
             )
             .child(
                 col()
+                    .id("account-overview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(24.))
                     .pt(px(18.))
                     .pb(px(20.))
@@ -2802,8 +2989,8 @@ impl AppView {
                     // 同步状态卡
                     .child(
                         col()
-                            .p(px(14.))
-                            .gap(px(11.))
+                            .p(px(12.))
+                            .gap(px(9.))
                             .rounded(px(11.))
                             .bg(rgb(p.tile))
                             .border_1()
@@ -2849,7 +3036,7 @@ impl AppView {
                                                 this.child(
                                                     button("lock-passphrase", "锁定口令")
                                                         .icon("lock")
-                                                        .height(34.)
+                                                        .height(32.)
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.lock_sync_passphrase(window, cx)
                                                         }))
@@ -2859,7 +3046,7 @@ impl AppView {
                                             .child(
                                                 button("sync-now", primary_label)
                                                     .icon(if has_vault { "refresh-cw" } else { "cloud-upload" })
-                                                    .height(34.)
+                                                    .height(32.)
                                                     .primary()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.trigger_sync(window, cx)
@@ -2871,16 +3058,16 @@ impl AppView {
                             .child(
                                 row()
                                     .px(px(10.))
-                                    .py(px(8.))
+                                    .py(px(7.))
                                     .gap(px(7.))
                                     .rounded(px(8.))
                                     .bg(rgb(p.card))
                                     .border_1()
                                     .border_color(rgb(p.line))
-                                    .child(icon("shield-check", 15., p.primary))
+                                    .child(icon("shield-check", 14., p.primary))
                                     .child(
                                         text(
-                                            "所有配置先在本机用你的「同步主口令」加密（Argon2id + AES-256-GCM）后再上传，服务器看不到明文，也无法帮你找回主口令。",
+                                            "配置先在本机用主口令加密（Argon2id + AES-256-GCM）再上传，服务器看不到明文，也无法找回主口令。",
                                             11.5,
                                             p.text_2,
                                         )
@@ -2889,6 +3076,135 @@ impl AppView {
                                     ),
                             ),
                     )
+                    // 云端 AI 额度联动卡片
+                    .child({
+                        let ai_q = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
+                        let cloud_active = self.settings.ai.mode == crate::store::AiMode::Cloud;
+                        let (badge_txt, badge_bg, badge_fg, summary, ratio, bar_color) = match ai_q {
+                            Some(q) if q.enabled => {
+                                let ratio = if q.quota_limit == 0 {
+                                    0.0
+                                } else {
+                                    (q.quota_remaining as f32 / q.quota_limit as f32).clamp(0.0, 1.0)
+                                };
+                                let model = q.active_model(&self.settings.ai.cloud_model);
+                                let (bt, bbg, bfg) = if q.quota_remaining == 0 {
+                                    ("额度已用完", p.danger_soft, p.danger_text)
+                                } else if cloud_active {
+                                    ("使用中", p.ok_soft, p.ok_text)
+                                } else {
+                                    ("已开通", p.active, p.primary)
+                                };
+                                let bc = if q.quota_remaining == 0 {
+                                    p.danger
+                                } else if ratio <= 0.15 {
+                                    p.warn_text
+                                } else {
+                                    p.primary
+                                };
+                                (
+                                    bt,
+                                    bbg,
+                                    bfg,
+                                    format!("剩余 {} / {} 次 · 当前模型 {model}", q.quota_remaining, q.quota_limit),
+                                    ratio,
+                                    bc,
+                                )
+                            }
+                            Some(_) => (
+                                "未开启",
+                                p.badge,
+                                p.text_3,
+                                "当前同步服务器暂未开启云端 AI 中转，可使用本地指南或自定义模型".into(),
+                                0.0,
+                                p.line,
+                            ),
+                            None => (
+                                "读取中",
+                                p.badge,
+                                p.text_3,
+                                "正在向服务端查询当前账号的云端 AI 额度…".into(),
+                                0.0,
+                                p.line,
+                            ),
+                        };
+                        let highlight = ai_q.is_some_and(|q| q.enabled) && cloud_active;
+                        col()
+                            .px(px(14.))
+                            .py(px(11.))
+                            .gap(px(8.))
+                            .rounded(px(11.))
+                            .bg(rgb(if highlight { p.active } else { p.tile }))
+                            .border_1()
+                            .border_color(rgb(if highlight { p.primary } else { p.tile_line }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(10.))
+                                            .child(
+                                                row()
+                                                    .flex_none()
+                                                    .justify_center()
+                                                    .size(px(30.))
+                                                    .rounded(px(8.))
+                                                    .bg(rgb(p.tint_blue.0))
+                                                    .child(icon("sparkles", 16., p.tint_blue.1)),
+                                            )
+                                            .child(
+                                                col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(1.))
+                                                    .child(
+                                                        row()
+                                                            .gap(px(7.))
+                                                            .child(
+                                                                text("云端 AI 额度", 13., p.text)
+                                                                    .font_weight(FontWeight::SEMIBOLD),
+                                                            )
+                                                            .child(pill(p, None, badge_txt, badge_bg, badge_fg)),
+                                                    )
+                                                    .child(text(summary, 11.5, p.text_2).truncate()),
+                                            ),
+                                    )
+                                    .child(
+                                        button("account-open-ai", "查看明细与设置")
+                                            .icon("sliders-horizontal")
+                                            .height(30.)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.dialog = None;
+                                                this.open_ai_settings(
+                                                    Some(ai::AiSettingsTab::Cloud),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .build(p),
+                                    ),
+                            )
+                            .when(ai_q.is_some_and(|q| q.enabled), |this| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(rgb(p.field_line))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(if ratio <= 0.0 { 1.0 } else { ratio }))
+                                                .rounded_full()
+                                                .bg(rgb(bar_color)),
+                                        ),
+                                )
+                            })
+                    })
                     // 同步内容清单 2x2
                     .child(
                         col()
@@ -3668,15 +3984,17 @@ impl AppView {
             )
     }
 
-    /// 供软件启动时做一次轻量的自动同步检查（仅在用户主动开启 `auto_sync` 且已记住主口令时触发）。
+    /// 供软件启动时做一次轻量的自动同步检查（或云端 AI 模式冷启动额度水合）。
     pub(super) fn maybe_startup_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let want_sync = self.settings.sync.auto_sync && self.settings.sync.remember_passphrase;
+        let want_cloud_ai = self.settings.ai.mode == crate::store::AiMode::Cloud;
         if cfg!(feature = "selftest")
             || !self.settings.sync.is_logged_in()
-            || !self.settings.sync.auto_sync
-            || !self.settings.sync.remember_passphrase
+            || (!want_sync && !want_cloud_ai)
         {
             return;
         }
+        let expected_gen = self.sync_session_gen;
         let url = self.settings.sync.server_url.clone();
         let email = self.settings.sync.email.clone();
         let base_version = self.settings.sync.base_version;
@@ -3696,7 +4014,10 @@ impl AppView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.settings.sync.server_url != url || this.settings.sync.email != email {
+                if this.sync_session_gen != expected_gen
+                    || this.settings.sync.server_url != url
+                    || this.settings.sync.email != email
+                {
                     return;
                 }
                 let existing_unlocked = this
@@ -3704,10 +4025,16 @@ impl AppView {
                     .as_ref()
                     .filter(|s| s.server_url == url && s.email == email)
                     .and_then(|s| s.unlocked.clone());
-                let attention = me
-                    .vault
+                let existing_ai = this
+                    .sync_session
                     .as_ref()
-                    .is_some_and(|v| v.version != base_version);
+                    .filter(|s| s.server_url == url && s.email == email)
+                    .and_then(|s| s.ai_quota.clone());
+                let attention = want_sync
+                    && me
+                        .vault
+                        .as_ref()
+                        .is_some_and(|v| v.version != base_version);
                 this.sync_session = Some(SyncSession {
                     server_url: url,
                     email: me.email,
@@ -3715,6 +4042,7 @@ impl AppView {
                     unlocked: existing_unlocked,
                     remote_meta: me.vault,
                     attention,
+                    ai_quota: merge_ai_quota(existing_ai, me.ai),
                 });
                 cx.notify();
             });

@@ -49,7 +49,7 @@ pub(super) fn problem(p: &Palette, error: &Option<SharedString>) -> Option<Div> 
 }
 
 impl AppView {
-    pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = theme::current(cx);
         let content = match self.dialog.as_ref()? {
             Dialog::Form(form) => self.form_dialog(form, cx),
@@ -62,8 +62,8 @@ impl AppView {
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
             Dialog::Settings(prefs) => self.settings_dialog(prefs, cx),
-            Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, cx),
-            Dialog::Account(modal) => self.account_dialog(modal, cx),
+            Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, window, cx),
+            Dialog::Account(modal) => self.account_dialog(modal, window, cx),
             Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
         };
         let checking = match self.dialog.as_ref()? {

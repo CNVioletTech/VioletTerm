@@ -490,6 +490,7 @@ pub async fn pose(
                     provider: "DeepSeek".into(),
                     base_url: mock.base_url.clone(),
                     model: "deepseek-chat".into(),
+                    cloud_model: String::new(),
                     has_api_key: false,
                     include_context: false,
                 };

@@ -848,10 +848,16 @@ impl AppView {
                             p,
                             stat(
                                 "s-ai",
-                                "bot",
+                                if self.settings.ai.mode == crate::store::AiMode::Cloud
+                                    && self.settings.sync.is_logged_in()
+                                {
+                                    "cloud"
+                                } else {
+                                    "bot"
+                                },
                                 p.tint_orange,
                                 "AI 助手",
-                                self.settings.ai.home_label(),
+                                self.ai_home_label(),
                             )
                             .child(icon("chevron-right", 14., p.text_3)),
                         )

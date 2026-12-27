@@ -306,6 +306,8 @@ pub struct AppView {
     unlocking: Option<Task<()>>,
     /// 当前已登录的端到端加密云同步会话（令牌与派生密钥仅驻留内存并在锁定/退出时零化）。
     sync_session: Option<SyncSession>,
+    /// 单调递增的云同步账号代次（登录/退出/401 时递增），防止旧异步回调误伤新会话。
+    sync_session_gen: u64,
     _search: Subscription,
     _appearance: Subscription,
 }
@@ -385,6 +387,7 @@ impl AppView {
             menu: None,
             unlocking: None,
             sync_session: None,
+            sync_session_gen: 0,
             _search,
             _appearance,
         };
@@ -1014,7 +1017,7 @@ impl Render for AppView {
                     .child(page),
             )
             .children(self.question_dialog(cx))
-            .children(self.render_dialog(cx))
+            .children(self.render_dialog(window, cx))
             .children(self.render_forward_key_dialog(cx))
             .children(self.render_quit_dialog(cx))
             .children(self.render_menu())

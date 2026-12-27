@@ -1,4 +1,4 @@
-//! SQLite 存储层：用户、会话令牌哈希与乐观锁密文同步仓库。
+//! SQLite 存储层：用户、会话令牌哈希、乐观锁密文同步仓库与云端 AI 额度/消耗明细。
 //! 服务器只存密码的 Argon2id 哈希、会话令牌的 SHA-256 哈希和客户端发来的端到端密文，绝不接触明文主口令或同步明文。
 
 use anyhow::{Context as _, Result};
@@ -9,6 +9,9 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub const DEFAULT_AI_QUOTA: u64 = 200;
+pub const MAX_AI_QUOTA: u64 = 1_000_000;
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -59,10 +62,53 @@ pub enum PutVaultResult {
     Conflict(Option<VaultRecord>),
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiQuotaSnapshot {
+    pub quota_limit: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+    pub tokens_used: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiUsageRow {
+    pub id: i64,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub quota_cost: u64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserQuotaSummary {
+    pub email: String,
+    pub quota_limit: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+    pub tokens_used: u64,
+}
+
 pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(());
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+    Ok(())
 }
 
 impl Db {
@@ -106,7 +152,10 @@ impl Db {
                 email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                ai_quota_cents INTEGER NOT NULL DEFAULT 0
+                ai_quota_cents INTEGER NOT NULL DEFAULT 0,
+                ai_quota_limit INTEGER NOT NULL DEFAULT 200,
+                ai_quota_used INTEGER NOT NULL DEFAULT 0,
+                ai_tokens_used INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -127,19 +176,40 @@ impl Db {
                 updated_at INTEGER NOT NULL,
                 client_meta TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS ai_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                quota_cost INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_usage_user ON ai_usage(user_id, id DESC);
             "#,
         )?;
+        // 兼容第三批已建好的旧库，幂等补齐云端 AI 额度列。
+        ensure_column(&conn, "users", "ai_quota_limit", "INTEGER NOT NULL DEFAULT 200")?;
+        ensure_column(&conn, "users", "ai_quota_used", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "users", "ai_tokens_used", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
     }
 
-    pub fn create_user(&self, email: &str, password_hash: &str) -> Result<Option<UserRow>> {
+    pub fn create_user(
+        &self,
+        email: &str,
+        password_hash: &str,
+        default_quota: u64,
+    ) -> Result<Option<UserRow>> {
         let now = now_secs();
+        let quota_limit = default_quota.min(MAX_AI_QUOTA) as i64;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = conn.execute(
-            "INSERT INTO users (email, password_hash, created_at) VALUES (?1, ?2, ?3)",
-            params![email, password_hash, now],
+            "INSERT INTO users (email, password_hash, created_at, ai_quota_limit) VALUES (?1, ?2, ?3, ?4)",
+            params![email, password_hash, now, quota_limit],
         );
         match res {
             Ok(_) => {
@@ -182,7 +252,6 @@ impl Db {
         let now = now_secs();
         let expires_at = now.saturating_add(ttl_secs);
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // 顺手清理过期会话，并限制单用户最多同时保活 16 个设备令牌。
         let _ = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now]);
         conn.execute(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
@@ -324,6 +393,224 @@ impl Db {
             }
         }
     }
+
+    // ────────────────────────── 云端 AI 额度与消耗明细 ──────────────────────────
+
+    pub fn get_ai_quota(&self, user_id: i64) -> Result<AiQuotaSnapshot> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        read_quota_in(&conn, user_id)
+    }
+
+    pub fn list_ai_usage(&self, user_id: i64, limit: usize) -> Result<Vec<AiUsageRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, model, prompt_tokens, completion_tokens, total_tokens, quota_cost, created_at
+             FROM ai_usage WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![user_id, limit.min(50) as i64], |row| {
+            Ok(AiUsageRow {
+                id: row.get(0)?,
+                model: row.get(1)?,
+                prompt_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                completion_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                total_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                quota_cost: row.get::<_, i64>(5)?.max(0) as u64,
+                created_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 原子预扣 1 次 AI 额度：成功返回 `Ok(Ok(after))`，额度耗尽返回 `Ok(Err(current))`。
+    pub fn reserve_ai_quota(&self, user_id: i64) -> Result<std::result::Result<AiQuotaSnapshot, AiQuotaSnapshot>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur = read_quota_in(&tx, user_id)?;
+        if cur.quota_used >= cur.quota_limit {
+            tx.commit()?;
+            return Ok(Err(cur));
+        }
+        tx.execute(
+            "UPDATE users SET ai_quota_used = ai_quota_used + 1 WHERE id = ?1",
+            params![user_id],
+        )?;
+        let after = read_quota_in(&tx, user_id)?;
+        tx.commit()?;
+        Ok(Ok(after))
+    }
+
+    /// 上游失败或未输出正文时退还预扣的 1 次额度。
+    pub fn refund_ai_quota(&self, user_id: i64) -> Result<AiQuotaSnapshot> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE users SET ai_quota_used = MAX(0, ai_quota_used - 1) WHERE id = ?1",
+            params![user_id],
+        )?;
+        let after = read_quota_in(&tx, user_id)?;
+        tx.commit()?;
+        Ok(after)
+    }
+
+    /// 记录一次成功完成的 AI 请求消耗并保留最近 50 条明细。
+    pub fn record_ai_usage(
+        &self,
+        user_id: i64,
+        model: &str,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    ) -> Result<AiQuotaSnapshot> {
+        const MAX_REQ_TOKENS: u64 = 100_000_000;
+        let pt = prompt_tokens.min(MAX_REQ_TOKENS);
+        let ct = completion_tokens.min(MAX_REQ_TOKENS);
+        let tt = total_tokens.min(MAX_REQ_TOKENS);
+        let now = now_secs();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur_tokens: i64 = tx.query_row(
+            "SELECT ai_tokens_used FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        let next_tokens = (cur_tokens.max(0) as u64)
+            .saturating_add(tt)
+            .min(i64::MAX as u64) as i64;
+        tx.execute(
+            "UPDATE users SET ai_tokens_used = ?2 WHERE id = ?1",
+            params![user_id, next_tokens],
+        )?;
+        tx.execute(
+            "INSERT INTO ai_usage (user_id, model, prompt_tokens, completion_tokens, total_tokens, quota_cost, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![user_id, model, pt as i64, ct as i64, tt as i64, now],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM ai_usage WHERE user_id = ?1 AND id NOT IN (
+                SELECT id FROM ai_usage WHERE user_id = ?1 ORDER BY id DESC LIMIT 50
+             )",
+            params![user_id],
+        );
+        let snap = read_quota_in(&tx, user_id)?;
+        tx.commit()?;
+        Ok(snap)
+    }
+
+    // ────────────────────────── 管理员 CLI 额度操作 ──────────────────────────
+
+    pub fn list_all_quotas(&self) -> Result<Vec<UserQuotaSummary>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT email, ai_quota_limit, ai_quota_used, ai_tokens_used FROM users ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let limit = row.get::<_, i64>(1)?.max(0) as u64;
+            let used = row.get::<_, i64>(2)?.max(0) as u64;
+            let tokens = row.get::<_, i64>(3)?.max(0) as u64;
+            Ok(UserQuotaSummary {
+                email: row.get(0)?,
+                quota_limit: limit,
+                quota_used: used,
+                quota_remaining: limit.saturating_sub(used),
+                tokens_used: tokens,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_user_quota(&self, email: &str, new_limit: u64) -> Result<Option<AiQuotaSnapshot>> {
+        let limit = new_limit.min(MAX_AI_QUOTA) as i64;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE users SET ai_quota_limit = ?2 WHERE email = ?1",
+            params![email.trim().to_ascii_lowercase(), limit],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let uid: i64 = tx.query_row(
+            "SELECT id FROM users WHERE email = ?1",
+            params![email.trim().to_ascii_lowercase()],
+            |r| r.get(0),
+        )?;
+        let snap = read_quota_in(&tx, uid)?;
+        tx.commit()?;
+        Ok(Some(snap))
+    }
+
+    pub fn add_user_quota(&self, email: &str, delta: i64) -> Result<Option<AiQuotaSnapshot>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let uid_opt: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT id, ai_quota_limit FROM users WHERE email = ?1",
+                params![email.trim().to_ascii_lowercase()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((uid, cur_limit)) = uid_opt else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let next = cur_limit.saturating_add(delta).clamp(0, MAX_AI_QUOTA as i64);
+        tx.execute(
+            "UPDATE users SET ai_quota_limit = ?2 WHERE id = ?1",
+            params![uid, next],
+        )?;
+        let snap = read_quota_in(&tx, uid)?;
+        tx.commit()?;
+        Ok(Some(snap))
+    }
+
+    pub fn reset_user_quota_used(&self, email: &str) -> Result<Option<AiQuotaSnapshot>> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE users SET ai_quota_used = 0 WHERE email = ?1",
+            params![email.trim().to_ascii_lowercase()],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let uid: i64 = tx.query_row(
+            "SELECT id FROM users WHERE email = ?1",
+            params![email.trim().to_ascii_lowercase()],
+            |r| r.get(0),
+        )?;
+        let snap = read_quota_in(&tx, uid)?;
+        tx.commit()?;
+        Ok(Some(snap))
+    }
+}
+
+fn read_quota_in(conn: &Connection, user_id: i64) -> Result<AiQuotaSnapshot> {
+    conn.query_row(
+        "SELECT ai_quota_limit, ai_quota_used, ai_tokens_used FROM users WHERE id = ?1",
+        params![user_id],
+        |row| {
+            let limit = row.get::<_, i64>(0)?.max(0) as u64;
+            let used = row.get::<_, i64>(1)?.max(0) as u64;
+            let tokens = row.get::<_, i64>(2)?.max(0) as u64;
+            Ok(AiQuotaSnapshot {
+                quota_limit: limit,
+                quota_used: used,
+                quota_remaining: limit.saturating_sub(used),
+                tokens_used: tokens,
+            })
+        },
+    )
+    .map_err(Into::into)
 }
 
 fn read_vault_in(conn: &Connection, user_id: i64) -> Result<Option<VaultRecord>> {

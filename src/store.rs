@@ -1040,6 +1040,7 @@ pub enum AiMode {
     #[default]
     Local,
     Custom,
+    Cloud,
 }
 
 /// AI 助手配置。API Key 绝不保存在这里，只存系统钥匙串（见 secret.rs）。
@@ -1053,6 +1054,8 @@ pub struct AiConfig {
     pub base_url: String,
     /// 模型名称，例如 deepseek-chat。
     pub model: String,
+    /// 云端额度模式下选中的服务端模型名（空表示使用服务端默认模型）。
+    pub cloud_model: String,
     /// 是否已在系统钥匙串里为当前 base_url 保存了 API Key。
     pub has_api_key: bool,
     /// 会话页 AI 助手默认是否附带主机概况（严格默认关闭）。
@@ -1081,6 +1084,7 @@ impl AiConfig {
     pub fn home_label(&self) -> String {
         match self.mode {
             AiMode::Local => "本地指南".to_string(),
+            AiMode::Cloud => "云端 AI".to_string(),
             AiMode::Custom if self.is_custom_ready() => {
                 let provider = self.provider.trim();
                 if !provider.is_empty() {
@@ -1109,13 +1113,18 @@ impl AiConfig {
                 Err(_) => {
                     self.base_url.clear();
                     self.has_api_key = false;
-                    self.mode = AiMode::Local;
+                    if self.mode == AiMode::Custom {
+                        self.mode = AiMode::Local;
+                    }
                 }
             }
         }
         self.model = clean(&self.model, crate::ai::MAX_MODEL_LEN);
+        self.cloud_model = clean(&self.cloud_model, crate::ai::MAX_MODEL_LEN);
         if !self.is_custom_ready() {
-            self.mode = AiMode::Local;
+            if self.mode == AiMode::Custom {
+                self.mode = AiMode::Local;
+            }
             if self.base_url.is_empty() {
                 self.has_api_key = false;
             }
@@ -1196,8 +1205,11 @@ impl Settings {
         if !self.dark_theme.is_dark() {
             self.dark_theme = ThemeId::Deepsea;
         }
-        self.ai.sanitize();
         self.sync.sanitize();
+        self.ai.sanitize();
+        if self.ai.mode == AiMode::Cloud && !self.sync.is_logged_in() {
+            self.ai.mode = AiMode::Local;
+        }
     }
 
     pub fn resolved_theme(&self, system_dark: bool) -> ThemeId {
@@ -1714,6 +1726,7 @@ mod tests {
                 provider: "DeepSeek".into(),
                 base_url: "https://api.deepseek.com/v1".into(),
                 model: "deepseek-chat".into(),
+                cloud_model: "deepseek-reasoner".into(),
                 has_api_key: true,
                 include_context: false,
             },

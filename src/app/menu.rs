@@ -215,12 +215,33 @@ impl AppView {
             Owner::AiMode(_) => {
                 let is_custom = self.settings.ai.mode == crate::store::AiMode::Custom
                     && self.settings.ai.is_custom_ready();
+                let is_cloud = self.settings.ai.mode == crate::store::AiMode::Cloud
+                    && self.settings.sync.is_logged_in();
+                let is_local = !is_custom && !is_cloud;
                 let custom_ready = self.settings.ai.is_custom_ready();
                 let custom_label = if custom_ready {
                     self.settings.ai.display_model()
                 } else {
                     "配置自定义模型…".to_string()
                 };
+                let logged_in = self.settings.sync.is_logged_in();
+                let cloud_quota = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
+                let cloud_model = cloud_quota
+                    .map(|q| q.active_model(&self.settings.ai.cloud_model))
+                    .or_else(|| {
+                        let m = self.settings.ai.cloud_model.trim();
+                        (!m.is_empty()).then(|| m.to_string())
+                    });
+                let cloud_label = if !logged_in {
+                    "云端 AI（去登录）".to_string()
+                } else if let Some(m) = cloud_model {
+                    format!("云端 AI · {m}")
+                } else {
+                    "云端 AI（免配 Key）".to_string()
+                };
+                let cloud_remain = cloud_quota
+                    .filter(|q| q.enabled)
+                    .map(|q| format!("剩 {} 次", q.quota_remaining));
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let local_app = app.clone();
                     let local_item = PopupMenuItem::element(move |_, cx| {
@@ -232,7 +253,7 @@ impl AppView {
                             .text_size(px(13.))
                             .child(Icon::empty().path("icons/book-open.svg").with_size(px(15.)))
                             .child(div().flex_1().child("本地指南（离线）"))
-                            .when(!is_custom, |this| this.child(icon("check", 14., p.primary)))
+                            .when(is_local, |this| this.child(icon("check", 14., p.primary)))
                     })
                     .accessibility_label("本地指南（离线）")
                     .on_click(move |_, window, cx| {
@@ -261,14 +282,39 @@ impl AppView {
                         });
                     });
 
-                    menu.min_w(px(220.))
+                    let cloud_app = app.clone();
+                    let shown_cloud = cloud_label.clone();
+                    let remain_badge = cloud_remain.clone();
+                    let cloud_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .child(Icon::empty().path("icons/cloud.svg").with_size(px(15.)))
+                            .child(div().flex_1().max_w(px(190.)).truncate().child(shown_cloud.clone()))
+                            .when_some(remain_badge.clone(), |this, r| {
+                                this.child(text(r, 11., p.text_3).flex_none())
+                            })
+                            .when(is_cloud, |this| this.child(icon("check", 14., p.primary)))
+                    })
+                    .accessibility_label(cloud_label)
+                    .on_click(move |_, window, cx| {
+                        let _ = cloud_app.update(cx, |this, cx| {
+                            this.switch_ai_mode(crate::store::AiMode::Cloud, window, cx)
+                        });
+                    });
+
+                    menu.min_w(px(280.))
                         .item(local_item)
                         .item(custom_item)
+                        .item(cloud_item)
                         .separator()
                         .item(item(
                             &app,
                             "sliders-horizontal",
-                            "模型设置…",
+                            "模型设置与额度…",
                             false,
                             |this, window, cx| this.open_ai_settings(None, window, cx),
                         ))

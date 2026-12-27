@@ -875,6 +875,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     size_bytes: 14_540,
                 }),
                 attention: false,
+                ai_quota: None,
             });
             app.show(None, window, cx);
         })

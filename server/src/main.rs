@@ -1,7 +1,13 @@
 use anyhow::{Context as _, Result};
-use ssh_tool_server::{AppState, ServerConfig, serve};
+use ssh_tool_server::{
+    AppState, ServerConfig,
+    ai::{AiServerConfig, parse_models_list, validate_upstream_url},
+    db::{DEFAULT_AI_QUOTA, Db, MAX_AI_QUOTA},
+    serve,
+};
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::{net::TcpListener, sync::oneshot};
+use zeroize::Zeroizing;
 
 fn env_bool(name: &str, default: bool) -> bool {
     match std::env::var(name) {
@@ -10,15 +16,144 @@ fn env_bool(name: &str, default: bool) -> bool {
     }
 }
 
+fn default_db_path() -> PathBuf {
+    std::env::var("DB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data/sync.db"))
+}
+
+fn print_quota_help() {
+    println!(
+        "用法：\n\
+         \x20 ssh-tool-server                              启动同步与云端 AI 服务端\n\
+         \x20 ssh-tool-server quota list [--db PATH]       查看全部账号的 AI 额度与消耗\n\
+         \x20 ssh-tool-server quota set <邮箱> <总额度> [--db PATH]\n\
+         \x20 ssh-tool-server quota add <邮箱> <增减值> [--db PATH]\n\
+         \x20 ssh-tool-server quota reset <邮箱> [--db PATH]  清零已用次数"
+    );
+}
+
+fn run_quota_cli(args: &[String]) -> Result<()> {
+    let mut db_path = default_db_path();
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--help" || arg == "-h" {
+            print_quota_help();
+            return Ok(());
+        } else if arg == "--db" {
+            let p = args.get(i + 1).context("--db 后面需要填写数据库路径")?;
+            db_path = PathBuf::from(p);
+            i += 2;
+        } else if let Some(p) = arg.strip_prefix("--db=") {
+            anyhow::ensure!(!p.is_empty(), "--db= 后面需要填写数据库路径");
+            db_path = PathBuf::from(p);
+            i += 1;
+        } else if arg.starts_with("--")
+            || (arg.starts_with('-') && arg.len() > 1 && arg.parse::<i64>().is_err())
+        {
+            anyhow::bail!("不认识的参数：{arg}（只支持 --db PATH）");
+        } else {
+            pos.push(arg);
+            i += 1;
+        }
+    }
+    let Some(&sub) = pos.first() else {
+        print_quota_help();
+        return Ok(());
+    };
+    if matches!(sub, "help" | "-h" | "--help") {
+        print_quota_help();
+        return Ok(());
+    }
+    anyhow::ensure!(
+        db_path.is_file(),
+        "找不到数据库文件：{}（请先启动过服务端，或用 --db 指定正确的路径）",
+        db_path.display()
+    );
+    let db = Db::open(&db_path)?;
+    match sub {
+        "list" => {
+            let rows = db.list_all_quotas()?;
+            if rows.is_empty() {
+                println!("（数据库里还没有注册账号）");
+                return Ok(());
+            }
+            println!("{:<32} {:>10} {:>10} {:>10} {:>12}", "邮箱", "已用", "总额度", "剩余", "累计Tokens");
+            for r in rows {
+                println!(
+                    "{:<32} {:>10} {:>10} {:>10} {:>12}",
+                    r.email, r.quota_used, r.quota_limit, r.quota_remaining, r.tokens_used
+                );
+            }
+        }
+        "set" => {
+            let email = pos.get(1).context("用法：quota set <邮箱> <总额度>")?;
+            let limit: u64 = pos
+                .get(2)
+                .context("用法：quota set <邮箱> <总额度>")?
+                .parse()
+                .context("总额度必须是非负整数")?;
+            anyhow::ensure!(limit <= MAX_AI_QUOTA, "总额度不能超过 {MAX_AI_QUOTA}");
+            match db.set_user_quota(email, limit)? {
+                Some(s) => println!(
+                    "已更新 {email}：剩余 {} / {} 次（已用 {} 次）",
+                    s.quota_remaining, s.quota_limit, s.quota_used
+                ),
+                None => anyhow::bail!("找不到账号：{email}"),
+            }
+        }
+        "add" => {
+            let email = pos.get(1).context("用法：quota add <邮箱> <增减值>")?;
+            let delta: i64 = pos
+                .get(2)
+                .context("用法：quota add <邮箱> <增减值>")?
+                .parse()
+                .context("增减值必须是整数（如 100 或 -50）")?;
+            match db.add_user_quota(email, delta)? {
+                Some(s) => println!(
+                    "已调整 {email}：剩余 {} / {} 次（已用 {} 次）",
+                    s.quota_remaining, s.quota_limit, s.quota_used
+                ),
+                None => anyhow::bail!("找不到账号：{email}"),
+            }
+        }
+        "reset" => {
+            let email = pos.get(1).context("用法：quota reset <邮箱>")?;
+            match db.reset_user_quota_used(email)? {
+                Some(s) => println!(
+                    "已重置 {email} 的已用次数：剩余 {} / {} 次",
+                    s.quota_remaining, s.quota_limit
+                ),
+                None => anyhow::bail!("找不到账号：{email}"),
+            }
+        }
+        _ => print_quota_help(),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "quota" => return run_quota_cli(&args[1..]),
+            "-h" | "--help" | "help" => {
+                print_quota_help();
+                return Ok(());
+            }
+            "serve" => {}
+            other => anyhow::bail!("不认识的子命令：{other}（用 --help 查看用法）"),
+        }
+    }
+
     let listen_addr: SocketAddr = std::env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()
         .context("LISTEN_ADDR 格式不对，例如 127.0.0.1:8787 或 0.0.0.0:8787")?;
-    let db_path = std::env::var("DB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("./data/sync.db"));
+    let db_path = default_db_path();
     let allow_register = env_bool("ALLOW_REGISTER", true);
     let invite_code = std::env::var("INVITE_CODE")
         .ok()
@@ -31,6 +166,42 @@ async fn main() -> Result<()> {
         .filter(|&d| (1..=365).contains(&d))
         .unwrap_or(30);
 
+    let ai_default_quota: u64 = std::env::var("AI_DEFAULT_QUOTA")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&q| q <= MAX_AI_QUOTA)
+        .unwrap_or(DEFAULT_AI_QUOTA);
+    let ai_rate_limit_per_min: usize = std::env::var("AI_RATE_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| (1..=600).contains(&n))
+        .unwrap_or(20);
+
+    let ai = match std::env::var("AI_UPSTREAM_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_url) => {
+            let upstream_url = validate_upstream_url(&raw_url)?;
+            let upstream_key = std::env::var("AI_UPSTREAM_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new);
+            let models = std::env::var("AI_MODELS")
+                .ok()
+                .map(|s| parse_models_list(&s))
+                .unwrap_or_else(|| vec!["deepseek-chat".into()]);
+            Some(AiServerConfig {
+                upstream_url,
+                upstream_key,
+                models,
+            })
+        }
+        None => None,
+    };
+
     let cfg = ServerConfig {
         listen_addr,
         db_path,
@@ -38,6 +209,9 @@ async fn main() -> Result<()> {
         invite_code,
         trust_proxy,
         session_ttl_secs: ttl_days * 24 * 3600,
+        ai,
+        ai_default_quota,
+        ai_rate_limit_per_min,
     };
     let state = AppState::open(cfg.clone())?;
     let listener = TcpListener::bind(cfg.listen_addr)
@@ -45,11 +219,15 @@ async fn main() -> Result<()> {
         .with_context(|| format!("无法监听 {}", cfg.listen_addr))?;
 
     println!(
-        "ssh-tool-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}）",
+        "ssh-tool-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}，云端 AI：{}）",
         listener.local_addr()?,
         cfg.db_path.display(),
         if cfg.allow_register { "开启" } else { "关闭" },
         if cfg.invite_code.is_some() { "已设置" } else { "未设置" },
+        match &cfg.ai {
+            Some(a) => format!("已开启 [{}]", a.models.join(", ")),
+            None => "未开启".into(),
+        },
     );
 
     let (stop_tx, stop_rx) = oneshot::channel();

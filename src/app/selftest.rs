@@ -24,6 +24,7 @@ mod v2_batch4;
 mod v3_batch1;
 mod v3_batch2;
 mod v3_batch3;
+mod v3_batch4;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -717,6 +718,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v3_batch1::check(&app, cx).await?;
         v3_batch2::check(&app, cx, port).await?;
         v3_batch3::check(&app, cx).await?;
+        v3_batch4::check(&app, cx, id, &host).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -758,6 +760,8 @@ async fn show(
         "v3-batch1" => return v3_batch1::check(app, cx).await,
         "v3-batch2" => return v3_batch2::check(app, cx, host.port).await,
         "v3-batch3" => return v3_batch3::check(app, cx).await,
+        "v3-batch4" => return v3_batch4::check(app, cx, id, host).await,
+        _ if hold.starts_with("v3-ai-cloud-") => return v3_batch4::pose(app, cx, hold, id, host).await,
         _ if hold.starts_with("v3-sync-") => return v3_batch3::pose(app, cx, hold, host).await,
         _ if hold.starts_with("v3-rdp-") => return v3_batch2::pose(app, cx, hold, host).await,
         _ if hold.starts_with("v3-") => return v3_batch1::pose(app, cx, hold, host).await,

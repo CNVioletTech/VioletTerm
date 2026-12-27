@@ -10,14 +10,16 @@ use super::{
 };
 use crate::{
     ai::{
-        self, ChatRequest, ChatRole, ChatTurn, HostContext, LocalTopic, PRESETS, ReplyBlock,
-        StreamEvent,
+        self, ChatRequest, ChatRole, ChatTurn, CloudChatRequest, HostContext, LocalTopic, PRESETS,
+        ReplyBlock, StreamEvent,
     },
     copy,
-    secret::Slot,
+    secret::{self, Slot},
     store::{AiConfig, AiMode, normalize_ai_url},
+    sync::{self, SyncError},
     theme::{self, Palette},
 };
+use zeroize::Zeroizing;
 use gpui::{
     AnyElement, ClipboardItem, Div, FontWeight, KeyDownEvent, ScrollHandle, Stateful, point,
 };
@@ -145,6 +147,12 @@ pub(super) struct AiSettingsModal {
     pub original_base_url: String,
     pub has_saved_key: bool,
     pub clear_saved_key: bool,
+    pub cloud_model: String,
+    pub cloud_loading: bool,
+    pub cloud_error: Option<SharedString>,
+    pub cloud_gen: u64,
+    pub cloud_abort: Option<tokio::task::AbortHandle>,
+    pub _cloud_task: Option<Task<()>>,
     pub include_context: bool,
     pub error: Option<SharedString>,
     pub test: Option<AiTestState>,
@@ -152,6 +160,62 @@ pub(super) struct AiSettingsModal {
     pub saving: bool,
     pub save_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
+}
+
+impl Drop for AiSettingsModal {
+    fn drop(&mut self) {
+        if let Some(h) = self.cloud_abort.take() {
+            h.abort();
+        }
+    }
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1000 {
+        let s = n.to_string();
+        let mut out = String::with_capacity(s.len() + s.len() / 3);
+        for (i, ch) in s.chars().enumerate() {
+            if i > 0 && (s.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_tokens_compact(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_usage_time(ts: i64) -> String {
+    if ts <= 0 {
+        return "刚刚".into();
+    }
+    if let Ok(t) = jiff::Timestamp::from_second(ts) {
+        let zone = jiff::tz::TimeZone::system();
+        let local = t.to_zoned_datetime(zone.clone());
+        let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
+        if local.date() == today {
+            return format!("今天 {:02}:{:02}", local.hour(), local.minute());
+        }
+        return format!(
+            "{:02}-{:02} {:02}:{:02}",
+            local.month(),
+            local.day(),
+            local.hour(),
+            local.minute()
+        );
+    }
+    "近期".into()
 }
 
 impl AiSettingsModal {
@@ -244,14 +308,29 @@ impl AppView {
         }
     }
 
+    pub(super) fn ai_home_label(&self) -> String {
+        if self.settings.ai.mode == AiMode::Cloud && self.settings.sync.is_logged_in() {
+            if let Some(q) = self
+                .sync_session
+                .as_ref()
+                .and_then(|s| s.ai_quota.as_ref())
+                .filter(|q| q.enabled)
+            {
+                return format!("云端 · 剩 {} 次", q.quota_remaining);
+            }
+            return "云端 AI".to_string();
+        }
+        self.settings.ai.home_label()
+    }
+
     fn ai_input_placeholder(&self) -> &'static str {
         match self.settings.ai.mode {
             AiMode::Local => "输入关键词查常用命令，如：磁盘、端口、日志…",
-            AiMode::Custom => "输入问题或粘贴一段报错信息，回车发送…",
+            AiMode::Custom | AiMode::Cloud => "输入问题或粘贴一段报错信息，回车发送…",
         }
     }
 
-    fn refresh_ai_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_ai_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hint = self.ai_input_placeholder();
         for session in &mut self.sessions {
             if let Some(input) = &session.ai.input {
@@ -269,6 +348,18 @@ impl AppView {
         if mode == AiMode::Custom && !self.settings.ai.is_custom_ready() {
             self.open_ai_settings(Some(AiSettingsTab::Custom), window, cx);
             return;
+        }
+        if mode == AiMode::Cloud {
+            if !self.settings.sync.is_logged_in() {
+                self.open_ai_settings(Some(AiSettingsTab::Cloud), window, cx);
+                return;
+            }
+            if let Some(q) = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref())
+                && !q.enabled
+            {
+                self.open_ai_settings(Some(AiSettingsTab::Cloud), window, cx);
+                return;
+            }
         }
         if self.settings.ai.mode == mode {
             return;
@@ -304,6 +395,12 @@ impl AppView {
         if let Some(session) = self.session_mut(session_id) {
             session.ai.stop_stream();
             cx.notify();
+        }
+    }
+
+    pub(super) fn stop_cloud_ai_streams(&mut self) {
+        for session in &mut self.sessions {
+            session.ai.stop_stream();
         }
     }
 
@@ -360,7 +457,9 @@ impl AppView {
             return;
         }
         let mode = self.settings.ai.mode;
-        if mode == AiMode::Local || !self.settings.ai.is_custom_ready() {
+        let use_cloud = mode == AiMode::Cloud && self.settings.sync.is_logged_in();
+        let use_custom = mode == AiMode::Custom && self.settings.ai.is_custom_ready();
+        if !use_cloud && !use_custom {
             let reply = match direct_topic {
                 Some(topic) => ai::format_topic_reply(topic),
                 None => ai::search_local_guide(&prompt),
@@ -391,7 +490,7 @@ impl AppView {
             return;
         }
 
-        // 自定义模型：仅当用户明确打开「附带主机概况」时才收集极简环境类型 + 主动选中的终端片段。
+        // 在线模型（自定义或云端额度）：仅当用户明确打开「附带主机概况」时才收集极简环境类型 + 主动选中的终端片段。
         let include_ctx = session.ai.include_context;
         let host_context = if include_ctx {
             let env_label = match &session.kind {
@@ -434,7 +533,23 @@ impl AppView {
         };
 
         let ai_cfg = self.settings.ai.clone();
-        let header = format!("{} · {ctx_note}", ai_cfg.model);
+        let cloud_model_label = if use_cloud {
+            self.sync_session
+                .as_ref()
+                .and_then(|s| s.ai_quota.as_ref())
+                .map(|q| q.active_model(&ai_cfg.cloud_model))
+                .unwrap_or_else(|| {
+                    let m = ai_cfg.cloud_model.trim();
+                    if m.is_empty() { "默认模型".into() } else { m.to_string() }
+                })
+        } else {
+            String::new()
+        };
+        let header = if use_cloud {
+            format!("云端 AI · {cloud_model_label} · {ctx_note}")
+        } else {
+            format!("{} · {ctx_note}", ai_cfg.model)
+        };
 
         let (history, generation) = {
             let Some(session) = self.session_mut(session_id) else {
@@ -503,11 +618,67 @@ impl AppView {
             (history, session.ai.generation)
         };
 
+        let sync_gen = self.sync_session_gen;
+        let sync_url = self.settings.sync.server_url.clone();
+        let sync_email = self.settings.sync.email.clone();
+        let sync_url_ui = sync_url.clone();
+        let sync_email_ui = sync_email.clone();
+        let cached_sync_token = if use_cloud {
+            self.sync_session
+                .as_ref()
+                .filter(|s| s.server_url == sync_url && s.email == sync_email)
+                .map(|s| Zeroizing::new((*s.token).clone()))
+        } else {
+            None
+        };
+        let resolved_tok_slot: std::sync::Arc<std::sync::Mutex<Option<Zeroizing<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(cached_sync_token.clone()));
+        let resolved_tok_bg = resolved_tok_slot.clone();
+        let requested_cloud_model = self
+            .sync_session
+            .as_ref()
+            .and_then(|s| s.ai_quota.as_ref())
+            .map(|q| q.active_model(&ai_cfg.cloud_model))
+            .unwrap_or_else(|| ai_cfg.cloud_model.trim().to_string());
+
         let (tx, mut rx) = ui_mpsc::unbounded::<StreamEvent>();
         let join = crate::ssh::runtime().spawn(async move {
+            if use_cloud {
+                let token = match cached_sync_token {
+                    Some(t) => t,
+                    None => {
+                        let slot = Slot::of_sync_token(&sync_url, &sync_email);
+                        match secret::enqueue(move || slot.read()).await {
+                            Ok(Ok(Some(t))) if !t.is_empty() => {
+                                let z = Zeroizing::new(t);
+                                if let Ok(mut g) = resolved_tok_bg.lock() {
+                                    *g = Some(Zeroizing::new((*z).clone()));
+                                }
+                                z
+                            }
+                            _ => {
+                                let _ = tx.unbounded_send(StreamEvent::Unauthorized(
+                                    "登录已失效，请前往「个人中心」重新登录。".into(),
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let req = CloudChatRequest {
+                    server_url: sync_url,
+                    token,
+                    model: requested_cloud_model,
+                    history,
+                    context: host_context,
+                };
+                ai::stream_cloud_chat(req, |ev| tx.unbounded_send(ev).is_ok()).await;
+                return;
+            }
+
             let api_key = if ai_cfg.has_api_key {
                 let slot = Slot::of_ai(&ai_cfg.base_url);
-                match tokio::task::spawn_blocking(move || slot.read()).await {
+                match secret::enqueue(move || slot.read()).await {
                     Ok(Ok(Some(secret))) if !secret.trim().is_empty() => Some(secret),
                     Ok(Ok(_)) => {
                         let _ = tx.unbounded_send(StreamEvent::Error(
@@ -546,22 +717,25 @@ impl AppView {
             let mut last_paint = Instant::now() - Duration::from_millis(40);
             while let Some(first) = rx.next().await {
                 let mut delta_buf = String::new();
+                let mut quota_ev: Option<ai::CloudQuotaUpdate> = None;
                 let mut terminal: Option<StreamEvent> = None;
 
                 match first {
                     StreamEvent::Delta(d) => delta_buf.push_str(&d),
+                    StreamEvent::Quota(q) => quota_ev = Some(q),
                     other => terminal = Some(other),
                 }
                 while terminal.is_none() {
                     match rx.try_recv() {
                         Ok(StreamEvent::Delta(d)) => delta_buf.push_str(&d),
+                        Ok(StreamEvent::Quota(q)) => quota_ev = Some(q),
                         Ok(other) => terminal = Some(other),
                         Err(_) => break,
                     }
                 }
 
                 let is_final = terminal.is_some();
-                if !is_final {
+                if !is_final && quota_ev.is_none() {
                     let elapsed = last_paint.elapsed();
                     if elapsed < Duration::from_millis(32) {
                         cx.background_executor()
@@ -570,6 +744,7 @@ impl AppView {
                         while terminal.is_none() {
                             match rx.try_recv() {
                                 Ok(StreamEvent::Delta(d)) => delta_buf.push_str(&d),
+                                Ok(StreamEvent::Quota(q)) => quota_ev = Some(q),
                                 Ok(other) => terminal = Some(other),
                                 Err(_) => break,
                             }
@@ -578,13 +753,42 @@ impl AppView {
                 }
 
                 let keep_going = this
-                    .update(cx, |this, cx| {
+                    .update_in(cx, |this, window, cx| {
+                        let valid_stream = this
+                            .session(session_id)
+                            .is_some_and(|s| s.ai.generation == generation);
+                        if !valid_stream {
+                            return false;
+                        }
+                        if let Some(q) = quota_ev.take() {
+                            let hydrated_tok = resolved_tok_slot
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|t| Zeroizing::new((**t).clone())));
+                            this.apply_cloud_quota_update(
+                                sync_gen,
+                                &sync_url_ui,
+                                &sync_email_ui,
+                                hydrated_tok,
+                                &q,
+                            );
+                            if let Some(session) = this.session_mut(session_id)
+                                && let Some(last) = session.ai.messages.last_mut()
+                            {
+                                let shown_model = if q.model.is_empty() {
+                                    "云端模型".to_string()
+                                } else {
+                                    q.model
+                                };
+                                last.header = format!(
+                                    "云端 AI · {shown_model} · 本次消耗 {} tokens",
+                                    format_tokens(q.request_tokens)
+                                );
+                            }
+                        }
                         let Some(session) = this.session_mut(session_id) else {
                             return false;
                         };
-                        if session.ai.generation != generation {
-                            return false;
-                        }
                         let stick_bottom = session.ai.is_near_bottom();
                         if !delta_buf.is_empty()
                             && let Some(last) = session.ai.messages.last_mut()
@@ -594,6 +798,7 @@ impl AppView {
                             last.blocks = ai::parse_reply_blocks(&last.content);
                         }
                         let mut alive = true;
+                        let mut unauth_msg: Option<String> = None;
                         if let Some(ev) = terminal {
                             match ev {
                                 StreamEvent::Done { truncated } => {
@@ -607,6 +812,38 @@ impl AppView {
                                     session.ai.stream = None;
                                     alive = false;
                                 }
+                                StreamEvent::QuotaExceeded { message, quota } => {
+                                    if let Some(last) = session.ai.messages.last_mut() {
+                                        last.streaming = false;
+                                        last.blocks = ai::parse_reply_blocks(&last.content);
+                                        last.error = Some(message);
+                                    }
+                                    session.ai.stream = None;
+                                    if let Some(q) = quota {
+                                        let hydrated_tok = resolved_tok_slot
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.as_ref().map(|t| Zeroizing::new((**t).clone())));
+                                        this.apply_cloud_quota_update(
+                                            sync_gen,
+                                            &sync_url_ui,
+                                            &sync_email_ui,
+                                            hydrated_tok,
+                                            &q,
+                                        );
+                                    }
+                                    alive = false;
+                                }
+                                StreamEvent::Unauthorized(msg) => {
+                                    if let Some(last) = session.ai.messages.last_mut() {
+                                        last.streaming = false;
+                                        last.blocks = ai::parse_reply_blocks(&last.content);
+                                        last.error = Some(msg.clone());
+                                    }
+                                    session.ai.stream = None;
+                                    unauth_msg = Some(msg);
+                                    alive = false;
+                                }
                                 StreamEvent::Error(err) => {
                                     if let Some(last) = session.ai.messages.last_mut() {
                                         last.streaming = false;
@@ -616,11 +853,20 @@ impl AppView {
                                     session.ai.stream = None;
                                     alive = false;
                                 }
-                                StreamEvent::Delta(_) => {}
+                                StreamEvent::Delta(_) | StreamEvent::Quota(_) => {}
                             }
                         }
+                        if let Some(msg) = unauth_msg
+                            && this.sync_session_gen == sync_gen
+                            && this.settings.sync.server_url == sync_url_ui
+                            && this.settings.sync.email == sync_email_ui
+                        {
+                            this.handle_sync_unauthorized(&msg, window, cx);
+                        }
                         if stick_bottom {
-                            session.ai.scroll.scroll_to_bottom();
+                            if let Some(session) = this.session_mut(session_id) {
+                                session.ai.scroll.scroll_to_bottom();
+                            }
                         }
                         cx.notify();
                         alive
@@ -737,6 +983,7 @@ impl AppView {
         let initial_tab = tab.unwrap_or(match cur.mode {
             AiMode::Local => AiSettingsTab::Local,
             AiMode::Custom => AiSettingsTab::Custom,
+            AiMode::Cloud => AiSettingsTab::Cloud,
         });
         let base_url = Self::input(
             "https://api.deepseek.com/v1",
@@ -795,6 +1042,13 @@ impl AppView {
             window.focus(&self.dialog_focus, cx);
         }
 
+        let initial_cloud_model = self
+            .sync_session
+            .as_ref()
+            .and_then(|s| s.ai_quota.as_ref())
+            .map(|q| q.active_model(&cur.cloud_model))
+            .unwrap_or_else(|| cur.cloud_model.clone());
+
         self.dialog = Some(Dialog::AiSettings(AiSettingsModal {
             tab: initial_tab,
             provider: cur.provider,
@@ -804,6 +1058,12 @@ impl AppView {
             original_base_url: normalize_ai_url(&cur.base_url),
             has_saved_key: cur.has_api_key,
             clear_saved_key: false,
+            cloud_model: initial_cloud_model,
+            cloud_loading: false,
+            cloud_error: None,
+            cloud_gen: 0,
+            cloud_abort: None,
+            _cloud_task: None,
             include_context: cur.include_context,
             error: None,
             test: None,
@@ -812,6 +1072,9 @@ impl AppView {
             save_task: None,
             _subs: subs,
         }));
+        if initial_tab == AiSettingsTab::Cloud && self.settings.sync.is_logged_in() {
+            self.refresh_cloud_ai_quota(window, cx);
+        }
         cx.notify();
     }
 
@@ -836,7 +1099,165 @@ impl AppView {
         } else {
             window.focus(&self.dialog_focus, cx);
         }
+        if tab == AiSettingsTab::Cloud && self.settings.sync.is_logged_in() {
+            self.refresh_cloud_ai_quota(window, cx);
+            return;
+        }
         cx.notify();
+    }
+
+    pub(super) fn refresh_cloud_ai_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.sync.is_logged_in() {
+            return;
+        }
+        let sync_gen = self.sync_session_gen;
+        let url = self.settings.sync.server_url.clone();
+        let email = self.settings.sync.email.clone();
+        let cached_token = self
+            .sync_session
+            .as_ref()
+            .filter(|s| s.server_url == url && s.email == email)
+            .map(|s| Zeroizing::new((*s.token).clone()));
+
+        let gen_id = match &mut self.dialog {
+            Some(Dialog::AiSettings(modal)) => {
+                if let Some(h) = modal.cloud_abort.take() {
+                    h.abort();
+                }
+                modal.cloud_gen = modal.cloud_gen.wrapping_add(1);
+                modal.cloud_loading = true;
+                modal.cloud_error = None;
+                modal.cloud_gen
+            }
+            _ => return,
+        };
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let token = match cached_token {
+                Some(t) => t,
+                None => {
+                    let slot = Slot::of_sync_token(&url, &email);
+                    match secret::enqueue(move || slot.read()).await {
+                        Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
+                        _ => {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.sync_session_gen == sync_gen
+                                    && this.settings.sync.server_url == url
+                                    && this.settings.sync.email == email
+                                {
+                                    this.handle_sync_unauthorized(
+                                        "未找到登录令牌，请前往个人中心重新登录",
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                                    && modal.cloud_gen == gen_id
+                                {
+                                    modal.cloud_loading = false;
+                                    modal.cloud_error = Some("未找到登录令牌，请前往个人中心重新登录".into());
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+            let still_valid = this
+                .update(cx, |this, _| {
+                    this.sync_session_gen == sync_gen
+                        && matches!(&this.dialog, Some(Dialog::AiSettings(m)) if m.cloud_gen == gen_id)
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+            let url_bg = url.clone();
+            let tok_bg = Zeroizing::new((*token).clone());
+            let (abort, rx) = sync::spawn_op(async move { sync::ai_quota(&url_bg, &tok_bg).await });
+            let attached = this
+                .update(cx, |this, _| {
+                    if this.sync_session_gen == sync_gen
+                        && let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                        && modal.cloud_gen == gen_id
+                    {
+                        modal.cloud_abort = Some(abort);
+                        return true;
+                    }
+                    abort.abort();
+                    false
+                })
+                .unwrap_or(false);
+            if !attached {
+                return;
+            }
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.sync_session_gen != sync_gen
+                    || this.settings.sync.server_url != url
+                    || this.settings.sync.email != email
+                {
+                    return;
+                }
+                match res {
+                    Ok(quota) => {
+                        let picked = quota.active_model(
+                            match &this.dialog {
+                                Some(Dialog::AiSettings(m)) => &m.cloud_model,
+                                _ => &this.settings.ai.cloud_model,
+                            },
+                        );
+                        this.apply_cloud_ai_quota(sync_gen, &url, &email, token, quota);
+                        if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                            && modal.cloud_gen == gen_id
+                        {
+                            modal.cloud_loading = false;
+                            modal.cloud_abort = None;
+                            modal.cloud_error = None;
+                            modal.cloud_model = picked;
+                        }
+                    }
+                    Err(SyncError::Unauthorized(msg)) => {
+                        this.handle_sync_unauthorized(&msg, window, cx);
+                        if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                            && modal.cloud_gen == gen_id
+                        {
+                            modal.cloud_loading = false;
+                            modal.cloud_abort = None;
+                            modal.cloud_error = Some(msg.into());
+                        }
+                    }
+                    Err(SyncError::Message(msg)) => {
+                        if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                            && modal.cloud_gen == gen_id
+                        {
+                            modal.cloud_loading = false;
+                            modal.cloud_abort = None;
+                            modal.cloud_error = Some(msg.into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        if let Some(Dialog::AiSettings(modal)) = &mut self.dialog {
+            modal._cloud_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_cloud_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if let Some(Dialog::AiSettings(modal)) = &mut self.dialog
+            && !modal.saving
+        {
+            modal.cloud_model = model;
+            modal.error = None;
+            cx.notify();
+        }
     }
 
     pub(super) fn apply_ai_preset(
@@ -1064,7 +1485,36 @@ impl AppView {
         }
         match modal.tab {
             AiSettingsTab::Cloud => {
-                self.close_dialog(window, cx);
+                if !self.settings.sync.is_logged_in() {
+                    modal.error = Some("请先前往个人中心登录账号".into());
+                    cx.notify();
+                    return;
+                }
+                let quota = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
+                if quota.is_some_and(|q| !q.enabled) {
+                    modal.error = Some("当前同步服务器未开启云端 AI 中转".into());
+                    cx.notify();
+                    return;
+                }
+                let chosen_model = quota
+                    .map(|q| q.active_model(&modal.cloud_model))
+                    .unwrap_or_else(|| modal.cloud_model.trim().to_string());
+                let include_ctx = modal.include_context;
+                let prev = self.settings.ai.clone();
+                self.settings.ai.mode = AiMode::Cloud;
+                self.settings.ai.cloud_model = chosen_model;
+                self.settings.ai.include_context = include_ctx;
+                if let Err(err) = self.settings.save(&store::data_dir()) {
+                    self.settings.ai = prev;
+                    if let Some(Dialog::AiSettings(modal)) = &mut self.dialog {
+                        modal.error = Some(format!("设置没存下来：{err}").into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.dialog = None;
+                self.refresh_ai_placeholders(window, cx);
+                self.show(self.active, window, cx);
                 return;
             }
             AiSettingsTab::Local => {
@@ -1161,6 +1611,7 @@ impl AppView {
                     provider,
                     base_url: norm_url.clone(),
                     model: model_name,
+                    cloud_model: this.settings.ai.cloud_model.clone(),
                     has_api_key,
                     include_context,
                 };
@@ -1218,15 +1669,42 @@ impl AppView {
         let id = session.id;
         let is_custom =
             self.settings.ai.mode == AiMode::Custom && self.settings.ai.is_custom_ready();
+        let is_cloud = self.settings.ai.mode == AiMode::Cloud && self.settings.sync.is_logged_in();
         let has_messages = !session.ai.messages.is_empty();
         let streaming = session.ai.is_streaming();
         let sftp = session.is_sftp();
         let connected = matches!(session.status, Status::Connected);
 
-        let (pill_label, pill_bg, pill_fg) = if is_custom {
-            ("自定义模型", p.active, p.primary)
+        let (pill_label, pill_bg, pill_fg): (SharedString, u32, u32) = if is_cloud {
+            match self
+                .sync_session
+                .as_ref()
+                .and_then(|s| s.ai_quota.as_ref())
+                .filter(|q| q.enabled)
+            {
+                Some(q) if q.quota_remaining == 0 => {
+                    ("云端 · 剩 0 次".into(), p.danger_soft, p.danger_text)
+                }
+                Some(q) if q.quota_limit > 0
+                    && u128::from(q.quota_remaining) * 100 <= u128::from(q.quota_limit) * 15 =>
+                {
+                    (
+                        format!("云端 · 剩 {} 次", q.quota_remaining).into(),
+                        p.warn_soft,
+                        p.warn_text,
+                    )
+                }
+                Some(q) => (
+                    format!("云端 · 剩 {} 次", q.quota_remaining).into(),
+                    p.active,
+                    p.primary,
+                ),
+                None => ("云端 AI".into(), p.active, p.primary),
+            }
+        } else if is_custom {
+            ("自定义模型".into(), p.active, p.primary)
         } else {
-            ("本地指南", p.badge, p.text_2)
+            ("本地指南".into(), p.badge, p.text_2)
         };
 
         let header = row()
@@ -1282,7 +1760,8 @@ impl AppView {
             );
 
         let body: AnyElement = if !has_messages {
-            self.ai_welcome_body(id, is_custom, p, cx).into_any_element()
+            self.ai_welcome_body(id, is_custom, is_cloud, p, cx)
+                .into_any_element()
         } else {
             col()
                 .id(("ai-messages", id))
@@ -1307,7 +1786,7 @@ impl AppView {
                 .into_any_element()
         };
 
-        let footer = self.ai_composer(session, is_custom, streaming, p, window, cx);
+        let footer = self.ai_composer(session, is_custom, is_cloud, streaming, p, window, cx);
         let drawer_w = if window.viewport_size().width < px(1060.) { 324. } else { 356. };
 
         col()
@@ -1327,6 +1806,7 @@ impl AppView {
         &self,
         session_id: usize,
         is_custom: bool,
+        is_cloud: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1364,13 +1844,21 @@ impl AppView {
                 }))
         });
 
-        let subtitle = if is_custom {
+        let subtitle = if is_cloud {
+            let model = self
+                .sync_session
+                .as_ref()
+                .and_then(|s| s.ai_quota.as_ref())
+                .map(|q| q.active_model(&self.settings.ai.cloud_model))
+                .unwrap_or_else(|| "云端模型".into());
+            format!("当前已接入云端 AI（{model}），免配 Key 即可提问排障。")
+        } else if is_custom {
             format!(
                 "当前已接入 {}，可以直接提问排查报错，或点下面常用问题开始。",
                 self.settings.ai.display_model()
             )
         } else {
-            "离线查阅常见 Linux 排障命令；如需自由对话，可在设置里接入自己的模型。".to_string()
+            "离线查阅常见 Linux 排障命令；如需自由对话，可在设置里接入自定义模型或云端 AI。".to_string()
         };
 
         col()
@@ -1410,7 +1898,7 @@ impl AppView {
                             ),
                     )
                     .child(col().w_full().gap(px(8.)).mt(px(2.)).children(cards))
-                    .when(!is_custom, |this| {
+                    .when(!is_custom && !is_cloud, |this| {
                         this.child(
                             clickable(
                                 p,
@@ -1776,13 +2264,15 @@ impl AppView {
         &self,
         session: &Session,
         is_custom: bool,
+        is_cloud: bool,
         streaming: bool,
         p: &Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = session.id;
-        let selected_len = if is_custom && session.ai.include_context && !session.is_sftp() {
+        let is_online = is_custom || is_cloud;
+        let selected_len = if is_online && session.ai.include_context && !session.is_sftp() {
             session
                 .view
                 .read(cx)
@@ -1792,7 +2282,7 @@ impl AppView {
             0
         };
 
-        let ctx_row = if is_custom {
+        let ctx_row = if is_online {
             let note = if !session.ai.include_context {
                 "已关闭 · 不发密码和私钥".to_string()
             } else if selected_len > ai::MAX_SELECTED_CHARS {
@@ -1839,7 +2329,18 @@ impl AppView {
             .as_ref()
             .is_some_and(|i| !i.read(cx).value().trim().is_empty());
 
-        let (mode_icon, mode_label) = if is_custom {
+        let (mode_icon, mode_label) = if is_cloud {
+            let model = self
+                .sync_session
+                .as_ref()
+                .and_then(|s| s.ai_quota.as_ref())
+                .map(|q| q.active_model(&self.settings.ai.cloud_model))
+                .unwrap_or_else(|| {
+                    let m = self.settings.ai.cloud_model.trim();
+                    if m.is_empty() { "云端 AI".into() } else { m.to_string() }
+                });
+            ("cloud", format!("云端 AI · {model}"))
+        } else if is_custom {
             ("globe", self.settings.ai.display_model())
         } else {
             ("book-open", "本地指南".to_string())
@@ -1849,13 +2350,13 @@ impl AppView {
         let mode_btn = row()
             .id(("ai-mode", id))
             .h(px(26.))
-            .max_w(px(210.))
+            .max_w(px(225.))
             .px(px(9.))
             .gap(px(5.))
             .rounded(px(7.))
-            .bg(rgb(p.tile))
+            .bg(rgb(if is_cloud { p.active } else { p.tile }))
             .border_1()
-            .border_color(rgb(p.tile_line))
+            .border_color(rgb(if is_cloud { p.active } else { p.tile_line }))
             .cursor_pointer()
             .hover(move |s| s.bg(rgb(hover)))
             .child(icon(mode_icon, 13., p.primary))
@@ -1954,6 +2455,7 @@ impl AppView {
     pub(super) fn ai_settings_dialog(
         &self,
         modal: &AiSettingsModal,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::current(cx);
@@ -2025,17 +2527,27 @@ impl AppView {
         let body: AnyElement = match modal.tab {
             AiSettingsTab::Local => self.ai_settings_local_tab(modal, p, cx).into_any_element(),
             AiSettingsTab::Custom => self.ai_settings_custom_tab(modal, p, cx).into_any_element(),
-            AiSettingsTab::Cloud => self.ai_settings_cloud_tab(p, cx).into_any_element(),
+            AiSettingsTab::Cloud => self.ai_settings_cloud_tab(modal, p, cx).into_any_element(),
         };
 
-        dialog(p, 540.)
+        let max_h = (f32::from(window.viewport_size().height) - 48.0).max(400.0);
+        dialog(p, 560.)
+            .max_h(px(max_h))
+            .overflow_hidden()
             .px(px(24.))
             .pt(px(20.))
             .pb(px(20.))
             .gap(px(14.))
-            .child(header)
-            .child(seg)
-            .child(body)
+            .child(header.flex_none())
+            .child(seg.flex_none())
+            .child(
+                col()
+                    .id("ai-settings-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
     }
 
     fn ai_settings_local_tab(
@@ -2324,77 +2836,680 @@ impl AppView {
             )
     }
 
-    fn ai_settings_cloud_tab(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn ai_settings_cloud_tab(
+        &self,
+        modal: &AiSettingsModal,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let logged_in = self.settings.sync.is_logged_in();
+        if !logged_in {
+            return col()
+                .gap(px(14.))
+                .child(
+                    col()
+                        .items_center()
+                        .px(px(20.))
+                        .py(px(24.))
+                        .gap(px(10.))
+                        .rounded(px(11.))
+                        .bg(rgb(p.tile))
+                        .border_1()
+                        .border_color(rgb(p.tile_line))
+                        .child(tint_box(p, "cloud", 44., "purple"))
+                        .child(
+                            text("登录后免配 Key 直接用云端 AI", 15., p.text)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(copy::AI_V3_DESC, 12.5, p.text_2)
+                                .max_w(px(360.))
+                                .text_center(),
+                        )
+                        .child(
+                            row()
+                                .gap(px(10.))
+                                .mt(px(6.))
+                                .child(
+                                    button("ai-cloud-login", "前往个人中心登录")
+                                        .icon("user")
+                                        .primary()
+                                        .height(34.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dialog = None;
+                                            this.open_account(window, cx);
+                                        }))
+                                        .build(p),
+                                )
+                                .child(
+                                    button("ai-go-custom", "改配自定义模型")
+                                        .icon("globe")
+                                        .height(34.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_ai_settings_tab(
+                                                AiSettingsTab::Custom,
+                                                window,
+                                                cx,
+                                            )
+                                        }))
+                                        .build(p),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .child(text("不登录也可免费用离线「本地指南」", 12., p.text_3))
+                        .child(
+                            button("ai-cloud-close", "关闭")
+                                .height(34.)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_dialog(window, cx)
+                                }))
+                                .build(p),
+                        ),
+                );
+        }
+
+        let quota = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
+        let email = self.settings.sync.email.clone();
+        let server_url = self.settings.sync.server_url.clone();
+
+        // 服务端明确未开启云端 AI 中转
+        if let Some(q) = quota
+            && !q.enabled
+        {
+            return col()
+                .gap(px(14.))
+                .child(
+                    col()
+                        .items_center()
+                        .px(px(20.))
+                        .py(px(22.))
+                        .gap(px(10.))
+                        .rounded(px(11.))
+                        .bg(rgb(p.tile))
+                        .border_1()
+                        .border_color(rgb(p.tile_line))
+                        .child(tint_box(p, "cloud", 42., "blue"))
+                        .child(
+                            text("当前同步服务器未开启云端 AI 中转", 14.5, p.text)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(
+                                format!(
+                                    "服务器 {server_url} 当前只启用了加密云同步。管理员可在服务端配置 AI_UPSTREAM_URL 与 AI_UPSTREAM_KEY 环境变量开启云端 AI。"
+                                ),
+                                12.,
+                                p.text_2,
+                            )
+                            .max_w(px(410.))
+                            .text_center(),
+                        )
+                        .child(
+                            row()
+                                .gap(px(10.))
+                                .mt(px(4.))
+                                .child(
+                                    button("ai-cloud-refresh-off", "重新检测")
+                                        .icon("refresh-cw")
+                                        .height(32.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.refresh_cloud_ai_quota(window, cx)
+                                        }))
+                                        .build(p),
+                                )
+                                .child(
+                                    button("ai-go-custom-off", "改配自定义模型")
+                                        .icon("globe")
+                                        .primary()
+                                        .height(32.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_ai_settings_tab(
+                                                AiSettingsTab::Custom,
+                                                window,
+                                                cx,
+                                            )
+                                        }))
+                                        .build(p),
+                                ),
+                        ),
+                )
+                .children(problem(p, &modal.cloud_error))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(text("也可以免费使用离线「本地指南」", 12., p.text_3))
+                        .child(
+                            button("ai-cloud-close", "关闭")
+                                .height(34.)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_dialog(window, cx)
+                                }))
+                                .build(p),
+                        ),
+                );
+        }
+
+        // 首次打开且尚未拿到快照时的加载态 / 网络报错态
+        let Some(q) = quota else {
+            return col()
+                .gap(px(14.))
+                .child(
+                    col()
+                        .items_center()
+                        .px(px(20.))
+                        .py(px(26.))
+                        .gap(px(10.))
+                        .rounded(px(11.))
+                        .bg(rgb(p.tile))
+                        .border_1()
+                        .border_color(rgb(p.tile_line))
+                        .when(modal.cloud_loading, |this| {
+                            this.child(Spinner::new())
+                                .child(text("正在向同步服务器查询云端 AI 额度…", 13., p.text_2))
+                        })
+                        .when(!modal.cloud_loading, |this| {
+                            this.child(icon("triangle-alert", 28., p.warn_text))
+                                .child(text("暂时没读到云端 AI 额度", 14., p.text).font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    row()
+                                        .gap(px(8.))
+                                        .child(
+                                            button("ai-cloud-retry", "重试查询")
+                                                .icon("refresh-cw")
+                                                .primary()
+                                                .height(32.)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.refresh_cloud_ai_quota(window, cx)
+                                                }))
+                                                .build(p),
+                                        )
+                                        .child(
+                                            button("ai-cloud-relogin", "去个人中心")
+                                                .icon("user")
+                                                .height(32.)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.dialog = None;
+                                                    this.open_account(window, cx);
+                                                }))
+                                                .build(p),
+                                        ),
+                                )
+                        }),
+                )
+                .children(problem(p, &modal.cloud_error))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(text(format!("当前账号：{email}"), 12., p.text_3))
+                        .child(
+                            button("ai-cloud-close", "关闭")
+                                .height(34.)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_dialog(window, cx)
+                                }))
+                                .build(p),
+                        ),
+                );
+        };
+
+        let exhausted = q.quota_remaining == 0;
+        let ratio = if q.quota_limit == 0 {
+            0.0
+        } else {
+            (q.quota_remaining as f32 / q.quota_limit as f32).clamp(0.0, 1.0)
+        };
+        let bar_color = if exhausted {
+            p.danger
+        } else if ratio <= 0.15 {
+            p.warn_text
+        } else {
+            p.primary
+        };
+        let selected_model = q.active_model(&modal.cloud_model);
+        let hover = p.active;
+
+        let refresh_btn = if modal.cloud_loading {
+            row()
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(rgb(p.control))
+                .border_1()
+                .border_color(rgb(p.control_line))
+                .child(Spinner::new().small())
+                .child(text("刷新中", 12., p.text_2))
+                .into_any_element()
+        } else {
+            button("ai-cloud-refresh", "刷新")
+                .icon("refresh-cw")
+                .height(28.)
+                .on_click(cx.listener(|this, _, window, cx| this.refresh_cloud_ai_quota(window, cx)))
+                .build(p)
+                .into_any_element()
+        };
+
+        // 额度已用完态（清晰红色条 + 管理员 CLI 扩容提示 + 快捷切换）
+        if exhausted {
+            return col()
+                .gap(px(13.))
+                .child(
+                    col()
+                        .p(px(14.))
+                        .gap(px(10.))
+                        .rounded(px(11.))
+                        .bg(rgb(p.tile))
+                        .border_1()
+                        .border_color(rgb(p.tile_line))
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(
+                                    row()
+                                        .gap(px(8.))
+                                        .child(icon("cloud", 16., p.danger))
+                                        .child(
+                                            text(email, 13.5, p.text)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .h(px(21.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(p.danger_soft))
+                                        .child(
+                                            text("额度已用完", 11., p.danger_text)
+                                                .font_weight(FontWeight::MEDIUM),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .justify_between()
+                                .items_baseline()
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .items_baseline()
+                                        .child(
+                                            text("0", 24., p.danger_text)
+                                                .font_weight(FontWeight::BOLD),
+                                        )
+                                        .child(text(
+                                            format!("/ {} 次剩余", q.quota_limit),
+                                            12.5,
+                                            p.text_3,
+                                        )),
+                                )
+                                .child(text(
+                                    format!("累计消耗 {} tokens", format_tokens_compact(q.tokens_used)),
+                                    12.,
+                                    p.text_3,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(rgb(p.danger)),
+                        )
+                        .child(
+                            row()
+                                .items_start()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .gap(px(7.))
+                                .rounded(px(8.))
+                                .bg(rgb(p.danger_soft))
+                                .child(icon("triangle-alert", 14., p.danger).mt(px(1.)))
+                                .child(
+                                    text(
+                                        "云端 AI 额度已用完。管理员可在服务端执行 ssh-tool-server quota set 增加额度，或立即切换免费本地指南 / 自带 API Key。",
+                                        12.,
+                                        p.danger_text,
+                                    )
+                                    .flex_1()
+                                    .min_w_0(),
+                                ),
+                        ),
+                )
+                .children(problem(p, &modal.cloud_error))
+                .children(problem(p, &modal.error))
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    button("ai-exhausted-local", "切回本地指南")
+                                        .icon("book-open")
+                                        .height(34.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_ai_mode(AiMode::Local, window, cx);
+                                            this.close_dialog(window, cx);
+                                        }))
+                                        .build(p),
+                                )
+                                .child(
+                                    button("ai-exhausted-custom", "配自定义模型")
+                                        .icon("globe")
+                                        .height(34.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_ai_settings_tab(
+                                                AiSettingsTab::Custom,
+                                                window,
+                                                cx,
+                                            )
+                                        }))
+                                        .build(p),
+                                ),
+                        )
+                        .child(refresh_btn),
+                );
+        }
+
+        // 正常可用态（额度进度条 + 可选模型胶囊 + 最近消耗明细 + 主机概况开关 + 保存启用）
+        let model_pills = row()
+            .flex_wrap()
+            .gap(px(8.))
+            .children(q.models.iter().enumerate().map(|(i, m)| {
+                let on = *m == selected_model;
+                let m_pick = m.clone();
+                let label = if i == 0 {
+                    format!("{m}（推荐）")
+                } else {
+                    m.clone()
+                };
+                row()
+                    .id(("ai-cloud-model", i))
+                    .h(px(28.))
+                    .px(px(11.))
+                    .gap(px(5.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .cursor_pointer()
+                    .map(|this| {
+                        if on {
+                            this.bg(rgb(p.active)).border_color(rgb(p.primary))
+                        } else {
+                            this.bg(rgb(p.control))
+                                .border_color(rgb(p.control_line))
+                                .hover(move |s| s.bg(rgb(hover)))
+                        }
+                    })
+                    .child(icon("sparkles", 12.5, if on { p.primary } else { p.text_2 }))
+                    .child(
+                        text(label, 12., if on { p.primary } else { p.text_2 })
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_cloud_model(m_pick.clone(), cx)
+                    }))
+            }));
+
+        let usage_box: AnyElement = if q.recent.is_empty() {
+            row()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(9.))
+                .bg(rgb(p.card))
+                .border_1()
+                .border_color(rgb(p.line))
+                .child(text("暂无云端 AI 使用记录，启用后发起提问会实时显示明细。", 12., p.text_3))
+                .into_any_element()
+        } else {
+            let shown = q.recent.iter().take(4);
+            col()
+                .rounded(px(9.))
+                .overflow_hidden()
+                .bg(rgb(p.card))
+                .border_1()
+                .border_color(rgb(p.line))
+                .children(shown.enumerate().map(|(i, item)| {
+                    row()
+                        .px(px(11.))
+                        .py(px(7.))
+                        .gap(px(10.))
+                        .when(i > 0, |this| this.border_t_1().border_color(rgb(p.line)))
+                        .child(text(format_usage_time(item.created_at), 11.5, p.text_3).w(px(82.)).flex_none())
+                        .child(
+                            text(item.model.clone(), 11.5, p.text)
+                                .font_family(MONO)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{} tokens", format_tokens(item.total_tokens)), 11.5, p.text_3)
+                                .flex_none(),
+                        )
+                        .child(
+                            text(format!("-{} 次", item.quota_cost.max(1)), 12., p.text_2)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_none(),
+                        )
+                }))
+                .into_any_element()
+        };
+
         col()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(
                 col()
-                    .items_center()
-                    .px(px(20.))
-                    .py(px(22.))
+                    .p(px(14.))
                     .gap(px(10.))
-                    .rounded(px(10.))
+                    .rounded(px(11.))
                     .bg(rgb(p.tile))
                     .border_1()
                     .border_color(rgb(p.tile_line))
-                    .child(tint_box(p, "cloud", 42., "purple"))
                     .child(
                         row()
-                            .gap(px(8.))
-                            .child(
-                                text("云端账号与额度", 15., p.text)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
+                            .justify_between()
+                            .gap(px(10.))
                             .child(
                                 row()
-                                    .h(px(20.))
-                                    .px(px(8.))
-                                    .rounded(px(99.))
-                                    .bg(rgb(p.active))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(8.))
+                                    .child(icon("cloud", 16., p.primary))
                                     .child(
-                                        text("第三版开放", 11., p.primary)
-                                            .font_weight(FontWeight::MEDIUM),
+                                        text(email, 13.5, p.text)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .h(px(21.))
+                                            .px(px(8.))
+                                            .gap(px(4.))
+                                            .rounded_full()
+                                            .bg(rgb(p.ok_soft))
+                                            .child(icon("circle-check", 11., p.ok_text))
+                                            .child(
+                                                text("免配 API Key", 11., p.ok_text)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(
-                        text(copy::AI_V3_DESC, 12.5, p.text_2)
-                            .max_w(px(370.))
-                            .text_center(),
+                            )
+                            .child(refresh_btn),
                     )
                     .child(
                         row()
-                            .gap(px(10.))
-                            .mt(px(4.))
+                            .justify_between()
+                            .items_baseline()
                             .child(
-                                button("ai-cloud-login", "登录账号")
-                                    .icon("lock")
-                                    .height(32.)
-                                    .build(p),
+                                row()
+                                    .gap(px(7.))
+                                    .items_baseline()
+                                    .child(
+                                        text(q.quota_remaining.to_string(), 24., p.text)
+                                            .font_weight(FontWeight::BOLD),
+                                    )
+                                    .child(text(
+                                        format!("/ {} 次剩余", q.quota_limit),
+                                        12.5,
+                                        p.text_3,
+                                    )),
                             )
+                            .child(text(
+                                format!(
+                                    "已用 {} 次 · 累计 {} tokens",
+                                    q.quota_used,
+                                    format_tokens_compact(q.tokens_used)
+                                ),
+                                12.,
+                                p.text_3,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(7.))
+                            .rounded_full()
+                            .bg(rgb(p.field_line))
+                            .overflow_hidden()
                             .child(
-                                button("ai-go-custom", "去配自定义模型")
-                                    .icon("globe")
-                                    .primary()
-                                    .height(32.)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_ai_settings_tab(AiSettingsTab::Custom, window, cx)
-                                    }))
-                                    .build(p),
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(ratio))
+                                    .rounded_full()
+                                    .bg(rgb(bar_color)),
+                            ),
+                    )
+                    .when(!q.models.is_empty(), |this| {
+                        this.child(
+                            col()
+                                .gap(px(6.))
+                                .pt(px(2.))
+                                .child(text("选择服务端提供的模型", 11.5, p.text_3))
+                                .child(model_pills),
+                        )
+                    })
+                    .child(
+                        row()
+                            .px(px(9.))
+                            .py(px(7.))
+                            .gap(px(6.))
+                            .rounded(px(8.))
+                            .bg(rgb(p.card))
+                            .border_1()
+                            .border_color(rgb(p.line))
+                            .child(icon("shield-check", 14., p.ok))
+                            .child(
+                                text(
+                                    format!(
+                                        "经你自建同步服务器中转（{server_url}），无需在本机填 API Key。"
+                                    ),
+                                    11.5,
+                                    p.text_2,
+                                )
+                                .flex_1()
+                                .min_w_0(),
                             ),
                     ),
             )
             .child(
+                col()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(text("最近消耗明细", 12.5, p.text).font_weight(FontWeight::SEMIBOLD))
+                            .child(text("管理员可通过 server CLI 随时调整额度", 11.5, p.text_3)),
+                    )
+                    .child(usage_box),
+            )
+            .child(
+                row()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap(px(12.))
+                    .items_start()
+                    .rounded(px(10.))
+                    .bg(rgb(p.tile))
+                    .border_1()
+                    .border_color(rgb(p.tile_line))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                text("默认附带主机概况", 13., p.text)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(text(copy::AI_CTX_DESC, 11.5, p.text_3)),
+                    )
+                    .child(
+                        Switch::new("ai-cloud-default-ctx")
+                            .checked(modal.include_context)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
+                                    && !modal.saving
+                                {
+                                    modal.include_context = *on;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .children(problem(p, &modal.cloud_error))
+            .children(problem(p, &modal.error))
+            .child(
                 row()
                     .justify_between()
-                    .child(text("当前可免费用「本地指南」，或填自己的 API Key", 12., p.text_3))
+                    .gap(px(10.))
+                    .pt(px(2.))
                     .child(
-                        button("ai-cloud-close", "关闭")
-                            .height(34.)
+                        row()
+                            .id("ai-cloud-goto-account")
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover({
+                                let hover = p.active;
+                                move |s| s.bg(rgb(hover))
+                            })
+                            .child(
+                                text("去个人中心管理账号", 12.5, p.primary)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_dialog(window, cx)
-                            }))
-                            .build(p),
+                                this.dialog = None;
+                                this.open_account(window, cx);
+                            })),
+                    )
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(
+                                button("ai-cancel", "取消")
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_dialog(window, cx)
+                                    }))
+                                    .build(p),
+                            )
+                            .child(
+                                button("ai-save-cloud", "保存并启用云端 AI")
+                                    .icon("cloud")
+                                    .primary()
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_ai_settings(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
                     ),
             )
     }

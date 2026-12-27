@@ -48,10 +48,53 @@ pub struct VaultMeta {
     pub size_bytes: usize,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CloudAiUsageItem {
+    pub id: i64,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub quota_cost: u64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CloudAiQuota {
+    pub enabled: bool,
+    pub quota_limit: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+    pub tokens_used: u64,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub recent: Vec<CloudAiUsageItem>,
+}
+
+impl CloudAiQuota {
+    pub fn active_model(&self, preferred: &str) -> String {
+        let p = preferred.trim();
+        if !p.is_empty() && self.models.iter().any(|m| m == p) {
+            return p.to_string();
+        }
+        if !self.default_model.is_empty() {
+            return self.default_model.clone();
+        }
+        self.models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "deepseek-chat".into())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct MeInfo {
     pub email: String,
     pub vault: Option<VaultMeta>,
+    #[serde(default)]
+    pub ai: Option<CloudAiQuota>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -357,6 +400,21 @@ pub async fn me(base_url: &str, token: &str) -> Result<MeInfo, SyncError> {
         return Err(parse_error(status, &body));
     }
     serde_json::from_slice(&body).map_err(|_| SyncError::Message("服务端账号信息格式不对".into()))
+}
+
+pub async fn ai_quota(base_url: &str, token: &str) -> Result<CloudAiQuota, SyncError> {
+    let base = validate_sync_url(base_url).map_err(SyncError::Message)?;
+    let resp = http_client()?
+        .get(format!("{base}/v1/ai/quota"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(map_send_err)?;
+    let (status, body) = read_response_capped(resp).await?;
+    if !status.is_success() {
+        return Err(parse_error(status, &body));
+    }
+    serde_json::from_slice(&body).map_err(|_| SyncError::Message("服务端云端 AI 额度格式不对".into()))
 }
 
 pub async fn get_vault(base_url: &str, token: &str) -> Result<Option<RemoteVault>, SyncError> {

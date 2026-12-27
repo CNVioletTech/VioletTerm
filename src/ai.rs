@@ -9,6 +9,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 /// 单次流式回复最大字节数，防止异常或恶意服务端撑爆内存。
 pub const MAX_REPLY_BYTES: usize = 128 * 1024;
@@ -788,10 +789,36 @@ pub struct ChatRequest {
     pub context: Option<HostContext>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CloudChatRequest {
+    pub server_url: String,
+    pub token: Zeroizing<String>,
+    pub model: String,
+    pub history: Vec<ChatTurn>,
+    pub context: Option<HostContext>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CloudQuotaUpdate {
+    pub quota_limit: u64,
+    pub quota_used: u64,
+    pub quota_remaining: u64,
+    pub tokens_used: u64,
+    pub request_tokens: u64,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
     Delta(String),
+    Quota(CloudQuotaUpdate),
     Done { truncated: bool },
+    Unauthorized(String),
+    QuotaExceeded {
+        message: String,
+        quota: Option<CloudQuotaUpdate>,
+    },
     Error(String),
 }
 
@@ -845,6 +872,16 @@ struct WireErrorEnvelope {
 struct WireErrorBody {
     #[serde(default)]
     message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CloudErrorEnvelope {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    quota: Option<CloudQuotaUpdate>,
 }
 
 const SYSTEM_PROMPT: &str = "你是 SSH Tool 内置的运维与命令行助手。请用简洁中文回答用户问题。\
@@ -926,6 +963,39 @@ fn build_messages(history: &[ChatTurn], context: Option<&HostContext>) -> Vec<Wi
     {
         let prefix = format_user_context_prefix(ctx);
         last_user.content = format!("{prefix}{}", last_user.content);
+    }
+
+    // 限制多轮对话总字符与总字节（留足系统提示词与 JSON 开销），避免长对话触发服务端 32,000 字 / 128 KiB 上限。
+    const MAX_HISTORY_CHARS: usize = 26_000;
+    const MAX_HISTORY_BYTES: usize = 84 * 1024;
+    let total_budget = |items: &[ChatTurn]| -> (usize, usize) {
+        items.iter().fold((0usize, 0usize), |(c, b), t| {
+            (c.saturating_add(t.content.chars().count()), b.saturating_add(t.content.len()))
+        })
+    };
+    while normalized.len() > 2 {
+        let (chars, bytes) = total_budget(&normalized);
+        if chars <= MAX_HISTORY_CHARS && bytes <= MAX_HISTORY_BYTES {
+            break;
+        }
+        // 成对丢弃最早的 (user, assistant)，保持交替顺序以 user 开头。
+        let drop_n = if normalized[0].role == ChatRole::User && normalized[1].role == ChatRole::Assistant {
+            2
+        } else {
+            1
+        };
+        normalized.drain(..drop_n);
+    }
+    if let Some(last) = normalized.last_mut() {
+        let mut s = last.content.as_str();
+        if s.chars().count() > MAX_HISTORY_CHARS {
+            let cut: String = s.chars().take(MAX_HISTORY_CHARS).collect();
+            last.content = cut;
+            s = last.content.as_str();
+        }
+        if s.len() > MAX_HISTORY_BYTES {
+            last.content = truncate_utf8(s, MAX_HISTORY_BYTES).to_string();
+        }
     }
 
     for turn in normalized {
@@ -1290,6 +1360,279 @@ pub async fn stream_chat(
     }
 }
 
+/// 通过自建同步服务端中转发起云端 AI 流式对话（免本机 API Key，实时解析 `event: quota` 更新剩余额度）。
+pub async fn stream_cloud_chat(
+    req: CloudChatRequest,
+    mut on_event: impl FnMut(StreamEvent) -> bool,
+) {
+    let base = match crate::sync::validate_sync_url(&req.server_url) {
+        Ok(u) => u,
+        Err(err) => {
+            on_event(StreamEvent::Error(err));
+            return;
+        }
+    };
+    let model = if req.model.trim().is_empty() {
+        String::new()
+    } else {
+        match validate_model_name(&req.model) {
+            Ok(m) => m,
+            Err(err) => {
+                on_event(StreamEvent::Error(err));
+                return;
+            }
+        }
+    };
+    let endpoint = format!("{base}/v1/ai/chat");
+    let client = match client_for(&endpoint) {
+        Ok(c) => c,
+        Err(err) => {
+            on_event(StreamEvent::Error(err));
+            return;
+        }
+    };
+    let wire = WireRequest {
+        model,
+        messages: build_messages(&req.history, req.context.as_ref()),
+        stream: true,
+        max_tokens: None,
+    };
+    let mut resp = match client
+        .post(&endpoint)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .bearer_auth(req.token.as_str())
+        .json(&wire)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            on_event(StreamEvent::Error(explain_cloud_transport_error(&err)));
+            return;
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let body = read_body_capped(&mut resp, 8192)
+            .await
+            .map(|(b, _)| b)
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&body);
+        let parsed = serde_json::from_str::<CloudErrorEnvelope>(&text).ok();
+        let server_msg = parsed
+            .as_ref()
+            .map(|e| sanitize_error_text(&e.error, Some(req.token.as_str())))
+            .filter(|s| !s.is_empty());
+
+        if status.is_redirection() {
+            on_event(StreamEvent::Error(
+                "同步服务器返回了重定向（已为安全拦截），请检查服务器地址。".into(),
+            ));
+            return;
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            on_event(StreamEvent::Unauthorized(
+                server_msg.unwrap_or_else(|| "登录已失效，请前往个人中心重新登录。".into()),
+            ));
+            return;
+        }
+        if status == reqwest::StatusCode::PAYMENT_REQUIRED
+            || parsed.as_ref().is_some_and(|e| e.code == "quota_exceeded")
+        {
+            on_event(StreamEvent::QuotaExceeded {
+                message: server_msg.unwrap_or_else(|| {
+                    "云端 AI 额度已用完，请联系管理员调整额度或切换本地指南 / 自定义模型。".into()
+                }),
+                quota: parsed.and_then(|e| e.quota),
+            });
+            return;
+        }
+        let msg = server_msg.unwrap_or_else(|| match status.as_u16() {
+            429 => "请求太频繁，请稍后再试。".into(),
+            503 => "当前同步服务器暂未开启云端 AI 中转。".into(),
+            code => format!("云端 AI 服务返回错误（HTTP {code}）。"),
+        });
+        on_event(StreamEvent::Error(msg));
+        return;
+    }
+
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut current_event = String::new();
+    let mut total_text_bytes = 0usize;
+    let mut total_raw_bytes = 0usize;
+    let mut post_trunc_bytes = 0usize;
+    let mut truncated = false;
+    let mut got_done = false;
+    let mut got_any_text = false;
+    let mut stream_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + MAX_STREAM_DURATION;
+
+    enum LineOutcome {
+        Continue,
+        Done,
+        Stop,
+    }
+    let token_str = req.token.as_str();
+    let mut handle_line = |raw_line: &[u8],
+                           current_event: &mut String,
+                           total_text_bytes: &mut usize,
+                           truncated: &mut bool,
+                           got_done: &mut bool,
+                           got_any_text: &mut bool,
+                           stream_err: &mut Option<String>|
+     -> LineOutcome {
+        let line = String::from_utf8_lossy(raw_line);
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            current_event.clear();
+            return LineOutcome::Continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            *current_event = ev.trim().to_string();
+            return LineOutcome::Continue;
+        }
+        let Some(payload) = line.strip_prefix("data:") else {
+            return LineOutcome::Continue;
+        };
+        if current_event == "quota" {
+            if let Ok(q) = serde_json::from_str::<CloudQuotaUpdate>(payload.trim()) {
+                let _ = on_event(StreamEvent::Quota(q));
+            }
+            return LineOutcome::Continue;
+        }
+        if current_event == "error" {
+            let msg = serde_json::from_str::<CloudErrorEnvelope>(payload.trim())
+                .ok()
+                .map(|e| sanitize_error_text(&e.error, Some(token_str)))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "上游大模型响应中途断开，上方内容已保留。".into());
+            *stream_err = Some(msg);
+            return LineOutcome::Done;
+        }
+        match parse_sse_data(payload) {
+            Some(Err(())) => {
+                *got_done = true;
+                LineOutcome::Done
+            }
+            Some(Ok(Some(delta))) => {
+                *got_any_text = true;
+                if *truncated {
+                    // 已达到显示截断上限时继续吞掉后续文本，等服务端尾部的 event: quota 落账后再结束。
+                    return LineOutcome::Continue;
+                }
+                let remain = MAX_REPLY_BYTES.saturating_sub(*total_text_bytes);
+                if remain == 0 {
+                    *truncated = true;
+                    return LineOutcome::Continue;
+                }
+                let send_str = if delta.len() <= remain {
+                    delta
+                } else {
+                    *truncated = true;
+                    truncate_utf8(&delta, remain).to_string()
+                };
+                *total_text_bytes += send_str.len();
+                if !send_str.is_empty() && !on_event(StreamEvent::Delta(send_str)) {
+                    return LineOutcome::Stop;
+                }
+                LineOutcome::Continue
+            }
+            _ => LineOutcome::Continue,
+        }
+    };
+
+    loop {
+        let next_chunk = match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(res) => res,
+            Err(_) => {
+                on_event(StreamEvent::Error("云端 AI 流式接收超时，已停止等待。".into()));
+                return;
+            }
+        };
+        match next_chunk {
+            Ok(Some(chunk)) => {
+                total_raw_bytes = total_raw_bytes.saturating_add(chunk.len());
+                if truncated {
+                    post_trunc_bytes = post_trunc_bytes.saturating_add(chunk.len());
+                    if post_trunc_bytes > 64 * 1024 {
+                        got_done = true;
+                        break;
+                    }
+                }
+                if total_raw_bytes > MAX_RAW_STREAM_BYTES {
+                    if got_any_text {
+                        truncated = true;
+                        break;
+                    }
+                    on_event(StreamEvent::Error("云端 AI 返回流数据过大，已中止。".into()));
+                    return;
+                }
+                for &b in chunk.as_ref() {
+                    if b == b'\n' {
+                        let out = handle_line(
+                            &line_buf,
+                            &mut current_event,
+                            &mut total_text_bytes,
+                            &mut truncated,
+                            &mut got_done,
+                            &mut got_any_text,
+                            &mut stream_err,
+                        );
+                        line_buf.clear();
+                        match out {
+                            LineOutcome::Continue => {}
+                            LineOutcome::Done => break,
+                            LineOutcome::Stop => return,
+                        }
+                    } else if line_buf.len() < MAX_SSE_LINE_BYTES {
+                        line_buf.push(b);
+                    }
+                }
+                if got_done || stream_err.is_some() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                if !line_buf.is_empty() {
+                    let _ = handle_line(
+                        &line_buf,
+                        &mut current_event,
+                        &mut total_text_bytes,
+                        &mut truncated,
+                        &mut got_done,
+                        &mut got_any_text,
+                        &mut stream_err,
+                    );
+                    line_buf.clear();
+                }
+                break;
+            }
+            Err(err) => {
+                on_event(StreamEvent::Error(explain_cloud_transport_error(&err)));
+                return;
+            }
+        }
+    }
+
+    if let Some(err_msg) = stream_err {
+        on_event(StreamEvent::Error(err_msg));
+    } else if !got_any_text && !got_done {
+        on_event(StreamEvent::Error("云端 AI 没有返回正文内容，请稍后重试。".into()));
+    } else {
+        on_event(StreamEvent::Done { truncated });
+    }
+}
+
+fn explain_cloud_transport_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "云端 AI 请求超时，请稍后再试或检查同步服务器状态。".into()
+    } else if err.is_connect() {
+        "连不上同步服务器，请检查网络和服务器地址。".into()
+    } else {
+        "请求云端 AI 失败，请检查同步服务器状态后重试。".into()
+    }
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -1592,7 +1935,10 @@ mod tests {
                     finished = true;
                     true
                 }
-                StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+                StreamEvent::Quota(_) => true,
+                StreamEvent::Error(e)
+                | StreamEvent::Unauthorized(e)
+                | StreamEvent::QuotaExceeded { message: e, .. } => panic!("unexpected error: {e}"),
             },
         )
         .await;
@@ -1606,5 +1952,88 @@ mod tests {
         assert!(!err.contains("sk-secret-never-echo"));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_ai_sse_parses_quota_event_and_handles_402() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                if idx == 0 {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"运行 `df -h`\"}}]}\n\n",
+                        "event: quota\n",
+                        "data: {\"quota_limit\":200,\"quota_used\":33,\"quota_remaining\":167,\"tokens_used\":42440,\"request_tokens\":1240,\"model\":\"deepseek-chat\"}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let body = r#"{"error":"额度已用完","code":"quota_exceeded","quota":{"quota_limit":200,"quota_used":200,"quota_remaining":0,"tokens_used":99000}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut text = String::new();
+        let mut got_q = None;
+        let mut done = false;
+        stream_cloud_chat(
+            CloudChatRequest {
+                server_url: url.clone(),
+                token: Zeroizing::new("a".repeat(64)),
+                model: "deepseek-chat".into(),
+                history: vec![ChatTurn { role: ChatRole::User, content: "磁盘".into() }],
+                context: None,
+            },
+            |ev| {
+                match ev {
+                    StreamEvent::Delta(d) => text.push_str(&d),
+                    StreamEvent::Quota(q) => got_q = Some(q),
+                    StreamEvent::Done { .. } => done = true,
+                    other => panic!("unexpected {other:?}"),
+                }
+                true
+            },
+        )
+        .await;
+        assert!(done);
+        assert_eq!(text, "运行 `df -h`");
+        let q = got_q.unwrap();
+        assert_eq!(q.quota_remaining, 167);
+        assert_eq!(q.request_tokens, 1240);
+
+        let mut hit_exceeded = false;
+        stream_cloud_chat(
+            CloudChatRequest {
+                server_url: url,
+                token: Zeroizing::new("a".repeat(64)),
+                model: "deepseek-chat".into(),
+                history: vec![ChatTurn { role: ChatRole::User, content: "磁盘".into() }],
+                context: None,
+            },
+            |ev| {
+                if let StreamEvent::QuotaExceeded { quota, .. } = ev {
+                    assert_eq!(quota.unwrap().quota_remaining, 0);
+                    hit_exceeded = true;
+                }
+                true
+            },
+        )
+        .await;
+        assert!(hit_exceeded);
+        srv.await.unwrap();
     }
 }

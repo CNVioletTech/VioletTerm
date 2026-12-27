@@ -1,7 +1,8 @@
-//! HTTP/1.1 JSON 路由、请求体限流与慢连接超时。
+//! HTTP/1.1 JSON 与流式 SSE 路由、请求体限流与慢连接超时。
 
 use crate::{
     AppState,
+    ai::{self, ClientChatReq},
     auth::{
         constant_time_eq, generate_token, hash_password, hash_token, normalize_email,
         validate_password, verify_password,
@@ -9,7 +10,7 @@ use crate::{
     db::{PutVaultInput, PutVaultResult, UserRow},
 };
 use bytes::{BufMut as _, Bytes, BytesMut};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +19,10 @@ use std::{
     time::Duration,
 };
 
+pub type BoxedBody = BoxBody<Bytes, std::io::Error>;
+
 const MAX_AUTH_BODY: usize = 8 * 1024;
+const MAX_AI_BODY: usize = 128 * 1024;
 const MAX_VAULT_BODY: usize = 4 * 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ARGON2_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,7 +66,7 @@ pub async fn handle(
     req: Request<Incoming>,
     peer: SocketAddr,
     state: Arc<AppState>,
-) -> Response<Full<Bytes>> {
+) -> Response<BoxedBody> {
     let client_ip = extract_client_ip(&req, peer, state.config.trust_proxy);
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -76,6 +80,7 @@ pub async fn handle(
                 "version": env!("CARGO_PKG_VERSION"),
                 "allow_register": state.config.allow_register,
                 "invite_required": state.config.invite_code.as_ref().is_some_and(|c| !c.is_empty()),
+                "ai_enabled": state.config.ai.is_some(),
             }),
         ),
         (Method::POST, "/v1/auth/register") => handle_register(req, &client_ip, state).await,
@@ -84,6 +89,8 @@ pub async fn handle(
         (Method::GET, "/v1/me") => handle_me(req, state).await,
         (Method::GET, "/v1/sync/vault") => handle_get_vault(req, state).await,
         (Method::PUT, "/v1/sync/vault") => handle_put_vault(req, state).await,
+        (Method::GET, "/v1/ai/quota") => handle_ai_quota(req, state).await,
+        (Method::POST, "/v1/ai/chat") => handle_ai_chat(req, state).await,
         _ => err_response(StatusCode::NOT_FOUND, "接口不存在"),
     }
 }
@@ -128,7 +135,7 @@ fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
 async fn read_body_limited(
     req: Request<Incoming>,
     limit: usize,
-) -> Result<Bytes, Response<Full<Bytes>>> {
+) -> Result<Bytes, Response<BoxedBody>> {
     if let Some(len) = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -174,7 +181,7 @@ fn bearer_token(req: &Request<Incoming>) -> Option<String> {
 async fn require_user(
     req: &Request<Incoming>,
     state: &Arc<AppState>,
-) -> Result<(UserRow, String), Response<Full<Bytes>>> {
+) -> Result<(UserRow, String), Response<BoxedBody>> {
     let Some(token) = bearer_token(req) else {
         return Err(err_response(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"));
     };
@@ -196,7 +203,7 @@ async fn handle_register(
     req: Request<Incoming>,
     client_ip: &str,
     state: Arc<AppState>,
-) -> Response<Full<Bytes>> {
+) -> Response<BoxedBody> {
     if !state.config.allow_register {
         return err_response(StatusCode::FORBIDDEN, "这台同步服务器已关闭新用户注册");
     }
@@ -242,8 +249,11 @@ async fn handle_register(
 
     let st_db = state.clone();
     let email_c = email.clone();
-    let user = match tokio::task::spawn_blocking(move || st_db.db.create_user(&email_c, &hashed))
-        .await
+    let default_quota = state.config.ai_default_quota;
+    let user = match tokio::task::spawn_blocking(move || {
+        st_db.db.create_user(&email_c, &hashed, default_quota)
+    })
+    .await
     {
         Ok(Ok(Some(u))) => u,
         Ok(Ok(None)) => {
@@ -275,7 +285,7 @@ async fn handle_login(
     req: Request<Incoming>,
     client_ip: &str,
     state: Arc<AppState>,
-) -> Response<Full<Bytes>> {
+) -> Response<BoxedBody> {
     if !state.auth_limiter.allow(&format!("ip:{client_ip}")) {
         return err_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请 1 分钟后再试");
     }
@@ -341,7 +351,7 @@ async fn handle_login(
     )
 }
 
-async fn handle_logout(req: Request<Incoming>, state: Arc<AppState>) -> Response<Full<Bytes>> {
+async fn handle_logout(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
     if let Some(token) = bearer_token(&req) {
         let thash = hash_token(&token);
         let _ = tokio::task::spawn_blocking(move || state.db.delete_session(&thash)).await;
@@ -349,16 +359,40 @@ async fn handle_logout(req: Request<Incoming>, state: Arc<AppState>) -> Response
     json_response(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
-async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<Full<Bytes>> {
+async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
     let (user, _) = match require_user(&req, &state).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
     let st_db = state.clone();
     let uid = user.id;
-    let vault = match tokio::task::spawn_blocking(move || st_db.db.get_vault_meta(uid)).await {
-        Ok(Ok(v)) => v,
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取仓库状态失败"),
+    let (vault, quota) = match tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((st_db.db.get_vault_meta(uid)?, st_db.db.get_ai_quota(uid)?))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取账号状态失败"),
+    };
+    let ai_summary = match &state.config.ai {
+        Some(cfg) => serde_json::json!({
+            "enabled": true,
+            "quota_limit": quota.quota_limit,
+            "quota_used": quota.quota_used,
+            "quota_remaining": quota.quota_remaining,
+            "tokens_used": quota.tokens_used,
+            "default_model": cfg.default_model(),
+            "models": cfg.models,
+        }),
+        None => serde_json::json!({
+            "enabled": false,
+            "quota_limit": quota.quota_limit,
+            "quota_used": quota.quota_used,
+            "quota_remaining": quota.quota_remaining,
+            "tokens_used": quota.tokens_used,
+            "default_model": "",
+            "models": [],
+        }),
     };
     json_response(
         StatusCode::OK,
@@ -366,11 +400,62 @@ async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<Ful
             "email": user.email,
             "created_at": user.created_at,
             "vault": vault,
+            "ai": ai_summary,
         }),
     )
 }
 
-async fn handle_get_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<Full<Bytes>> {
+async fn handle_ai_quota(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let st_db = state.clone();
+    let uid = user.id;
+    let (quota, recent) = match tokio::task::spawn_blocking(move || {
+        Ok::<_, anyhow::Error>((st_db.db.get_ai_quota(uid)?, st_db.db.list_ai_usage(uid, 20)?))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取 AI 额度失败"),
+    };
+    let (enabled, default_model, models) = match &state.config.ai {
+        Some(cfg) => (true, cfg.default_model().to_string(), cfg.models.clone()),
+        None => (false, String::new(), Vec::new()),
+    };
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "enabled": enabled,
+            "quota_limit": quota.quota_limit,
+            "quota_used": quota.quota_used,
+            "quota_remaining": quota.quota_remaining,
+            "tokens_used": quota.tokens_used,
+            "default_model": default_model,
+            "models": models,
+            "recent": recent,
+        }),
+    )
+}
+
+async fn handle_ai_chat(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let body = match read_body_limited(req, MAX_AI_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let parsed: ClientChatReq = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return err_response(StatusCode::BAD_REQUEST, "AI 对话请求格式不对"),
+    };
+    ai::handle_chat(user.id, parsed, state).await
+}
+
+async fn handle_get_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
     let (user, _) = match require_user(&req, &state).await {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -397,7 +482,7 @@ async fn handle_get_vault(req: Request<Incoming>, state: Arc<AppState>) -> Respo
     }
 }
 
-async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<Full<Bytes>> {
+async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
     let (user, _) = match require_user(&req, &state).await {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -455,18 +540,22 @@ async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Respo
     }
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<BoxedBody> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"error\":\"encode\"}".to_vec());
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
-        .body(Full::new(Bytes::from(bytes)))
+        .body(
+            Full::new(Bytes::from(bytes))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
         .expect("response")
 }
 
-fn err_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn err_response(status: StatusCode, msg: &str) -> Response<BoxedBody> {
     json_response(
         status,
         &ErrorBody {
