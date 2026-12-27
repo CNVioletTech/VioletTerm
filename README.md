@@ -1,0 +1,166 @@
+# SSH Tool
+
+基于 **Rust + GPUI** 打造的跨平台开源桌面终端与服务器管理工具，支持 **macOS** 与 **Windows**。原生 GPU 渲染、启动迅速、空闲内存约 **70–80 MB**，开箱支持 **SSH / SFTP / Telnet / 串口 / RDP** 五种协议、实时主机监控、内置端口转发、AI 运维助手以及可选自建端到端加密云同步。
+
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+![Version](https://img.shields.io/badge/Version-1.0.0-2563eb.svg)
+![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
+
+---
+
+## 界面预览
+
+| 首页与多协议管理（macOS） | 深海蓝终端与 AI 运维助手 |
+| :---: | :---: |
+| ![首页与五协议管理](docs/screenshots/home.png) | ![深海蓝终端与 AI 助手](docs/screenshots/terminal-ai-dark.png) |
+
+| 个人中心与端到端加密云同步 | 云端 AI 额度与模型设置（Windows） |
+| :---: | :---: |
+| ![个人中心与云同步](docs/screenshots/account-sync.png) | ![Windows 云端 AI 额度](docs/screenshots/windows.png) |
+
+---
+
+## 核心功能
+
+### 多协议连接与主机管理
+- **五种远程协议 + 本机终端**：支持 **SSH**（密码与 Ed25519 / ECDSA / RSA 私钥及带口令密钥）、**SFTP 独立连接**、**Telnet**（RFC 854 / 1073 / 1091 / 1143）、**串口 / Console**（macOS `termios` 与 Windows Overlapped COM，可配波特率、数据位、校验位、停止位与流控）、**RDP 远程桌面**（X.224 探活并联动系统原生客户端）以及 **本机终端**（macOS PTY / Windows ConPTY）。
+- **连接管理**：主机分组、原地改名/删除分组、关键词搜索、最近连接、一键导入 `~/.ssh/config`（自动去重与 `Include` / 通配符继承）、连接前测试连通性。
+- **代理支持**：内置 **SOCKS5** 与 **HTTP CONNECT** 代理隧道，可直接用于 SSH、SFTP 与 Telnet 连接。
+
+### 高速终端、SFTP 文件管理与系统监控
+- **GPU 加速终端**：基于 `alacritty_terminal` 与 GPUI 渲染，支持中文输入法候选框跟随光标、大流量输出流畅不卡顿、终端历史查找与字号实时缩放。
+- **快捷命令**：自定义常用运维命令，点击**仅填入终端命令行，绝不自动运行**；检测到 `vim`/`top` 等全屏程序运行中自动拦截防误触。
+- **双栏 SFTP 文件管理**：本地/远端分栏浏览、排序、多选、新建/重命名/删除、整目录递归上传下载、实时速率与同名冲突策略；关闭标签或退出软件时若有传输未完成会二次确认，取消传输自动清理远端 `.part` 半截文件。
+- **免 Agent 实时监控**：连接 Linux 服务器后无需安装任何服务端 Agent，每 3 秒自动采集并绘制 CPU、内存、网络收发速率与本机磁盘使用率曲线（80% 以上高亮提醒）。
+
+### 内置端口转发
+- 支持 **本地转发（`-L`）**、**远程转发（`-R`）** 与 **动态 SOCKS5 代理（`-D`）**。
+- 支持无终端后台自动建立 SSH 隧道、实时查看活跃连接数、一键复制等效 `ssh` 命令，退出软件前自动提示并安全关闭活跃转发。
+
+### AI 运维助手（三种模式自由切换）
+- **本地指南（默认，完全离线）**：内置 10 类常见 Linux 排障命令（磁盘、CPU/内存、端口、日志、Docker、SSH 权限等），不联网、无需 API Key。
+- **自定义模型**：支持 DeepSeek、OpenAI、通义千问、本机 Ollama 等任意 OpenAI 兼容流式（SSE）接口，API Key 仅存入系统钥匙串（Keychain / Windows 凭据管理器），绝不落盘。
+- **云端 AI 额度**：登录自建服务端后免填 API Key 直接使用，按次原子扣减额度、上游报错自动退还，并在抽屉、首页和个人中心实时同步剩余次数与 Token 消耗。
+- **安全边界**：所有 AI 建议命令均只提供「复制」与「填入终端」，绝不自动回车；「附带主机概况」严格默认关闭，开启后也仅发送系统类型与你主动选中的终端片段。
+
+### 个人中心与端到端加密云同步（可选自建）
+- **完全可选**：不登录、断网时，全部本地终端与运维功能 100% 正常可用。
+- **端到端零知识加密**：配置同步前先在本机用用户自定义的「同步主口令」经 **Argon2id + AES-256-GCM** 加密，服务端只保存密文，看不到明文也无法找回主口令。
+- **跨设备冲突处理**：支持三向智能合并、以本机为准或以云端为准；覆盖本机数据前自动在本地 `sync-backups/` 生成备份。默认仅同步主机/分组/快捷命令/代理/转发与偏好设置，密码库同步默认关闭、可按需开启。
+
+### 外观与体验
+- 内置 **云雾白、暖砂杏、深海蓝、薄荷夜** 四套主题，支持跟随系统深浅色自动切换与顶栏快捷切换。
+
+---
+
+## 安全设计要点
+
+- **凭据隔离**：主机密码、私钥口令、代理密码、AI API Key 与同步令牌统一存于系统钥匙串（macOS Keychain / Windows Credential Manager），明文绝不写入 JSON 配置文件。
+- **防中间人攻击**：首次连接强制核对服务器公钥指纹并写入独立 `known_hosts`；指纹变化时直接拦截连接，绝不发送密码。
+- **网络防重定向**：AI 接口与云同步 HTTP 客户端默认禁用自动重定向（`Policy::none()`），并严格限制响应体大小与超时时间。
+- **内存清零**：端到端加密派生密钥、同步令牌与同步密钥载荷均使用 `zeroize` 在锁定或退出时自动覆写内存。
+
+---
+
+## 从源码编译与打包
+
+### 环境要求
+- **Rust**：最新 stable 工具链（Edition 2024）
+- **macOS**：macOS 14+（Apple Silicon / Intel）
+- **Windows**：Windows 10 / 11（x86_64），GNU 工具链（`x86_64-pc-windows-gnu`）+ MinGW-w64 `windres`；如需制作安装包另需 [NSIS 3](https://nsis.sourceforge.io/)
+
+> 说明：仓库根目录的 `.cargo/config.toml` 默认将构建目录指向 `../../../Library/Caches/ssh-tool-target`（避免在 macOS 同步目录中产生数 GB 编译产物）。在其他路径或系统编译时，可通过环境变量 `CARGO_TARGET_DIR=target` 覆盖，或直接按需调整 `.cargo/config.toml`。
+
+### macOS 编译与打包 `.dmg`
+
+```bash
+# 1. 运行单元测试
+cargo test
+
+# 2. 编译发布版并打包为 SSH Tool.app
+cargo build --release
+./scripts/bundle-mac.sh release
+
+# 3. 打包正式版 .dmg（自动校验不含测试代码并验证签名）
+./scripts/package-mac.sh
+```
+
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.0.0-<arch>.dmg`。
+
+### Windows 编译与打包
+
+Windows 使用预编译 HLSL 着色器 + GNU 工具链构建（脚本位于 [`scripts/windows/`](scripts/windows/)）：
+
+```powershell
+# 1. 首次编译前预编译 GPUI HLSL 着色器（使用系统自带 d3dcompiler_47.dll）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\compile-shaders.ps1 `
+  <path-to-gpui-shaders.hlsl> C:\ssh-tool-build\shaders
+
+# 2. 运行单元测试
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -Cargo 'test'
+
+# 3. 编译正式版并生成 setup.exe 安装包与 portable.zip 便携包
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\package.ps1
+```
+
+---
+
+## 自建云同步与云端 AI 服务端
+
+仓库自带独立轻量服务端 [`server/`](server/)（单 Rust 可执行文件 + 内嵌 SQLite WAL，零外部数据库依赖，支持 Docker 部署），同时提供端到端加密云同步与可选云端 AI 额度中转：
+
+```bash
+cd server
+cargo test
+cargo build --release
+
+# 启动服务端（不填 AI_UPSTREAM_URL 则仅开启云同步）
+LISTEN_ADDR=127.0.0.1:8787 \
+DB_PATH=./data/sync.db \
+AI_UPSTREAM_URL=https://api.deepseek.com/v1 \
+AI_UPSTREAM_KEY=sk-your-key \
+AI_MODELS=deepseek-chat,deepseek-reasoner \
+./target/release/ssh-tool-server
+
+# 管理员命令行查看与调整账号云端 AI 额度
+./target/release/ssh-tool-server quota list --db ./data/sync.db
+./target/release/ssh-tool-server quota set ops@example.com 500 --db ./data/sync.db
+```
+
+完整环境变量、Caddy HTTPS 反代示例与容器部署请查看 **[server/README.md](server/README.md)** 与 **[server/Dockerfile](server/Dockerfile)**。
+
+---
+
+## 目录结构
+
+```text
+ssh-tool/
+├── src/                # 桌面客户端源码（Rust + GPUI）
+│   ├── app/            # 主界面、会话页、SFTP/监控/转发/AI/个人中心交互与视图
+│   ├── ssh.rs          # SSH 会话与密钥/指纹管理
+│   ├── files.rs        # SFTP 远端与本地文件浏览
+│   ├── transfer.rs     # 批量与目录传输引擎
+│   ├── monitor.rs      # 免 Agent Linux 监控采集与解析
+│   ├── forward.rs      # 内置 -L / -R / -D 端口转发与 SOCKS5
+│   ├── proxy.rs        # SOCKS5 / HTTP CONNECT 代理隧道
+│   ├── pty.rs          # 本机终端（macOS PTY / Windows ConPTY）
+│   ├── telnet.rs       # Telnet 协议状态机
+│   ├── serial.rs       # 跨平台串口 / Console I/O
+│   ├── rdp.rs          # RDP X.224 探活与原生客户端启动
+│   ├── ai.rs           # 本地排障指南、OpenAI SSE 客户端与云端额度流式解析
+│   ├── sync_crypto.rs  # Argon2id + AES-256-GCM 端到端加密与三向智能合并
+│   ├── sync.rs         # 云同步与云端 AI 额度 HTTP 客户端
+│   ├── secret.rs       # 跨平台系统钥匙串封装（FIFO 串行队列）
+│   └── store.rs        # 主机、分组、快捷命令、设置持久化与清洗
+├── server/             # 独立自建同步与云端 AI 中转服务端（Rust + SQLite）
+├── assets/             # 应用图标（.icns / .ico）、SVG 图标与 Windows 资源文件
+├── scripts/            # macOS 与 Windows 编译、打包和自动验收脚本
+└── docs/screenshots/   # README 界面预览图
+```
+
+---
+
+## 开源协议
+
+本项目采用 **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** 协议开源。

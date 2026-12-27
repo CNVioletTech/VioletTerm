@@ -1,10 +1,10 @@
 [package]
 name = "ssh-tool"
-version = "0.0.1"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "SSH 桌面客户端（名字待定）"
+description = "跨平台开源 Rust + GPUI 桌面 SSH / SFTP / Telnet / 串口 / RDP 终端客户端"
 
 [dependencies]
 sha2 = { version = "0.11", optional = true }

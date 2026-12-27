@@ -186,7 +186,7 @@ fn handle_mock(
             200,
             serde_json::json!({
                 "ok": true,
-                "version": "0.1.0",
+                "version": "1.0.0",
                 "allow_register": true,
                 "invite_required": false,
             }),

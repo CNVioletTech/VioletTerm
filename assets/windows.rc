@@ -1,8 +1,8 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,0,1,0
-PRODUCTVERSION 0,0,1,0
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -11,11 +11,11 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "FileDescription", "SSH Tool"
-            VALUE "FileVersion", "0.0.1"
+            VALUE "FileVersion", "1.0.0"
             VALUE "InternalName", "ssh-tool"
             VALUE "OriginalFilename", "ssh-tool.exe"
             VALUE "ProductName", "SSH Tool"
-            VALUE "ProductVersion", "0.0.1"
+            VALUE "ProductVersion", "1.0.0"
         END
     END
     BLOCK "VarFileInfo"

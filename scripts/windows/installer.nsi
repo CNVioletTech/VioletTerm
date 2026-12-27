@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.0.1"
+  !define VERSION "1.0.0"
 !endif
 !ifndef EXE_PATH
   !define EXE_PATH "..\..\target\release\ssh-tool.exe"
