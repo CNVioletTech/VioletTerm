@@ -22,7 +22,8 @@ gpui_kit_assets::icon_assets!(
         CircleCheck, Pencil, CopyPlus, Trash, FolderX, ArrowUp, ArrowDown, ArrowUpDown, RotateCw,
         Download, File, FileText, FileCode, FileArchive, FileImage, FileSymlink, FolderSymlink,
         Files, Cpu, MemoryStick, Network, MonitorOff, MonitorCog, Check, Sparkles, BookOpen,
-        Globe, Cloud, SlidersHorizontal, CornerDownLeft, ArrowUpRight, Square, Play
+        Globe, Cloud, CloudUpload, CloudDownload, LogOut, GitMerge, SlidersHorizontal,
+        CornerDownLeft, ArrowUpRight, Square, Play
     ]
 );
 

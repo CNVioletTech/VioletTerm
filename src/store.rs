@@ -27,7 +27,7 @@ pub fn data_dir() -> PathBuf {
 pub const DEFAULT_GROUP: &str = "默认分组";
 
 /// 连接协议。第一版 SSH，第二版 SFTP，第三版新增 Telnet、串口（Serial）与 RDP 远程桌面。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     #[default]
@@ -213,7 +213,7 @@ impl SerialConfig {
 }
 
 /// 代理协议类型。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyKind {
     #[default]
@@ -255,7 +255,7 @@ pub struct Proxy {
 }
 
 /// 用什么登录。密码和密钥口令都不在这里，在系统钥匙串里（见 secret.rs）。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
     #[default]
@@ -264,7 +264,7 @@ pub enum Auth {
     Key(String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ForwardKind {
     #[default]
@@ -406,6 +406,160 @@ pub fn is_valid_host_addr(raw: &str) -> bool {
     })
 }
 
+/// 防手改文件或云端旧数据造成编号倒退、重复/零编号、坏代理字段或悬空引用。
+fn sanitize_saved(saved: &mut Saved) {
+    let mut clean_groups = Vec::new();
+    let mut seen_groups = std::collections::HashSet::new();
+    for g in saved.groups.drain(..) {
+        let g = g.trim().to_string();
+        if !g.is_empty() && g != DEFAULT_GROUP && seen_groups.insert(g.clone()) {
+            clean_groups.push(g);
+        }
+    }
+    saved.groups = clean_groups;
+
+    let max_host = saved.hosts.iter().map(|h| h.id).max().unwrap_or(0);
+    saved.next_id = saved.next_id.max(max_host);
+
+    saved.proxies.retain(|p| {
+        let addr = normalize_addr(&p.addr);
+        p.port > 0
+            && !addr.is_empty()
+            && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
+    });
+    let max_proxy = saved.proxies.iter().map(|p| p.id).max().unwrap_or(0);
+    saved.next_proxy_id = saved.next_proxy_id.max(max_proxy);
+    let mut seen_proxies = std::collections::HashSet::new();
+    for proxy in &mut saved.proxies {
+        proxy.addr = normalize_addr(&proxy.addr);
+        if proxy.name.trim().is_empty() {
+            proxy.name = format!("{}:{}", proxy.addr, proxy.port);
+        }
+        if proxy.user.is_empty() {
+            proxy.has_password = false;
+        }
+        if proxy.id == 0 || !seen_proxies.insert(proxy.id) {
+            saved.next_proxy_id += 1;
+            proxy.id = saved.next_proxy_id;
+            seen_proxies.insert(proxy.id);
+        }
+    }
+    let mut seen_hosts = std::collections::HashSet::new();
+    for host in &mut saved.hosts {
+        if host.id == 0 || !seen_hosts.insert(host.id) {
+            saved.next_id += 1;
+            host.id = saved.next_id;
+            seen_hosts.insert(host.id);
+        }
+        host.group = host.group.trim().to_string();
+        if host.group.is_empty() {
+            host.group = DEFAULT_GROUP.into();
+        } else if host.group != DEFAULT_GROUP && seen_groups.insert(host.group.clone()) {
+            saved.groups.push(host.group.clone());
+        }
+        if let Some(pid) = host.proxy_id
+            && !seen_proxies.contains(&pid)
+        {
+            host.proxy_id = None;
+        }
+        match host.protocol {
+            Protocol::Serial => {
+                host.addr = host
+                    .addr
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                host.port = 0;
+                host.user.clear();
+                host.proxy_id = None;
+                host.auth = Auth::Password;
+                host.remember = false;
+                let mut cfg = host.serial.take().unwrap_or_default();
+                cfg.sanitize();
+                host.serial = Some(cfg);
+                host.rdp = None;
+            }
+            Protocol::Telnet => {
+                host.addr = normalize_addr(&host.addr);
+                if host.port == 0 {
+                    host.port = Protocol::Telnet.default_port();
+                }
+                host.user.clear();
+                host.auth = Auth::Password;
+                host.remember = false;
+                host.serial = None;
+                host.rdp = None;
+            }
+            Protocol::Rdp => {
+                host.addr = normalize_addr(&host.addr);
+                if host.port == 0 {
+                    host.port = Protocol::Rdp.default_port();
+                }
+                let cleaned: String = host
+                    .user
+                    .trim()
+                    .chars()
+                    .filter(|&c| !is_bad_rdp_user_char(c))
+                    .collect();
+                let mut end = cleaned.len().min(256);
+                while !cleaned.is_char_boundary(end) {
+                    end -= 1;
+                }
+                host.user = cleaned[..end].to_string();
+                host.proxy_id = None;
+                host.auth = Auth::Password;
+                host.serial = None;
+                host.rdp = Some(host.rdp.take().unwrap_or_default());
+            }
+            Protocol::Ssh | Protocol::Sftp => {
+                host.addr = normalize_addr(&host.addr);
+                if host.port == 0 {
+                    host.port = host.protocol.default_port();
+                }
+                host.serial = None;
+                host.rdp = None;
+            }
+        }
+    }
+    let valid_hosts: std::collections::HashSet<u64> =
+        saved.hosts.iter().map(|h| h.id).collect();
+    saved.forwards.retain(|f| {
+        let bind_ok = f.bind_addr.trim().is_empty() || is_valid_host_addr(&f.bind_addr);
+        let target_ok = match f.kind {
+            ForwardKind::Dynamic => true,
+            ForwardKind::Local | ForwardKind::Remote => {
+                f.target_port > 0 && is_valid_host_addr(&f.target_addr)
+            }
+        };
+        valid_hosts.contains(&f.host_id) && f.bind_port > 0 && bind_ok && target_ok
+    });
+    let max_forward = saved.forwards.iter().map(|f| f.id).max().unwrap_or(0);
+    saved.next_forward_id = saved.next_forward_id.max(max_forward);
+    let mut seen_forwards = std::collections::HashSet::new();
+    for rule in &mut saved.forwards {
+        let bind = normalize_addr(&rule.bind_addr);
+        rule.bind_addr = if bind.is_empty() { "127.0.0.1".into() } else { bind };
+        if rule.kind == ForwardKind::Dynamic {
+            rule.target_addr.clear();
+            rule.target_port = 0;
+        } else {
+            rule.target_addr = normalize_addr(&rule.target_addr);
+        }
+        if rule.name.trim().is_empty() {
+            rule.name = match rule.kind {
+                ForwardKind::Dynamic => format!("SOCKS5 :{}", rule.bind_port),
+                _ => format!(":{} → :{}", rule.bind_port, rule.target_port),
+            };
+        }
+        if rule.id == 0 || !seen_forwards.insert(rule.id) {
+            saved.next_forward_id += 1;
+            rule.id = saved.next_forward_id;
+            seen_forwards.insert(rule.id);
+        }
+    }
+}
+
 /// 主机、分组和代理。每次改动都先写进文件，写成了才算数。
 pub struct HostStore {
     path: PathBuf,
@@ -421,137 +575,41 @@ impl HostStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Saved::default(),
             Err(err) => return Err(err.into()),
         };
-        // 防手改文件造成编号倒退、重复/零编号、坏代理字段或悬空代理引用。
-        let max_host = saved.hosts.iter().map(|h| h.id).max().unwrap_or(0);
-        saved.next_id = saved.next_id.max(max_host);
-
-        saved.proxies.retain(|p| {
-            let addr = normalize_addr(&p.addr);
-            p.port > 0
-                && !addr.is_empty()
-                && !addr.chars().any(|c| c.is_whitespace() || c.is_control())
-        });
-        let max_proxy = saved.proxies.iter().map(|p| p.id).max().unwrap_or(0);
-        saved.next_proxy_id = saved.next_proxy_id.max(max_proxy);
-        let mut seen_proxies = std::collections::HashSet::new();
-        for proxy in &mut saved.proxies {
-            proxy.addr = normalize_addr(&proxy.addr);
-            if proxy.name.trim().is_empty() {
-                proxy.name = format!("{}:{}", proxy.addr, proxy.port);
-            }
-            if proxy.user.is_empty() {
-                proxy.has_password = false;
-            }
-            if proxy.id == 0 || !seen_proxies.insert(proxy.id) {
-                saved.next_proxy_id += 1;
-                proxy.id = saved.next_proxy_id;
-                seen_proxies.insert(proxy.id);
-            }
-        }
-        for host in &mut saved.hosts {
-            if let Some(pid) = host.proxy_id
-                && !seen_proxies.contains(&pid)
-            {
-                host.proxy_id = None;
-            }
-            match host.protocol {
-                Protocol::Serial => {
-                    host.addr = host
-                        .addr
-                        .trim()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    host.port = 0;
-                    host.user.clear();
-                    host.proxy_id = None;
-                    host.auth = Auth::Password;
-                    host.remember = false;
-                    let mut cfg = host.serial.take().unwrap_or_default();
-                    cfg.sanitize();
-                    host.serial = Some(cfg);
-                    host.rdp = None;
-                }
-                Protocol::Telnet => {
-                    host.addr = normalize_addr(&host.addr);
-                    if host.port == 0 {
-                        host.port = Protocol::Telnet.default_port();
-                    }
-                    host.user.clear();
-                    host.auth = Auth::Password;
-                    host.remember = false;
-                    host.serial = None;
-                    host.rdp = None;
-                }
-                Protocol::Rdp => {
-                    host.addr = normalize_addr(&host.addr);
-                    if host.port == 0 {
-                        host.port = Protocol::Rdp.default_port();
-                    }
-                    let cleaned: String = host
-                        .user
-                        .trim()
-                        .chars()
-                        .filter(|&c| !is_bad_rdp_user_char(c))
-                        .collect();
-                    // 截断到最多 256 字节并停在合法 UTF-8 字符边界。
-                    let mut end = cleaned.len().min(256);
-                    while !cleaned.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    host.user = cleaned[..end].to_string();
-                    host.proxy_id = None;
-                    host.auth = Auth::Password;
-                    host.serial = None;
-                    host.rdp = Some(host.rdp.take().unwrap_or_default());
-                }
-                Protocol::Ssh | Protocol::Sftp => {
-                    host.addr = normalize_addr(&host.addr);
-                    if host.port == 0 {
-                        host.port = host.protocol.default_port();
-                    }
-                    host.serial = None;
-                    host.rdp = None;
-                }
-            }
-        }
-        let valid_hosts: std::collections::HashSet<u64> =
-            saved.hosts.iter().map(|h| h.id).collect();
-        saved.forwards.retain(|f| {
-            let bind_ok = f.bind_addr.trim().is_empty() || is_valid_host_addr(&f.bind_addr);
-            let target_ok = match f.kind {
-                ForwardKind::Dynamic => true,
-                ForwardKind::Local | ForwardKind::Remote => {
-                    f.target_port > 0 && is_valid_host_addr(&f.target_addr)
-                }
-            };
-            valid_hosts.contains(&f.host_id) && f.bind_port > 0 && bind_ok && target_ok
-        });
-        let max_forward = saved.forwards.iter().map(|f| f.id).max().unwrap_or(0);
-        saved.next_forward_id = saved.next_forward_id.max(max_forward);
-        let mut seen_forwards = std::collections::HashSet::new();
-        for rule in &mut saved.forwards {
-            let bind = normalize_addr(&rule.bind_addr);
-            rule.bind_addr = if bind.is_empty() { "127.0.0.1".into() } else { bind };
-            if rule.kind == ForwardKind::Dynamic {
-                rule.target_addr.clear();
-                rule.target_port = 0;
-            } else {
-                rule.target_addr = normalize_addr(&rule.target_addr);
-            }
-            if rule.name.trim().is_empty() {
-                rule.name = match rule.kind {
-                    ForwardKind::Dynamic => format!("SOCKS5 :{}", rule.bind_port),
-                    _ => format!(":{} → :{}", rule.bind_port, rule.target_port),
-                };
-            }
-            if rule.id == 0 || !seen_forwards.insert(rule.id) {
-                saved.next_forward_id += 1;
-                rule.id = saved.next_forward_id;
-                seen_forwards.insert(rule.id);
-            }
-        }
+        sanitize_saved(&mut saved);
         Ok(Self { path, saved })
+    }
+
+    /// 供端到端加密云同步导出当前全部主机、分组、代理与端口转发规则。
+    pub fn export_sync(&self) -> (Vec<String>, Vec<Host>, Vec<Proxy>, Vec<ForwardRule>) {
+        (
+            self.saved.groups.clone(),
+            self.saved.hosts.clone(),
+            self.saved.proxies.clone(),
+            self.saved.forwards.clone(),
+        )
+    }
+
+    /// 用云端或合并后的全量配置原子替换本机主机库，并执行与打开文件相同的合法性清洗。
+    pub fn replace_all(
+        &mut self,
+        groups: Vec<String>,
+        hosts: Vec<Host>,
+        proxies: Vec<Proxy>,
+        forwards: Vec<ForwardRule>,
+    ) -> Result<()> {
+        let mut next = Saved {
+            next_id: 0,
+            groups,
+            hosts,
+            next_proxy_id: 0,
+            proxies,
+            next_forward_id: 0,
+            forwards,
+        };
+        sanitize_saved(&mut next);
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.saved = next;
+        Ok(())
     }
 
     pub fn empty(dir: &Path) -> Self {
@@ -873,6 +931,90 @@ impl ShortcutStore {
     pub fn remove(&mut self, id: u64) -> Result<()> {
         self.change(|saved| saved.list.retain(|shortcut| shortcut.id != id))
     }
+
+    /// 用云端或合并后的快捷命令列表原子替换本机文件，并重新连续编号。
+    pub fn replace_all(&mut self, mut list: Vec<Shortcut>) -> Result<()> {
+        list.retain(|s| !s.command.trim().is_empty());
+        for (shortcut, id) in list.iter_mut().zip(1..) {
+            shortcut.id = id;
+            shortcut.name = shortcut.name.trim().to_string();
+            shortcut.command = shortcut.line();
+        }
+        let next = Shortcuts {
+            next_id: list.len() as u64,
+            list,
+        };
+        write_atomic(&self.path, &serde_json::to_vec_pretty(&next)?)?;
+        self.saved = next;
+        self.broken = None;
+        Ok(())
+    }
+}
+
+/// 个人中心与端到端加密云同步的本机配置（令牌和同步主口令绝不落盘，只在系统钥匙串里）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    pub server_url: String,
+    pub email: String,
+    /// 最近一次对齐的云端版本号（用于乐观锁冲突检测）。
+    pub base_version: u64,
+    /// 最近一次同步时间戳（Unix 秒）。
+    pub last_sync_at: Option<u64>,
+    /// 最近一次同步密文字节数。
+    pub last_cipher_bytes: usize,
+    /// 是否同时加密同步主机/代理/AI 密钥库（严格默认关闭）。
+    pub sync_secrets: bool,
+    /// 启动软件时若钥匙串已记住主口令，是否自动检查同步（默认关闭）。
+    pub auto_sync: bool,
+    /// 是否把同步主口令记在本机系统钥匙串里（默认关闭）。
+    pub remember_passphrase: bool,
+    /// 最近一次同步对齐时的本机配置指纹（SHA-256 hex），用于判断是否产生新改动。
+    pub last_local_hash: String,
+}
+
+impl SyncConfig {
+    pub fn is_logged_in(&self) -> bool {
+        !self.server_url.trim().is_empty() && !self.email.trim().is_empty()
+    }
+
+    pub fn clear_account(&mut self) {
+        self.email.clear();
+        self.base_version = 0;
+        self.last_sync_at = None;
+        self.last_cipher_bytes = 0;
+        self.sync_secrets = false;
+        self.auto_sync = false;
+        self.remember_passphrase = false;
+        self.last_local_hash.clear();
+    }
+
+    pub(crate) fn sanitize(&mut self) {
+        self.server_url = normalize_ai_url(&self.server_url);
+        if self.server_url.len() > 160 {
+            self.server_url.clear();
+        }
+        self.email = self
+            .email
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .take(160)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if self.email.is_empty() || self.server_url.is_empty() {
+            self.base_version = 0;
+            self.last_sync_at = None;
+            self.auto_sync = false;
+            self.remember_passphrase = false;
+            self.last_local_hash.clear();
+        }
+        if self.last_local_hash.len() > 128
+            || !self.last_local_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            self.last_local_hash.clear();
+        }
+    }
 }
 
 /// 把 AI 接口地址规范化（统一小写协议和主机名、去默认端口与末尾斜杠），便于钥匙串分槽与比对。
@@ -951,7 +1093,7 @@ impl AiConfig {
         }
     }
 
-    fn sanitize(&mut self) {
+    pub(crate) fn sanitize(&mut self) {
         let clean = |s: &str, max: usize| -> String {
             s.trim()
                 .chars()
@@ -1001,6 +1143,9 @@ pub struct Settings {
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
+    /// 个人中心与云同步本机配置（不含登录令牌与同步主口令）。
+    #[serde(default)]
+    pub sync: SyncConfig,
 }
 
 fn theme_or_cloud<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeId, D::Error> {
@@ -1026,6 +1171,7 @@ impl Default for Settings {
             light_theme: ThemeId::Cloud,
             dark_theme: ThemeId::Deepsea,
             ai: AiConfig::default(),
+            sync: SyncConfig::default(),
         }
     }
 }
@@ -1042,7 +1188,7 @@ impl Settings {
     }
 
     /// 文件可能被人手改过：浅色槽只留浅色，深色槽只留深色，字号夹在 10 到 28 之间。
-    fn sanitize(&mut self) {
+    pub(crate) fn sanitize(&mut self) {
         self.font_size = self.font_size.map(|size| size.clamp(10, 28));
         if self.light_theme.is_dark() {
             self.light_theme = ThemeId::Cloud;
@@ -1051,6 +1197,7 @@ impl Settings {
             self.dark_theme = ThemeId::Deepsea;
         }
         self.ai.sanitize();
+        self.sync.sanitize();
     }
 
     pub fn resolved_theme(&self, system_dark: bool) -> ThemeId {
@@ -1570,6 +1717,7 @@ mod tests {
                 has_api_key: true,
                 include_context: false,
             },
+            sync: SyncConfig::default(),
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);

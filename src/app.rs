@@ -3,6 +3,7 @@
 //! menu 是“⋯”和右键菜单，find 是终端的查找条，files 和 file_dialogs 是文件管理，
 //! monitor 是监控，shortcuts 是快捷命令，settings 是偏好设置，动作和画面都在自己文件里。
 
+mod account;
 mod ai;
 mod connect;
 mod dialogs;
@@ -31,6 +32,7 @@ use crate::{
     theme::{self, ON_PRIMARY},
     ui::*,
 };
+use account::{AccountModal, AccountView, SyncSession};
 use ai::{AiPane, AiSettingsModal};
 use connect::AskSecret;
 use file_dialogs::FileDialog;
@@ -245,6 +247,7 @@ enum Dialog {
     Shortcut(AskShortcut),
     Settings(Prefs),
     AiSettings(AiSettingsModal),
+    Account(AccountModal),
     /// 关标签，可是还有东西在传。
     Close(usize),
 }
@@ -301,6 +304,8 @@ pub struct AppView {
     menu: Option<OpenMenu>,
     /// 正在等系统钥匙串给密码。
     unlocking: Option<Task<()>>,
+    /// 当前已登录的端到端加密云同步会话（令牌与派生密钥仅驻留内存并在锁定/退出时零化）。
+    sync_session: Option<SyncSession>,
     _search: Subscription,
     _appearance: Subscription,
 }
@@ -350,7 +355,7 @@ impl AppView {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let mut this = Self {
             focus,
             hosts,
             known: KnownHosts::open(&dir),
@@ -379,9 +384,12 @@ impl AppView {
             dialog_focus: cx.focus_handle(),
             menu: None,
             unlocking: None,
+            sync_session: None,
             _search,
             _appearance,
-        }
+        };
+        this.maybe_startup_sync(window, cx);
+        this
     }
 
     /// 供进程强退前兜底：把所有还在传的停下来，让服务器上的半截文件有机会删掉，并停掉端口转发。
@@ -541,6 +549,16 @@ impl AppView {
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
         {
             return self.answer_test_key(false, cx);
+        }
+        if let Some(Dialog::Account(modal)) = &mut self.dialog {
+            if !matches!(modal.view, AccountView::Auth(_) | AccountView::Overview) {
+                modal.cancel_inflight();
+                modal.view = AccountView::Overview;
+                modal.error = None;
+                window.focus(&self.dialog_focus, cx);
+                cx.notify();
+                return;
+            }
         }
         if let Some(Dialog::AiSettings(modal)) = &self.dialog
             && modal.saving
@@ -897,15 +915,7 @@ impl AppView {
                                             this.open_settings(window, cx)
                                         })),
                                     )
-                                    .child(home::soon(
-                                        row()
-                                            .id("account")
-                                            .gap(px(5.))
-                                            .h(px(28.))
-                                            .px(px(8.))
-                                            .child(icon("user", 16., p.text_2))
-                                            .child(text("个人中心", 12.5, p.text)),
-                                    )),
+                                    .child(self.topbar_account_button(cx)),
                             ),
                     ),
             )

@@ -14,6 +14,8 @@ mod serial;
 mod ssh;
 mod ssh_config;
 mod store;
+mod sync;
+mod sync_crypto;
 mod telnet;
 mod term;
 mod term_view;

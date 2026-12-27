@@ -188,6 +188,11 @@ fn problem(app: &App_, cx: &mut Cx) -> anyhow::Result<Option<String>> {
 
 /// 在快捷命令那一排上从左往右找，右键点中了 id 那条就返回位置。菜单留着开着。
 async fn hunt(app: &App_, cx: &mut Cx, id: u64) -> anyhow::Result<Point<Pixels>> {
+    cx.update(|window, cx| {
+        cx.activate(true);
+        window.activate_window();
+    })?;
+    pause(cx, 200).await;
     let size = cx.update(|window, _| window.viewport_size())?;
     let mut x = px(230.);
     while x < size.width {

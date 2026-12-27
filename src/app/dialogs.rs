@@ -63,6 +63,7 @@ impl AppView {
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
             Dialog::Settings(prefs) => self.settings_dialog(prefs, cx),
             Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, cx),
+            Dialog::Account(modal) => self.account_dialog(modal, cx),
             Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
         };
         let checking = match self.dialog.as_ref()? {

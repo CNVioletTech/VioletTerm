@@ -239,6 +239,7 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -6431,6 +6432,8 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "apple-native-keyring-store",
+ "argon2",
+ "base64 0.22.1",
  "dirs",
  "futures",
  "gpui",
@@ -6444,6 +6447,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "russh",
  "russh-sftp",
  "rustix",
@@ -6454,6 +6458,7 @@ dependencies = [
  "unicode-width",
  "windows-native-keyring-store",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

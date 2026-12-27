@@ -935,6 +935,24 @@ impl AppView {
                     ],
                 }
             }
+            Some(Dialog::Account(modal)) => {
+                cx.stop_propagation();
+                match &modal.view {
+                    account::AccountView::Auth(f) => {
+                        let mut v = vec![f.server_url.clone(), f.email.clone(), f.password.clone()];
+                        if f.is_register {
+                            v.push(f.confirm_password.clone());
+                            v.push(f.invite_code.clone());
+                        }
+                        v
+                    }
+                    account::AccountView::SetPassphrase(f) => {
+                        vec![f.passphrase.clone(), f.confirm.clone()]
+                    }
+                    account::AccountView::Unlock(f) => vec![f.passphrase.clone()],
+                    _ => return,
+                }
+            }
             _ => return,
         };
         if fields.is_empty() {

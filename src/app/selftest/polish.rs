@@ -33,8 +33,13 @@ pub async fn check(
             fresh
         }
     };
-    app.update_in(cx, |app, window, cx| app.switch(id, Tab::Terminal, window, cx))?;
-    pause(cx, 300).await;
+    app.update_in(cx, |app, window, cx| {
+        cx.activate(true);
+        window.activate_window();
+        app.switch(id, Tab::Terminal, window, cx);
+        window.refresh();
+    })?;
+    pause(cx, 500).await;
     prefs_and_themes(app, cx, id).await?;
     quit_while_busy(app, cx, id, host, password).await
 }

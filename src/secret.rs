@@ -71,6 +71,24 @@ impl Slot {
         Self(format!("ai {}", normalize_ai_url(base_url)))
     }
 
+    /// 云同步账号登录令牌（按规范化同步服务器地址 + 小写邮箱严格隔离）。
+    pub fn of_sync_token(server_url: &str, email: &str) -> Self {
+        Self(format!(
+            "sync-token {} {}",
+            normalize_ai_url(server_url),
+            email.trim().to_ascii_lowercase()
+        ))
+    }
+
+    /// 端到端加密同步主口令（可选记住在本机系统钥匙串里，与登录令牌及主机密码完全隔离）。
+    pub fn of_sync_passphrase(server_url: &str, email: &str) -> Self {
+        Self(format!(
+            "sync-passphrase {} {}",
+            normalize_ai_url(server_url),
+            email.trim().to_ascii_lowercase()
+        ))
+    }
+
     fn entry(&self) -> Result<Entry> {
         static READY: OnceLock<bool> = OnceLock::new();
         if !*READY.get_or_init(|| use_system_store().is_ok()) {
@@ -186,5 +204,13 @@ mod tests {
         assert_ne!(ai_a, Slot::of_ai("https://api.openai.com/v1"));
         assert_ne!(ai_a, slot);
         assert_ne!(ai_a, pslot);
+
+        // 云同步登录令牌与主口令各自独立槽位，不同服务器或邮箱互不串用。
+        let st_a = Slot::of_sync_token("https://sync.example.com/", "Ops@Example.com");
+        assert_eq!(st_a, Slot::of_sync_token("HTTPS://SYNC.EXAMPLE.COM:443", "ops@example.com"));
+        let sp_a = Slot::of_sync_passphrase("https://sync.example.com", "ops@example.com");
+        assert_ne!(st_a, sp_a);
+        assert_ne!(st_a, Slot::of_sync_token("https://other.example.com", "ops@example.com"));
+        assert_ne!(st_a, ai_a);
     }
 }

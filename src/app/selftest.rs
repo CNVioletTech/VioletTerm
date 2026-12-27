@@ -23,6 +23,7 @@ mod v2_batch3;
 mod v2_batch4;
 mod v3_batch1;
 mod v3_batch2;
+mod v3_batch3;
 
 use super::{form::TestState, *};
 use gpui::point;
@@ -347,7 +348,10 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
     let real = std::env::var("SSH_TOOL_SELFTEST_FP")?;
     let hold = std::env::var("SSH_TOOL_SELFTEST_HOLD").unwrap_or_default();
     // 窗口被别的窗口挡住时系统不刷新画面，先拿到最前面来。
-    cx.update(|window, _| window.activate_window())?;
+    cx.update(|window, cx| {
+        cx.activate(true);
+        window.activate_window();
+    })?;
     pause(cx, 800).await;
 
     let host = app.update(cx, |app, _| {
@@ -712,6 +716,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v2_batch4::check(&app, cx, id, &host).await?;
         v3_batch1::check(&app, cx).await?;
         v3_batch2::check(&app, cx, port).await?;
+        v3_batch3::check(&app, cx).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -752,6 +757,8 @@ async fn show(
         "v2-batch4" => return v2_batch4::check(app, cx, id, host).await,
         "v3-batch1" => return v3_batch1::check(app, cx).await,
         "v3-batch2" => return v3_batch2::check(app, cx, host.port).await,
+        "v3-batch3" => return v3_batch3::check(app, cx).await,
+        _ if hold.starts_with("v3-sync-") => return v3_batch3::pose(app, cx, hold, host).await,
         _ if hold.starts_with("v3-rdp-") => return v3_batch2::pose(app, cx, hold, host).await,
         _ if hold.starts_with("v3-") => return v3_batch1::pose(app, cx, hold, host).await,
         _ if hold.starts_with("v2-ai-") => return v2_batch4::pose(app, cx, hold, id, host).await,
