@@ -327,6 +327,9 @@ impl AppView {
                 cx.notify();
             }
         });
+        let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
+            this.on_terminal_user_input(id, input, window, cx);
+        });
 
         let screen = view.downgrade();
         let redraw = shared.clone();
@@ -366,6 +369,7 @@ impl AppView {
             monitor: None,
             ai: AiPane::new(include_ctx),
             _view_sel,
+            _view_input,
             _wishes: None,
             _events,
         });
@@ -502,6 +506,9 @@ impl AppView {
                 cx.notify();
             }
         });
+        let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
+            this.on_terminal_user_input(id, input, window, cx);
+        });
 
         let proxy_cfg = (!is_serial)
             .then(|| host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned()))
@@ -583,6 +590,7 @@ impl AppView {
             monitor,
             ai: AiPane::new(include_ctx),
             _view_sel,
+            _view_input,
             _wishes,
             _events,
         });
@@ -672,6 +680,9 @@ impl AppView {
                 }
             }
             Event::Wakeup => {}
+        }
+        if self.prune_broadcast_targets(cx) {
+            self.refresh_broadcast_placeholder(window, cx);
         }
         cx.notify();
     }

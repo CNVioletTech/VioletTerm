@@ -23,7 +23,7 @@ gpui_kit_assets::icon_assets!(
         Download, File, FileText, FileCode, FileArchive, FileImage, FileSymlink, FolderSymlink,
         Files, Cpu, MemoryStick, Network, MonitorOff, MonitorCog, Check, Sparkles, BookOpen,
         Globe, Cloud, CloudUpload, CloudDownload, LogOut, GitMerge, SlidersHorizontal,
-        CornerDownLeft, ArrowUpRight, Square, Play
+        CornerDownLeft, ArrowUpRight, Square, Play, Radio, SendHorizontal, ListChecks, Pause
     ]
 );
 

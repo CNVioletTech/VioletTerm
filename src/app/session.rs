@@ -27,6 +27,7 @@ impl AppView {
             let tone = if active { p.primary } else { p.text_2 };
             row()
                 .id(id)
+                .flex_none()
                 .h(px(30.))
                 .px(px(10.))
                 .gap(px(6.))
@@ -96,7 +97,10 @@ impl AppView {
             })
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
-            .when(in_terminal, |this| this.children(self.terminal_tools(id, finding, &view, cx)))
+            .when(in_terminal, |this| {
+                this.children(self.terminal_tools(id, finding, &view, cx))
+                    .child(self.broadcast_tool_button(cx))
+            })
             .when(session.supports_forwards(), |this| {
                 let host_id = session.host().map(|h| h.id);
                 let active_on = host_id.is_some_and(|hid| self.active_forwards_for_host(hid) > 0);
@@ -167,8 +171,35 @@ impl AppView {
                     .child(small("UTF-8".into()))
                     .child(small("xterm-256color".into()))
             });
+        let synced_here = in_terminal && self.is_tab_live_synced(id, cx);
         let body = div().relative().flex_1().min_h_0();
         let body = match session.tab {
+            Tab::Terminal if synced_here => body
+                .child(
+                    col()
+                        .size_full()
+                        .child(self.sync_keys_banner(cx))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .bg(rgb(p.term_bg))
+                                .pt(px(8.))
+                                .pl(px(14.))
+                                .pr(px(6.))
+                                .child(view)
+                                .children(self.find_bar(session, cx)),
+                        ),
+                )
+                // 用浮层描边，避免切换同步时改变终端像素尺寸触发多余 SIGWINCH。
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(rgb(p.warn)),
+                ),
             Tab::Terminal => body
                 .bg(rgb(p.term_bg))
                 .pt(px(8.))
@@ -193,6 +224,9 @@ impl AppView {
             .bg(rgb(p.card))
             .child(tools)
             .child(body.children(self.notice(session, cx)))
+            .when(in_terminal && self.broadcast.open, |this| {
+                this.child(self.broadcast_bar(cx))
+            })
             .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
             .child(status);
 

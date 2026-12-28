@@ -31,6 +31,8 @@ pub(super) enum Owner {
     Theme,
     /// AI 助手抽屉底部的模式切换菜单。
     AiMode(usize),
+    /// 多执行栏的“按分组”快选菜单。
+    BroadcastGroups,
 }
 
 pub(super) struct OpenMenu {
@@ -48,6 +50,8 @@ pub(super) enum At {
     Pointer(Point<Pixels>),
     /// 窗口最下面的东西，菜单往上开。
     Above(Point<Pixels>),
+    /// 窗口右下侧按钮，菜单向左上展开避免裁切。
+    AboveRight(Point<Pixels>),
 }
 
 /// 等用户确认要删的东西。
@@ -327,6 +331,114 @@ impl AppView {
                         ))
                 })
             }
+            Owner::BroadcastGroups => {
+                let connected_total = self.broadcast_connected_ids().len();
+                let all_on = self.all_connected_selected();
+                let active_connected = self.active_terminal_connected();
+                let groups = self.broadcast_group_entries();
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let all_app = app.clone();
+                    let all_label = i18n::tr("全选已连接", "Select All Connected");
+                    let all_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(8.))
+                            .text_size(px(12.5))
+                            .when(all_on, |this| this.text_color(rgb(p.primary)))
+                            .child(if all_on {
+                                icon("check", 14., p.primary).into_any_element()
+                            } else {
+                                Icon::empty()
+                                    .path("icons/list-checks.svg")
+                                    .with_size(px(14.))
+                                    .into_any_element()
+                            })
+                            .child(div().flex_1().child(all_label))
+                            .child(text(
+                                connected_total.to_string(),
+                                11.,
+                                if all_on { p.primary } else { p.text_3 },
+                            ))
+                    })
+                    .accessibility_label(all_label)
+                    .disabled(connected_total == 0)
+                    .on_click(move |_, _, cx| {
+                        let _ = all_app.update(cx, |this, cx| {
+                            this.select_all_connected_broadcast(cx)
+                        });
+                    });
+
+                    let solo_app = app.clone();
+                    let solo_label = i18n::tr("仅当前标签页", "Current Tab Only");
+                    let solo_item = PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(8.))
+                            .text_size(px(12.5))
+                            .child(
+                                Icon::empty()
+                                    .path("icons/square-terminal.svg")
+                                    .with_size(px(14.)),
+                            )
+                            .child(div().flex_1().child(solo_label))
+                            .child(text(if active_connected { "1" } else { "0" }, 11., p.text_3))
+                    })
+                    .accessibility_label(solo_label)
+                    .disabled(!active_connected)
+                    .on_click(move |_, window, cx| {
+                        let _ = solo_app.update(cx, |this, cx| {
+                            this.select_only_current_broadcast(window, cx)
+                        });
+                    });
+
+                    let mut menu = menu
+                        .min_w(px(204.))
+                        .max_h(px(360.))
+                        .scrollable(true)
+                        .item(all_item)
+                        .item(solo_item);
+                    if !groups.is_empty() {
+                        menu = menu.separator();
+                        for (key, label, count, on) in groups {
+                            let group_app = app.clone();
+                            let shown = label.clone();
+                            let group_item = PopupMenuItem::element(move |_, cx| {
+                                let p = theme::current(cx);
+                                row()
+                                    .w_full()
+                                    .h(px(30.))
+                                    .gap(px(8.))
+                                    .text_size(px(12.5))
+                                    .when(on, |this| this.text_color(rgb(p.primary)))
+                                    .child(if on {
+                                        icon("check", 14., p.primary).into_any_element()
+                                    } else {
+                                        div().flex_none().w(px(14.)).into_any_element()
+                                    })
+                                    .child(div().flex_1().max_w(px(180.)).truncate().child(shown.clone()))
+                                    .child(text(
+                                        count.to_string(),
+                                        11.,
+                                        if on { p.primary } else { p.text_3 },
+                                    ))
+                            })
+                            .accessibility_label(label)
+                            .on_click(move |_, window, cx| {
+                                let key = key.clone();
+                                let _ = group_app.update(cx, |this, cx| {
+                                    this.select_broadcast_group(key, window, cx)
+                                });
+                            });
+                            menu = menu.item(group_item);
+                        }
+                    }
+                    menu
+                })
+            }
             Owner::Files(files, side) => {
                 let side = *side;
                 let state = files.read(cx);
@@ -374,6 +486,7 @@ impl AppView {
             At::Button(at) => (at + point(px(14.), px(14.)), Anchor::TopRight),
             At::Pointer(at) => (at, Anchor::TopLeft),
             At::Above(at) => (at, Anchor::BottomLeft),
+            At::AboveRight(at) => (at, Anchor::BottomRight),
         };
         self.menu = Some(OpenMenu { owner, at, corner, view, _closed });
         cx.notify();

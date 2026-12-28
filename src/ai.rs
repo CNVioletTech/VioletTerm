@@ -700,16 +700,20 @@ pub fn search_local_guide(query: &str) -> LocalReply {
 }
 
 /// 过滤终端中可能用于伪装显示或注入控制的不可见/双向控制字符。
-fn is_hidden_spoof_char(c: char) -> bool {
+pub(crate) fn is_hidden_spoof_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 

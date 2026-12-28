@@ -68,6 +68,7 @@ impl AppView {
         let search_hint = i18n::tr("搜索主机", "Search hosts");
         self.search
             .update(cx, |input, cx| input.set_placeholder(search_hint, window, cx));
+        self.refresh_broadcast_placeholder(window, cx);
         let find_hint = i18n::tr("查找", "Find");
         let ai_hint = self.ai_input_placeholder();
         for session in &self.sessions {
@@ -330,12 +331,14 @@ impl AppView {
                 ("⌘ F", i18n::tr("终端查找", "Find")),
                 ("⌘ K", i18n::tr("搜索主机", "Search Hosts")),
                 ("⌘ T", i18n::tr("新建连接", "New Connection")),
+                ("⌘⇧B", i18n::tr("多执行", "Multi-Exec")),
             ]
         } else {
             [
                 ("Ctrl+Shift+F", i18n::tr("终端查找", "Find")),
                 ("Ctrl+Shift+K", i18n::tr("搜索主机", "Search Hosts")),
                 ("Ctrl+Shift+T", i18n::tr("新建连接", "New Connection")),
+                ("Ctrl+Shift+B", i18n::tr("多执行", "Multi-Exec")),
             ]
         };
         let line_height = px((size as f32 * 1.5).round());

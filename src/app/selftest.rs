@@ -17,6 +17,7 @@
 mod daily;
 mod filing;
 mod i18n;
+mod multi_exec;
 mod polish;
 mod v2_batch1;
 mod v2_batch2;
@@ -721,6 +722,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v3_batch3::check(&app, cx).await?;
         v3_batch4::check(&app, cx, id, &host).await?;
         i18n::check(&app, cx, id, &host).await?;
+        multi_exec::check(&app, cx, id, &host, password).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -764,6 +766,10 @@ async fn show(
         "v3-batch3" => return v3_batch3::check(app, cx).await,
         "v3-batch4" => return v3_batch4::check(app, cx, id, host).await,
         "i18n" => return i18n::check(app, cx, id, host).await,
+        "multi-exec" => return multi_exec::check(app, cx, id, host, password).await,
+        _ if hold.starts_with("multi-exec-") => {
+            return multi_exec::pose(app, cx, hold, id, host, password).await;
+        }
         _ if hold.starts_with("i18n-") => return i18n::pose(app, cx, hold, id, host).await,
         _ if hold.starts_with("v3-ai-cloud-") => return v3_batch4::pose(app, cx, hold, id, host).await,
         _ if hold.starts_with("v3-sync-") => return v3_batch3::pose(app, cx, hold, host).await,

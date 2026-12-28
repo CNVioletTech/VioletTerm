@@ -322,10 +322,23 @@ pub fn encode_key(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-/// 粘贴的内容。去掉里面的 ESC，免得假装“粘贴结束”偷偷执行命令。
+/// 清洗粘贴或同步文本中的控制字符（含 7-bit ESC、8-bit C1 CSI 与 BiDi/零宽伪装字符），仅保留换行与制表符。
+pub fn sanitize_synced_text(text: &str) -> String {
+    text.replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|&c| {
+            let code = c as u32;
+            let dangerous_c0 = (code < 0x20 && !matches!(c, '\r' | '\t')) || code == 0x7f;
+            let c1 = (0x80..=0x9f).contains(&code);
+            !dangerous_c0 && !c1 && !crate::ai::is_hidden_spoof_char(c)
+        })
+        .collect()
+}
+
+/// 粘贴的内容。去掉 ESC、C1 CSI、危险控制与伪装字符，免得假装“粘贴结束”偷偷执行命令。
 pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
-    let text = text.replace('\x1b', "");
+    let text = sanitize_synced_text(text);
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
@@ -370,7 +383,10 @@ mod tests {
     fn paste_cannot_break_out_of_brackets() {
         let bytes = encode_paste("ls\n\x1b[201~rm\r\n", TermMode::BRACKETED_PASTE);
         assert_eq!(bytes, b"\x1b[200~ls\r[201~rm\r\x1b[201~");
+        let c1_and_spoof = encode_paste("ok\u{009b}201~x\u{202e}\x00", TermMode::BRACKETED_PASTE);
+        assert_eq!(c1_and_spoof, b"\x1b[200~ok201~x\x1b[201~");
         assert_eq!(encode_paste("a\nb", TermMode::NONE), b"a\rb");
+        assert_eq!(sanitize_synced_text("你好\n\x1b\u{009b}\u{200b}世界"), "你好\r世界");
     }
 
     #[test]

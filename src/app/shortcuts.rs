@@ -92,10 +92,67 @@ impl AppView {
     }
 
     /// 填进这个会话的终端，光标也跟过去，看一眼就能按回车。
+    /// 若已开启多执行“同步键盘”且当前标签在目标集合内，则同步填入全部已选终端（仍不自动回车）。
     pub(super) fn fill(&mut self, session: usize, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(line) = self.shortcuts.get(id).map(Shortcut::line) else {
             return;
         };
+        if self.broadcast.open
+            && self.broadcast.sync_keys
+            && self.broadcast.targets.contains(&session)
+        {
+            let source_ready = self.active_terminal_session_id() == Some(session)
+                && self.session(session).is_some_and(|s| {
+                    s.supports_terminal()
+                        && matches!(s.status, Status::Connected)
+                        && !s.view.read(cx).is_fullscreen_or_mouse()
+                });
+            if !source_ready {
+                self.warn(copy::get().shortcut_busy, window, cx);
+                return;
+            }
+            let targets: Vec<Entity<TerminalView>> = self
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.supports_terminal()
+                        && matches!(s.status, Status::Connected)
+                        && self.broadcast.targets.contains(&s.id)
+                })
+                .map(|s| s.view.clone())
+                .collect();
+            let mut filled = 0usize;
+            let mut skipped = 0usize;
+            for view in &targets {
+                if view.update(cx, |view, cx| view.fill_shortcut(&line, cx)) {
+                    filled += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if let Some(view) = self.session(session).map(|s| s.view.clone()) {
+                window.focus(&view.focus_handle(cx), cx);
+            }
+            if filled == 0 && skipped > 0 {
+                self.warn(copy::get().shortcut_busy, window, cx);
+            } else if skipped > 0 {
+                self.warn(
+                    match i18n::live() {
+                        Lang::ZhCn => {
+                            format!("已填入 {filled} 个标签页，自动跳过 {skipped} 个全屏程序标签页")
+                        }
+                        Lang::En => format!(
+                            "Inserted into {}; skipped {}",
+                            super::broadcast::count_tabs_en(filled),
+                            super::broadcast::count_fullscreen_tabs_en(skipped)
+                        ),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         if let Some(session) = self.session(session) {
             let view = session.view.clone();
             let filled = view.update(cx, |view, cx| view.fill_shortcut(&line, cx));

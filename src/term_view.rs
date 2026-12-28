@@ -178,6 +178,37 @@ pub struct SelectionChanged;
 
 impl gpui::EventEmitter<SelectionChanged> for TerminalView {}
 
+/// 用户在当前终端主动敲击或粘贴的输入，供“同步键盘”按各目标终端自身的 TermMode 独立编码分发。
+#[derive(Clone, Debug)]
+pub enum UserInput {
+    Key(gpui::Keystroke),
+    Text(String),
+    Paste(String),
+    Raw(&'static [u8]),
+}
+
+impl gpui::EventEmitter<UserInput> for TerminalView {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncOutcome {
+    Applied,
+    SkippedFullscreen,
+    SkippedMultilinePaste,
+}
+
+/// 按目标终端自身的 TermMode 编码整行群发命令（内部兜底清洗）；execute 为 true 时把回车放在括号粘贴结束符之外。
+pub(crate) fn encode_batch_bytes(clean_line: &str, mode: TermMode, execute: bool) -> Vec<u8> {
+    let safe = crate::ai::sanitize_terminal_line(clean_line);
+    if safe.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = term::encode_paste(&safe, mode);
+    if execute {
+        bytes.push(b'\r');
+    }
+    bytes
+}
+
 impl TerminalView {
     pub fn new(shared: Arc<Shared>, commands: UnboundedSender<Command>, cx: &mut Context<Self>) -> Self {
         let size = shared.size();
@@ -266,6 +297,12 @@ impl TerminalView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         // Ctrl+L：让服务器那边的程序自己重画。
         self.type_bytes(vec![0x0c], cx);
+        cx.emit(UserInput::Raw(&[0x0c]));
+    }
+
+    pub fn is_fullscreen_or_mouse(&self) -> bool {
+        let mode = self.mode();
+        mode.contains(TermMode::ALT_SCREEN) || mode.intersects(TermMode::MOUSE_MODE)
     }
 
     /// 填一条快捷命令或 AI 建议命令，绝不替用户运行（剥除换行、控制与 BiDi 伪装字符）。
@@ -273,8 +310,7 @@ impl TerminalView {
     pub fn fill_shortcut(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
         // 可能是在菜单里按回车选的，手还没松开。
         self.enter_down = false;
-        let mode = self.mode();
-        let free = !mode.contains(TermMode::ALT_SCREEN) && !mode.intersects(TermMode::MOUSE_MODE);
+        let free = !self.is_fullscreen_or_mouse();
         if free {
             let safe = crate::ai::sanitize_terminal_line(line);
             if !safe.is_empty() {
@@ -284,10 +320,67 @@ impl TerminalView {
         free
     }
 
+    /// 把“同步键盘”收到的输入按当前目标终端自己的 TermMode 独立编码并发送。
+    /// 目标处于全屏/鼠标模式，或未开启括号粘贴却收到多行同步粘贴时，安全跳过并返回原因。
+    pub fn apply_synced_input(&mut self, input: &UserInput, cx: &mut Context<Self>) -> SyncOutcome {
+        if self.is_fullscreen_or_mouse() {
+            return SyncOutcome::SkippedFullscreen;
+        }
+        self.enter_down = false;
+        match input {
+            UserInput::Key(ks) => {
+                if let Some(bytes) = term::encode_key(ks, self.mode()) {
+                    self.type_bytes(bytes, cx);
+                }
+            }
+            UserInput::Text(text) => {
+                let safe = term::sanitize_synced_text(text);
+                if !safe.is_empty() {
+                    self.type_bytes(safe.into_bytes(), cx);
+                }
+            }
+            UserInput::Paste(text) => {
+                if text.contains(['\n', '\r']) && !self.mode().contains(TermMode::BRACKETED_PASTE) {
+                    return SyncOutcome::SkippedMultilinePaste;
+                }
+                self.fill_command(text, cx);
+            }
+            UserInput::Raw(bytes) => {
+                self.type_bytes(bytes.to_vec(), cx);
+            }
+        }
+        SyncOutcome::Applied
+    }
+
+    /// 群发一条单行命令（内部再次兜底清洗）；execute 为 true 时自动追加回车执行。
+    /// 若目标处于全屏/鼠标模式则跳过并返回 false。
+    pub fn run_batch_line(
+        &mut self,
+        clean_line: &str,
+        execute: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let bytes = encode_batch_bytes(clean_line, self.mode(), execute);
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.is_fullscreen_or_mouse() {
+            return false;
+        }
+        self.enter_down = false;
+        self.type_bytes(bytes, cx);
+        true
+    }
+
     /// 粘贴，不替用户按回车。
     pub fn fill_command(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = term::encode_paste(text, self.mode());
         self.type_bytes(bytes, cx);
+    }
+
+    fn user_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.fill_command(text, cx);
+        cx.emit(UserInput::Paste(text.to_string()));
     }
 
     /// 读取当前终端里用户手动选中的文本（不读整屏、不动剪贴板）。
@@ -310,7 +403,7 @@ impl TerminalView {
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.fill_command(&text, cx);
+            self.user_paste(&text, cx);
         }
     }
 
@@ -387,6 +480,7 @@ impl TerminalView {
         }
         if let Some(bytes) = term::encode_key(&event.keystroke, self.mode()) {
             self.type_bytes(bytes, cx);
+            cx.emit(UserInput::Key(event.keystroke.clone()));
             cx.stop_propagation();
         }
     }
@@ -806,13 +900,17 @@ impl EntityInputHandler for TerminalView {
     /// 输入法被打断（比如切走窗口）：按系统习惯，拼到一半的内容直接上屏。
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(composing) = self.composing.take() {
-            self.type_bytes(composing.text.into_bytes(), cx);
+            if !composing.text.is_empty() {
+                let normalized = composing.text.replace("\r\n", "\r").replace('\n', "\r");
+                self.type_bytes(normalized.clone().into_bytes(), cx);
+                cx.emit(UserInput::Text(normalized));
+            }
         }
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
-            self.fill_command(&text, cx);
+            self.user_paste(&text, cx);
         }
     }
 
@@ -827,7 +925,9 @@ impl EntityInputHandler for TerminalView {
         if text.is_empty() {
             cx.notify();
         } else {
-            self.type_bytes(text.replace('\n', "\r").into_bytes(), cx);
+            let normalized = text.replace('\n', "\r");
+            self.type_bytes(normalized.clone().into_bytes(), cx);
+            cx.emit(UserInput::Text(normalized));
         }
     }
 
@@ -905,6 +1005,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, SendBytes(text): &SendBytes, _, cx| {
                 if this.composing.is_none() {
                     this.type_bytes(text.as_bytes().to_vec(), cx);
+                    cx.emit(UserInput::Raw(text.as_bytes()));
                 }
             }))
             .on_action(cx.listener(|this, _: &Copy, _, cx| {

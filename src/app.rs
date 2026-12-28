@@ -5,6 +5,7 @@
 
 mod account;
 mod ai;
+mod broadcast;
 mod connect;
 mod dialogs;
 mod file_dialogs;
@@ -35,6 +36,7 @@ use crate::{
 };
 use account::{AccountModal, AccountView, SyncSession};
 use ai::{AiPane, AiSettingsModal};
+use broadcast::BroadcastState;
 use connect::AskSecret;
 use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
@@ -74,7 +76,9 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
-        PickAll
+        PickAll,
+        ToggleBroadcast,
+        CloseBroadcast
     ]
 );
 
@@ -109,6 +113,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("cmd--", ZoomOut, Some("SshTool")),
         KeyBinding::new("cmd-0", ZoomReset, Some("SshTool")),
+        KeyBinding::new("cmd-shift-b", ToggleBroadcast, Some("SshTool")),
         KeyBinding::new("cmd-a", PickAll, Some("SshFiles")),
     ]);
     #[cfg(not(target_os = "macos"))]
@@ -122,11 +127,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, Some("SshTool")),
         KeyBinding::new("ctrl--", ZoomOut, Some("SshTool")),
         KeyBinding::new("ctrl-0", ZoomReset, Some("SshTool")),
+        KeyBinding::new("ctrl-shift-b", ToggleBroadcast, Some("SshTool")),
         KeyBinding::new("ctrl-a", PickAll, Some("SshFiles")),
     ]);
     cx.bind_keys([
         KeyBinding::new("escape", CloseDialog, Some("SshDialog")),
         KeyBinding::new("escape", CloseFind, Some("SshFind")),
+        KeyBinding::new("escape", CloseBroadcast, Some("SshBroadcast")),
     ]);
 }
 
@@ -167,6 +174,7 @@ struct Session {
     monitor: Option<Entity<Monitor>>,
     ai: AiPane,
     _view_sel: Subscription,
+    _view_input: Subscription,
     _wishes: Option<Subscription>,
     _events: Task<()>,
 }
@@ -330,6 +338,8 @@ pub struct AppView {
     sync_session: Option<SyncSession>,
     /// 单调递增的云同步账号代次（登录/退出/401 时递增），防止旧异步回调误伤新会话。
     sync_session_gen: u64,
+    /// 多执行面板与同步键盘状态（仅驻留内存，不落盘不进云同步）。
+    broadcast: BroadcastState,
     _search: Subscription,
     _appearance: Subscription,
 }
@@ -415,6 +425,7 @@ impl AppView {
             unlocking: None,
             sync_session: None,
             sync_session_gen: 0,
+            broadcast: BroadcastState::default(),
             _search,
             _appearance,
         };
@@ -481,6 +492,7 @@ impl AppView {
 
     fn show(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
+        self.prune_broadcast_targets(cx);
         match id.and_then(|id| self.session(id)) {
             Some(session) => {
                 let to = match session.tab {
@@ -764,9 +776,12 @@ impl AppView {
         };
         // 正在传的马上停下，半截文件在后台删掉，不等别处松手。
         self.sessions.remove(index).let_go(cx);
+        self.broadcast.targets.remove(&id);
         if self.active == Some(id) {
             let next = self.sessions.get(index).or(self.sessions.last()).map(|s| s.id);
             self.show(next, window, cx);
+        } else {
+            self.prune_broadcast_targets(cx);
         }
         cx.notify();
     }
@@ -854,6 +869,7 @@ impl AppView {
                                     .children(self.sessions.iter().map(|session| {
                                         let id = session.id;
                                         let active = self.active == Some(id);
+                                        let synced = self.is_tab_live_synced(id, cx);
                                         tab(format!("tab-{id}").into(), active)
                                             .child(div().size(px(8.)).rounded_full().bg(rgb(
                                                 match session.status {
@@ -863,6 +879,17 @@ impl AppView {
                                                     Status::Failed(_) => p.danger,
                                                 },
                                             )))
+                                            .when(synced, |this| {
+                                                this.child(
+                                                    row()
+                                                        .flex_none()
+                                                        .justify_center()
+                                                        .size(px(16.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(p.warn_soft))
+                                                        .child(icon("radio", 11., p.warn_text)),
+                                                )
+                                            })
                                             .child(text(session.title().to_string(), 13., tone(active)))
                                             .child(
                                                 row()
@@ -1041,6 +1068,9 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| this.zoom(1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, window, cx| this.zoom(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| this.zoom(0, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBroadcast, window, cx| {
+                this.toggle_broadcast(window, cx)
+            }))
             .when(self.sidebar, |this| this.child(self.sidebar(cx)))
             .child(
                 col()
