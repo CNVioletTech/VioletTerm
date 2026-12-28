@@ -1,4 +1,4 @@
-//! SSH Tool 开源自建同步与云端 AI 额度服务端核心库（可供 `main.rs` 与集成测试共用）。
+//! 紫薇终端（VioletTerm）开源自建同步与云端 AI 额度服务端核心库（可供 `main.rs` 与集成测试共用）。
 
 pub mod ai;
 pub mod auth;
@@ -124,9 +124,9 @@ fn parse_env_locale(raw: &str) -> Option<ServerLang> {
     }
 }
 
-/// 根据 `SSH_TOOL_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG` 检测服务端 CLI 输出语言。
+/// 根据 `VIOLETTERM_LANG` / `SSH_TOOL_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG` 检测服务端 CLI 输出语言。
 pub fn detect_cli_lang() -> ServerLang {
-    for key in ["SSH_TOOL_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+    for key in ["VIOLETTERM_LANG", "SSH_TOOL_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(key)
             && let Some(lang) = parse_env_locale(&val)
         {

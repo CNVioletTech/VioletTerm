@@ -3623,8 +3623,8 @@ impl AppView {
                                 .child(
                                     text(
                                         i18n::tr(
-                                            "云端 AI 额度已用完。管理员可在服务端执行 ssh-tool-server quota set 增加额度，或立即切换免费本地指南 / 自带 API Key。",
-                                            "Cloud AI quota exhausted. Your admin can run `ssh-tool-server quota set` on the server to raise the limit, or switch to the free Local Guide or a Custom Model.",
+                                            "云端 AI 额度已用完。管理员可在服务端执行 violetterm-server quota set 增加额度，或立即切换免费本地指南 / 自带 API Key。",
+                                            "Cloud AI quota exhausted. Your admin can run `violetterm-server quota set` on the server to raise the limit, or switch to the free Local Guide or a Custom Model.",
                                         ),
                                         12.,
                                         p.danger_text,

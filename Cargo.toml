@@ -1,10 +1,10 @@
 [package]
-name = "ssh-tool"
+name = "violetterm"
 version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "跨平台开源 Rust + GPUI 桌面 SSH / SFTP / Telnet / 串口 / RDP 终端客户端"
+description = "紫薇终端（VioletTerm）— 跨平台开源 Rust + GPUI 桌面 SSH / SFTP / Telnet / 串口 / RDP 运维终端"
 
 [dependencies]
 sha2 = { version = "0.11", optional = true }

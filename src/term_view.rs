@@ -57,7 +57,7 @@ impl FontSize {
     }
 }
 
-actions!(terminal, [Copy, Paste]);
+actions!(terminal, [Copy, Paste, SelectAll]);
 
 /// 这几个键在外层有别的用途（切换焦点、复制），在终端里要原样发给服务器。
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -75,12 +75,14 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-c", Copy, here),
         KeyBinding::new("cmd-v", Paste, here),
+        KeyBinding::new("cmd-a", SelectAll, here),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-c", SendBytes("\x03"), here),
         KeyBinding::new("ctrl-shift-c", Copy, here),
         KeyBinding::new("ctrl-shift-v", Paste, here),
+        KeyBinding::new("ctrl-shift-a", SelectAll, here),
     ]);
 }
 
@@ -177,6 +179,15 @@ struct Run {
 pub struct SelectionChanged;
 
 impl gpui::EventEmitter<SelectionChanged> for TerminalView {}
+
+/// 终端内点击鼠标右键请求弹出快捷菜单（保留现有选区不清空）。
+#[derive(Clone, Debug)]
+pub struct ContextMenuRequested {
+    pub position: Point<Pixels>,
+    pub url: Option<String>,
+}
+
+impl gpui::EventEmitter<ContextMenuRequested> for TerminalView {}
 
 /// 用户在当前终端主动敲击或粘贴的输入，供“同步键盘”按各目标终端自身的 TermMode 独立编码分发。
 #[derive(Clone, Debug)]
@@ -390,6 +401,31 @@ impl TerminalView {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.shared
+            .term
+            .lock()
+            .selection_to_string()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut term = self.shared.term.lock();
+            let top = term.topmost_line();
+            let bottom = term.bottommost_line();
+            let last_col = term.last_column();
+            let mut sel = Selection::new(SelectionType::Lines, Cell::new(top, Column(0)), Side::Left);
+            sel.update(Cell::new(bottom, last_col), Side::Right);
+            term.selection = Some(sel);
+        }
+        if term::copy_on_select_enabled() {
+            self.copy_selection(cx);
+        }
+        cx.emit(SelectionChanged);
+        cx.notify();
+    }
+
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.shared.term.lock().selection_to_string();
         match text {
@@ -401,10 +437,31 @@ impl TerminalView {
         }
     }
 
+    pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.paste_clipboard(cx);
+    }
+
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.user_paste(&text, cx);
         }
+    }
+
+    fn url_at_position(&self, position: Point<Pixels>) -> Option<String> {
+        let term = self.shared.term.lock();
+        let (cell, _) = self.cell_at(position, term.grid().display_offset());
+        term::url_at_point(&term, cell)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn debug_url_at_position(&self, position: Point<Pixels>) -> Option<String> {
+        self.url_at_position(position)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn debug_point_for_cell(&self, col: usize, row: usize) -> Point<Pixels> {
+        let Layout { origin, cell, .. } = self.layout;
+        origin + point(cell.width * col as f32 + cell.width * 0.5, cell.height * row as f32 + cell.height * 0.5)
     }
 
     /// 换一个词找，先跳到离屏幕底部最近的那个。空着就是不找了。
@@ -503,6 +560,18 @@ impl TerminalView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        let open_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if event.click_count == 1 && open_mod && term::click_open_url_enabled() {
+            if let Some(url) = self.url_at_position(event.position) {
+                let _ = term::open_external_url(&url, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         let shared = self.shared.clone();
         let mut term = shared.term.lock();
         let (cell, side) = self.cell_at(event.position, term.grid().display_offset());
@@ -513,6 +582,16 @@ impl TerminalView {
         };
         term.selection = Some(Selection::new(kind, cell, side));
         cx.notify();
+    }
+
+    fn right_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let url = self.url_at_position(event.position);
+        cx.stop_propagation();
+        cx.emit(ContextMenuRequested {
+            position: event.position,
+            url,
+        });
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -529,11 +608,19 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        {
+        let selected = {
             let mut term = self.shared.term.lock();
             if term.selection.as_ref().is_some_and(Selection::is_empty) {
                 term.selection = None;
+                None
+            } else if term::copy_on_select_enabled() {
+                term.selection_to_string().filter(|s| !s.is_empty())
+            } else {
+                None
             }
+        };
+        if let Some(text) = selected {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         cx.emit(SelectionChanged);
         cx.notify();
@@ -999,6 +1086,7 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
@@ -1012,6 +1100,7 @@ impl Render for TerminalView {
                 this.copy_selection(cx);
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_clipboard(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
             .child(
                 canvas(
                     move |bounds, window, cx| view.update(cx, |this, cx| this.prepare(bounds, window, cx)),

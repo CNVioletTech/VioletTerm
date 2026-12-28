@@ -16,5 +16,5 @@ fn main() {
         .status()
         .expect("找不到 windres，没法给 Windows 程序加图标");
     assert!(status.success(), "windres 编译资源失败");
-    println!("cargo:rustc-link-arg-bin=ssh-tool={}", obj.display());
+    println!("cargo:rustc-link-arg-bin=violetterm={}", obj.display());
 }

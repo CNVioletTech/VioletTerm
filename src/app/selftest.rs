@@ -19,6 +19,7 @@ mod filing;
 mod i18n;
 mod multi_exec;
 mod polish;
+mod v12_batch1;
 mod v2_batch1;
 mod v2_batch2;
 mod v2_batch3;
@@ -723,6 +724,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v3_batch4::check(&app, cx, id, &host).await?;
         i18n::check(&app, cx, id, &host).await?;
         multi_exec::check(&app, cx, id, &host, password).await?;
+        v12_batch1::check(&app, cx, id, &host).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -767,6 +769,10 @@ async fn show(
         "v3-batch4" => return v3_batch4::check(app, cx, id, host).await,
         "i18n" => return i18n::check(app, cx, id, host).await,
         "multi-exec" => return multi_exec::check(app, cx, id, host, password).await,
+        "v12-batch1" => return v12_batch1::check(app, cx, id, host).await,
+        _ if hold.starts_with("v12-batch1-") => {
+            return v12_batch1::pose(app, cx, hold, id, host).await;
+        }
         _ if hold.starts_with("multi-exec-") => {
             return multi_exec::pose(app, cx, hold, id, host, password).await;
         }

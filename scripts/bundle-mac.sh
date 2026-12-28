@@ -7,17 +7,21 @@ kind=${1:-release}
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 target=${CARGO_TARGET_DIR:-"$HOME/Library/Caches/ssh-tool-target"}
 version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)
-app="$target/$kind/SSH Tool.app"
+app="$target/$kind/VioletTerm.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/zh-Hans.lproj"
+cat > "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<S
+"CFBundleDisplayName" = "紫薇终端";
+"CFBundleName" = "紫薇终端";
+S
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>local.ssh-tool</string>
-  <key>CFBundleName</key><string>SSH Tool</string>
-  <key>CFBundleDisplayName</key><string>SSH Tool</string>
-  <key>CFBundleExecutable</key><string>ssh-tool</string>
+  <key>CFBundleIdentifier</key><string>tech.cnviolet.violetterm</string>
+  <key>CFBundleName</key><string>VioletTerm</string>
+  <key>CFBundleDisplayName</key><string>VioletTerm</string>
+  <key>CFBundleExecutable</key><string>violetterm</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
@@ -32,7 +36,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
-cp "$target/$kind/ssh-tool" "$app/Contents/MacOS/ssh-tool"
+cp "$target/$kind/violetterm" "$app/Contents/MacOS/violetterm"
 cp "$repo/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 
 sign=${SIGN_IDENTITY:-}

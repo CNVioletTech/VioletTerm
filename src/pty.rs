@@ -13,7 +13,10 @@ use tokio::sync::mpsc;
 
 /// 测试用的环境变量不能漏进用户的本地终端。
 const STRIP_ENVS: &[&str] = &[
+    "VIOLETTERM_DATA_DIR",
+    "VIOLETTERM_LANG",
     "SSH_TOOL_DATA_DIR",
+    "SSH_TOOL_LANG",
     #[cfg(feature = "selftest")]
     "SSH_TOOL_SELFTEST",
     #[cfg(feature = "selftest")]

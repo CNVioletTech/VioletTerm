@@ -1,4 +1,4 @@
-; SSH Tool Windows 安装包脚本（NSIS 3 Unicode，免管理员权限、装在当前用户目录）。
+; VioletTerm Windows 安装包脚本（NSIS 3 Unicode，免管理员权限、装在当前用户目录）。
 Unicode true
 !include "MUI2.nsh"
 
@@ -6,19 +6,19 @@ Unicode true
   !define VERSION "1.2.0"
 !endif
 !ifndef EXE_PATH
-  !define EXE_PATH "..\..\target\release\ssh-tool.exe"
+  !define EXE_PATH "..\..\target\release\violetterm.exe"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "SSH-Tool-${VERSION}-x64-setup.exe"
+  !define OUT_FILE "VioletTerm-${VERSION}-x64-setup.exe"
 !endif
 
-!define APP_NAME "SSH Tool"
-!define EXE_NAME "ssh-tool.exe"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SSH Tool"
+!define APP_NAME "VioletTerm"
+!define EXE_NAME "violetterm.exe"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VioletTerm"
 
 Name "${APP_NAME} ${VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\SSH Tool"
+InstallDir "$LOCALAPPDATA\VioletTerm"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma

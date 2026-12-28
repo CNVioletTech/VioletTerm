@@ -38,8 +38,17 @@ where
     done_rx
 }
 
-/// 自动验收用另一个名字，不碰用户真存的密码。
-const SERVICE: &str = if cfg!(feature = "selftest") { "ssh-tool-selftest" } else { "ssh-tool" };
+/// 自动验收用另一个名字，不碰用户真存的密码；正式版优先用 violetterm 并平滑回退旧 ssh-tool 槽位。
+const SERVICE: &str = if cfg!(feature = "selftest") {
+    "violetterm-selftest"
+} else {
+    "violetterm"
+};
+const LEGACY_SERVICE: Option<&str> = if cfg!(feature = "selftest") {
+    None
+} else {
+    Some("ssh-tool")
+};
 
 /// 密码跟着“用户名@地址:端口”走，口令跟着密钥文件走。
 /// 主机改了地址就对不上旧密码，不会把一台的密码发给另一台。
@@ -89,27 +98,85 @@ impl Slot {
         ))
     }
 
-    fn entry(&self) -> Result<Entry> {
+    fn entry_for(service: &str, account: &str) -> Result<Entry> {
         static READY: OnceLock<bool> = OnceLock::new();
         if !*READY.get_or_init(|| use_system_store().is_ok()) {
             return Err(Error::NoDefaultStore);
         }
+        Self::entry_raw_opts(service, account, cfg!(target_os = "windows"))
+    }
+
+    fn entry_raw_opts(service: &str, account: &str, local_modifier: bool) -> Result<Entry> {
         // Windows 默认会让密码跟着域账号漫游到别的电脑，这里只留在本机。
-        let local = HashMap::from([("persistence", "Local")]);
-        if cfg!(target_os = "windows") {
-            Entry::new_with_modifiers(SERVICE, &self.0, &local)
+        if local_modifier {
+            let local = HashMap::from([("persistence", "Local")]);
+            Entry::new_with_modifiers(service, account, &local)
         } else {
-            Entry::new(SERVICE, &self.0)
+            Entry::new(service, account)
         }
+    }
+
+    fn read_with_fallback(
+        service: &str,
+        legacy: Option<&str>,
+        account: &str,
+        local_modifier: bool,
+    ) -> Result<Option<String>> {
+        match Self::entry_raw_opts(service, account, local_modifier)?.get_password() {
+            Ok(secret) => return Ok(Some(secret)),
+            Err(Error::NoEntry) => {}
+            Err(err) => return Err(err),
+        }
+        if let Some(old_service) = legacy {
+            match Self::entry_raw_opts(old_service, account, local_modifier)?.get_password() {
+                Ok(secret) => {
+                    // 读到旧服务名下的凭据时静默写一份到新槽位，保留旧槽位不动。
+                    let _ = Self::entry_raw_opts(service, account, local_modifier)
+                        .and_then(|e| e.set_password(&secret));
+                    return Ok(Some(secret));
+                }
+                Err(Error::NoEntry) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    fn delete_with_legacy(
+        service: &str,
+        legacy: Option<&str>,
+        account: &str,
+        local_modifier: bool,
+    ) -> Result<()> {
+        let mut first_err = None;
+        if let Err(err) = Self::entry_raw_opts(service, account, local_modifier)?.delete_credential()
+            && !matches!(err, Error::NoEntry)
+        {
+            first_err = Some(err);
+        }
+        // 同时清理旧服务名下的同名槽位，避免删掉的密码下次读取时从旧槽位复活。
+        if let Some(old_service) = legacy
+            && let Err(err) =
+                Self::entry_raw_opts(old_service, account, local_modifier)?.delete_credential()
+            && !matches!(err, Error::NoEntry)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn entry(&self) -> Result<Entry> {
+        Self::entry_for(SERVICE, &self.0)
     }
 
     pub fn read(&self) -> Result<Option<String>> {
         let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match self.entry()?.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(Error::NoEntry) => Ok(None),
-            Err(err) => Err(err),
-        }
+        let _ = self.entry()?;
+        Self::read_with_fallback(SERVICE, LEGACY_SERVICE, &self.0, cfg!(target_os = "windows"))
     }
 
     pub fn write(&self, secret: &str) -> Result<()> {
@@ -119,10 +186,8 @@ impl Slot {
 
     pub fn delete(&self) -> Result<()> {
         let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        match self.entry()?.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(err) => Err(err),
-        }
+        let _ = self.entry()?;
+        Self::delete_with_legacy(SERVICE, LEGACY_SERVICE, &self.0, cfg!(target_os = "windows"))
     }
 }
 
@@ -212,5 +277,55 @@ mod tests {
         assert_ne!(st_a, sp_a);
         assert_ne!(st_a, Slot::of_sync_token("https://other.example.com", "ops@example.com"));
         assert_ne!(st_a, ai_a);
+    }
+
+    #[test]
+    fn legacy_keychain_fallback_migrates_and_delete_clears_both() {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = keyring_core::get_default_store();
+        let store = keyring_core::mock::Store::new().unwrap();
+        keyring_core::set_default_store(store);
+
+        let svc = "vt-test-new";
+        let old = "vt-test-old";
+        let acct = "password ops@[example.com]:22";
+        // 只在旧服务名里存了一份凭据（mock store 不支持 entry modifiers，测试显式传 false）。
+        Slot::entry_raw_opts(old, acct, false)
+            .unwrap()
+            .set_password("fake-legacy")
+            .unwrap();
+        // 读取时自动回退读到旧值，并静默写一份到新服务名，同时保留旧槽位。
+        assert_eq!(
+            Slot::read_with_fallback(svc, Some(old), acct, false)
+                .unwrap()
+                .as_deref(),
+            Some("fake-legacy")
+        );
+        assert_eq!(
+            Slot::entry_raw_opts(svc, acct, false)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "fake-legacy"
+        );
+        assert_eq!(
+            Slot::entry_raw_opts(old, acct, false)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "fake-legacy"
+        );
+        // 显式删除必须同时删掉新旧槽位，防止旧密码复活。
+        Slot::delete_with_legacy(svc, Some(old), acct, false).unwrap();
+        assert_eq!(
+            Slot::read_with_fallback(svc, Some(old), acct, false).unwrap(),
+            None
+        );
+
+        if let Some(prev) = prev {
+            keyring_core::set_default_store(prev);
+        } else {
+            keyring_core::unset_default_store();
+        }
     }
 }

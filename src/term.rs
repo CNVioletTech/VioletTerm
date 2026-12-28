@@ -20,7 +20,7 @@ use alacritty_terminal::{
 use futures::channel::mpsc as ui_mpsc;
 use gpui::Keystroke;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
@@ -43,19 +43,114 @@ impl Dimensions for TermSize {
     }
 }
 
-/// 终端自己要回给服务器的话（比如光标位置、背景颜色）。
-/// 服务器想读写剪贴板的请求这里不理会。
+/// 单次 OSC 52 远端写入剪贴板的字节上限（1 MiB），防恶意输出刷爆内存。
+pub const MAX_OSC52_BYTES: usize = 1_048_576;
+
+/// 终端交互开关（供跨线程 Listener 与鼠标事件无锁读取，启动、预览、取消与保存时由主界面同步）。
+static COPY_ON_SELECT: AtomicBool = AtomicBool::new(true);
+static OSC52_CLIPBOARD: AtomicBool = AtomicBool::new(true);
+static CLICK_OPEN_URL: AtomicBool = AtomicBool::new(true);
+
+pub fn set_live_prefs(copy_on_select: bool, osc52_clipboard: bool, click_open_url: bool) {
+    COPY_ON_SELECT.store(copy_on_select, Ordering::Relaxed);
+    OSC52_CLIPBOARD.store(osc52_clipboard, Ordering::Relaxed);
+    CLICK_OPEN_URL.store(click_open_url, Ordering::Relaxed);
+}
+
+pub fn copy_on_select_enabled() -> bool {
+    COPY_ON_SELECT.load(Ordering::Relaxed)
+}
+
+pub fn osc52_enabled() -> bool {
+    OSC52_CLIPBOARD.load(Ordering::Relaxed)
+}
+
+pub fn click_open_url_enabled() -> bool {
+    CLICK_OPEN_URL.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "selftest")]
+static LAST_OPENED_URL: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(feature = "selftest")]
+pub fn take_last_opened_url() -> Option<String> {
+    LAST_OPENED_URL.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// 严格校验外部链接仅允许 `http://` 或 `https://` 且带有效主机名（拦截 `file://`、`javascript:` 等）。
+pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("无效的网址".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "无效的网址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("仅支持打开 http 或 https 链接".into());
+    }
+    Ok(parsed.to_string())
+}
+
+/// 安全打开外部 http(s) 链接。自动验收模式下只记录到内存钩子，不弹系统浏览器抢焦点。
+pub fn open_external_url(raw: &str, cx: &gpui::App) -> Result<String, String> {
+    let valid = validate_external_http_url(raw)?;
+    #[cfg(feature = "selftest")]
+    {
+        let _ = cx;
+        *LAST_OPENED_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some(valid.clone());
+    }
+    #[cfg(not(feature = "selftest"))]
+    {
+        cx.open_url(&valid);
+    }
+    Ok(valid)
+}
+
+/// 仅用于菜单展示的简短主机名。
+pub fn url_host_label(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str().map(ToString::to_string)
+}
+
+/// 终端自己要回给服务器的话（比如光标位置、背景颜色），以及单向 OSC 52 写入本机剪贴板。
+/// 严禁响应 `ClipboardLoad`，绝不允许远端偷读用户本机剪贴板。
 #[derive(Clone)]
-pub struct Listener(mpsc::UnboundedSender<Command>);
+pub struct Listener {
+    commands: mpsc::UnboundedSender<Command>,
+    osc52: Arc<Mutex<Option<String>>>,
+    ui: ui_mpsc::UnboundedSender<UiEvent>,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        let answer = match event {
-            TermEvent::PtyWrite(text) => text,
-            TermEvent::ColorRequest(index, format) => format(palette(index)),
-            _ => return,
-        };
-        let _ = self.0.send(Command::Input(answer.into_bytes()));
+        match event {
+            TermEvent::PtyWrite(text) => {
+                let _ = self.commands.send(Command::Input(text.into_bytes()));
+            }
+            TermEvent::ColorRequest(index, format) => {
+                let _ = self.commands.send(Command::Input(format(palette(index)).into_bytes()));
+            }
+            TermEvent::ClipboardStore(_, text) => {
+                if osc52_enabled() && !text.is_empty() && text.len() <= MAX_OSC52_BYTES {
+                    let was_empty = self
+                        .osc52
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(text)
+                        .is_none();
+                    if was_empty {
+                        let _ = self.ui.unbounded_send(UiEvent::Wakeup);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -65,6 +160,7 @@ pub struct Shared {
     dirty: AtomicBool,
     /// 内容每变一次加一，查找结果靠它判断过没过时。
     revision: AtomicUsize,
+    osc52: Arc<Mutex<Option<String>>>,
     ui: ui_mpsc::UnboundedSender<UiEvent>,
 }
 
@@ -78,13 +174,24 @@ impl Shared {
             scrolling_history: 10_000,
             ..Default::default()
         };
+        let osc52 = Arc::new(Mutex::new(None));
+        let listener = Listener {
+            commands,
+            osc52: osc52.clone(),
+            ui: ui.clone(),
+        };
         Self {
-            term: FairMutex::new(Term::new(config, &size, Listener(commands))),
+            term: FairMutex::new(Term::new(config, &size, listener)),
             size: Mutex::new(size),
             dirty: AtomicBool::new(false),
             revision: AtomicUsize::new(0),
+            osc52,
             ui,
         }
+    }
+
+    pub fn take_osc52(&self) -> Option<String> {
+        self.osc52.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub fn size(&self) -> TermSize {
@@ -145,6 +252,123 @@ pub fn find<T>(term: &Term<T>, regex: &mut RegexSearch, top: Line, bottom: Line)
         .collect();
     found.reverse();
     found
+}
+
+/// 从逻辑行文本中提取覆盖 `byte_offset` 的 `http://` 或 `https://` 网址，自动剥离末尾未配对标点。
+pub fn url_in_line_at(line: &str, byte_offset: usize) -> Option<String> {
+    if byte_offset >= line.len() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_http = bytes[i..].starts_with(b"http://");
+        let is_https = bytes[i..].starts_with(b"https://");
+        if !is_http && !is_https {
+            i += 1;
+            continue;
+        }
+        // 避免把 `foohttps://...` 的半截拼成网址。
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-') {
+                i += 1;
+                continue;
+            }
+        }
+        let mut end = i;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`') {
+                break;
+            }
+            end += 1;
+        }
+        let mut raw = &line[i..end];
+        // 剥离末尾常见标点，但保留成对的 `()` / `[]`。
+        loop {
+            let Some(last) = raw.chars().next_back() else {
+                break;
+            };
+            let drop_it = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => raw.matches(')').count() > raw.matches('(').count(),
+                ']' => raw.matches(']').count() > raw.matches('[').count(),
+                '}' => raw.matches('}').count() > raw.matches('{').count(),
+                _ => false,
+            };
+            if drop_it {
+                raw = &raw[..raw.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        let real_end = i + raw.len();
+        if byte_offset >= i && byte_offset < real_end {
+            return validate_external_http_url(raw).ok();
+        }
+        i = end.max(i + 1);
+    }
+    None
+}
+
+/// 在终端网格里查找指定坐标所处的完整 http(s) 网址（支持 `WRAPLINE` 软换行拼接）。
+pub fn url_at_point<T>(term: &Term<T>, target: Point) -> Option<String> {
+    use alacritty_terminal::term::cell::Flags;
+    let grid = term.grid();
+    let top = term.topmost_line().0;
+    let bottom = term.bottommost_line().0;
+    let cols = grid.columns();
+    if cols == 0 || target.line.0 < top || target.line.0 > bottom {
+        return None;
+    }
+    let last_col = Column(cols - 1);
+    let mut start = target.line.0;
+    let mut hops = 0usize;
+    while start > top && hops < 8 {
+        if grid[Line(start - 1)][last_col].flags.contains(Flags::WRAPLINE) {
+            start -= 1;
+            hops += 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = target.line.0;
+    hops = 0;
+    while end < bottom && hops < 8 {
+        if grid[Line(end)][last_col].flags.contains(Flags::WRAPLINE) {
+            end += 1;
+            hops += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut text = String::new();
+    let mut target_offset = None;
+    for l in start..=end {
+        let row = &grid[Line(l)];
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            if l == target.line.0 && col == target.column.0 {
+                target_offset = Some(text.len());
+            } else if l == target.line.0
+                && cell.flags.contains(Flags::WIDE_CHAR)
+                && col + 1 == target.column.0
+            {
+                target_offset = Some(text.len());
+            }
+            text.push(if cell.c == '\0' { ' ' } else { cell.c });
+        }
+    }
+    let offset = target_offset?;
+    url_in_line_at(&text, offset)
 }
 
 pub const fn hex(value: u32) -> Rgb {
@@ -466,5 +690,81 @@ mod tests {
         );
         assert_eq!(fg, hex(dark.term_bg));
         assert_eq!(bg, hex(dark.term_ansi[8]));
+    }
+
+    #[test]
+    fn url_extraction_trims_punctuation_and_blocks_unsafe_schemes() {
+        let s = "查看 https://status.example.com/api_(v1)?ok=1)，以及 http://127.0.0.1:8080/health。";
+        let at_https = s.find("status").unwrap();
+        assert_eq!(
+            url_in_line_at(s, at_https).as_deref(),
+            Some("https://status.example.com/api_(v1)?ok=1")
+        );
+        let at_http = s.find("127.0.0.1").unwrap();
+        assert_eq!(
+            url_in_line_at(s, at_http).as_deref(),
+            Some("http://127.0.0.1:8080/health")
+        );
+        assert!(url_in_line_at(s, 0).is_none());
+        assert!(url_in_line_at("file:///etc/passwd", 3).is_none());
+        assert!(url_in_line_at("javascript:alert(1)", 4).is_none());
+        assert!(url_in_line_at("prefixhttps://example.com", 10).is_none());
+        assert!(validate_external_http_url("https://example.com\n--flag").is_err());
+    }
+
+    #[test]
+    fn url_at_point_joins_wrapped_lines() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, _ui_rx) = ui_mpsc::unbounded();
+        let shared = Shared::new(TermSize { cols: 24, rows: 6 }, cmd_tx, ui_tx);
+        let mut parser = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        let mut term = shared.term.lock();
+        parser.advance(&mut *term, b"https://status.example.com/very/long/path");
+        let found = url_at_point(&term, Point::new(Line(1), Column(2)));
+        assert_eq!(
+            found.as_deref(),
+            Some("https://status.example.com/very/long/path")
+        );
+    }
+
+    #[test]
+    fn osc52_store_respects_toggle_and_size_limit() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (ui_tx, mut ui_rx) = ui_mpsc::unbounded();
+        let shared = Shared::new(TermSize { cols: 40, rows: 10 }, cmd_tx.clone(), ui_tx);
+        let listener = Listener {
+            commands: cmd_tx,
+            osc52: shared.osc52.clone(),
+            ui: shared.ui.clone(),
+        };
+        set_live_prefs(true, false, true);
+        listener.send_event(TermEvent::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "blocked".into(),
+        ));
+        assert!(shared.take_osc52().is_none());
+
+        set_live_prefs(true, true, true);
+        listener.send_event(TermEvent::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "x".repeat(MAX_OSC52_BYTES + 1),
+        ));
+        assert!(shared.take_osc52().is_none());
+
+        listener.send_event(TermEvent::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "hello-osc52".into(),
+        ));
+        assert_eq!(shared.take_osc52().as_deref(), Some("hello-osc52"));
+        assert!(ui_rx.try_recv().is_ok());
+
+        // ClipboardLoad 必须被彻底忽略，不能给远端回传任何本机剪贴板内容。
+        listener.send_event(TermEvent::ClipboardLoad(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            Arc::new(|s: &str| s.to_string()),
+        ));
+        assert!(shared.take_osc52().is_none());
     }
 }

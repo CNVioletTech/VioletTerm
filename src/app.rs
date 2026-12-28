@@ -54,7 +54,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use menu::{At, Doomed, OpenMenu, Owner};
 use monitor::Monitor;
-use settings::Prefs;
+use settings::{Prefs, UpdateState};
 use shortcuts::AskShortcut;
 use std::{
     collections::{HashMap, HashSet},
@@ -84,15 +84,16 @@ actions!(
 
 #[cfg(target_os = "macos")]
 pub fn refresh_menus(cx: &mut App) {
+    let app_name = crate::copy::app_name();
     cx.set_menus(vec![gpui::Menu {
-        name: crate::copy::APP_NAME.into(),
+        name: app_name.into(),
         items: vec![
             gpui::MenuItem::action(i18n::tr("偏好设置…", "Preferences…"), OpenSettings),
             gpui::MenuItem::separator(),
             gpui::MenuItem::action(
                 match i18n::live() {
-                    Lang::ZhCn => format!("退出 {}", crate::copy::APP_NAME),
-                    Lang::En => format!("Quit {}", crate::copy::APP_NAME),
+                    Lang::ZhCn => format!("退出 {app_name}"),
+                    Lang::En => format!("Quit {app_name}"),
                 },
                 Quit,
             ),
@@ -175,6 +176,7 @@ struct Session {
     ai: AiPane,
     _view_sel: Subscription,
     _view_input: Subscription,
+    _view_menu: Subscription,
     _wishes: Option<Subscription>,
     _events: Task<()>,
 }
@@ -340,8 +342,19 @@ pub struct AppView {
     sync_session_gen: u64,
     /// 多执行面板与同步键盘状态（仅驻留内存，不落盘不进云同步）。
     broadcast: BroadcastState,
+    /// 软件内更新检查状态（仅驻留内存）。
+    update_state: UpdateState,
+    update_task: (Option<tokio::task::AbortHandle>, Option<Task<()>>),
     _search: Subscription,
     _appearance: Subscription,
+}
+
+impl Drop for AppView {
+    fn drop(&mut self) {
+        if let Some(abort) = self.update_task.0.take() {
+            abort.abort();
+        }
+    }
 }
 
 impl AppView {
@@ -426,6 +439,8 @@ impl AppView {
             sync_session: None,
             sync_session_gen: 0,
             broadcast: BroadcastState::default(),
+            update_state: UpdateState::Idle,
+            update_task: (None, None),
             _search,
             _appearance,
         };

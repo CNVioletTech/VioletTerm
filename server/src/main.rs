@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use ssh_tool_server::{
+use violetterm_server::{
     AppState, ServerConfig, ServerLang,
     ai::{AiServerConfig, parse_models_list, validate_upstream_url},
     db::{DEFAULT_AI_QUOTA, Db, MAX_AI_QUOTA},
@@ -27,17 +27,17 @@ fn print_quota_help(lang: ServerLang) {
         "{}",
         lang.tr(
             "用法：\n\
-             \x20 ssh-tool-server                              启动同步与云端 AI 服务端\n\
-             \x20 ssh-tool-server quota list [--db PATH]       查看全部账号的 AI 额度与消耗\n\
-             \x20 ssh-tool-server quota set <邮箱> <总额度> [--db PATH]\n\
-             \x20 ssh-tool-server quota add <邮箱> <增减值> [--db PATH]\n\
-             \x20 ssh-tool-server quota reset <邮箱> [--db PATH]  清零已用次数",
+             \x20 violetterm-server                              启动同步与云端 AI 服务端\n\
+             \x20 violetterm-server quota list [--db PATH]       查看全部账号的 AI 额度与消耗\n\
+             \x20 violetterm-server quota set <邮箱> <总额度> [--db PATH]\n\
+             \x20 violetterm-server quota add <邮箱> <增减值> [--db PATH]\n\
+             \x20 violetterm-server quota reset <邮箱> [--db PATH]  清零已用次数",
             "Usage:\n\
-             \x20 ssh-tool-server                                 Start the sync & Cloud AI server\n\
-             \x20 ssh-tool-server quota list [--db PATH]          List AI quota and usage for all accounts\n\
-             \x20 ssh-tool-server quota set <email> <limit> [--db PATH]\n\
-             \x20 ssh-tool-server quota add <email> <delta> [--db PATH]\n\
-             \x20 ssh-tool-server quota reset <email> [--db PATH] Reset used count to 0"
+             \x20 violetterm-server                                 Start the sync & Cloud AI server\n\
+             \x20 violetterm-server quota list [--db PATH]          List AI quota and usage for all accounts\n\
+             \x20 violetterm-server quota set <email> <limit> [--db PATH]\n\
+             \x20 violetterm-server quota add <email> <delta> [--db PATH]\n\
+             \x20 violetterm-server quota reset <email> [--db PATH] Reset used count to 0"
         )
     );
 }
@@ -325,7 +325,7 @@ async fn main() -> Result<()> {
 
     match lang {
         ServerLang::Zh => println!(
-            "ssh-tool-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}，云端 AI：{}）",
+            "violetterm-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}，云端 AI：{}）",
             listener.local_addr()?,
             cfg.db_path.display(),
             if cfg.allow_register { "开启" } else { "关闭" },
@@ -336,7 +336,7 @@ async fn main() -> Result<()> {
             },
         ),
         ServerLang::En => println!(
-            "ssh-tool-server listening on http://{} (db: {}, register: {}, invite: {}, cloud_ai: {})",
+            "violetterm-server listening on http://{} (db: {}, register: {}, invite: {}, cloud_ai: {})",
             listener.local_addr()?,
             cfg.db_path.display(),
             if cfg.allow_register { "open" } else { "closed" },

@@ -82,7 +82,7 @@ pub async fn handle(
             StatusCode::OK,
             &serde_json::json!({
                 "ok": true,
-                "service": "ssh-tool-server",
+                "service": "violetterm-server",
                 "version": env!("CARGO_PKG_VERSION"),
                 "allow_register": state.config.allow_register,
                 "invite_required": state.config.invite_code.as_ref().is_some_and(|c| !c.is_empty()),

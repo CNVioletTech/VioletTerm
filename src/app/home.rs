@@ -10,14 +10,7 @@ use gpui::{
     AnyElement, ClickEvent, Div, FontWeight, MouseButton, MouseDownEvent, Stateful,
     WindowControlArea, img, relative,
 };
-use gpui_component::{input::Input, tooltip::Tooltip};
-
-/// 还没做的功能：看得见、点不动，鼠标放上去有说明。
-pub fn soon(this: Stateful<Div>) -> Stateful<Div> {
-    this.cursor_not_allowed()
-        .opacity(0.6)
-        .tooltip(|window, cx| Tooltip::new(copy::get().coming).build(window, cx))
-}
+use gpui_component::input::Input;
 
 fn title(p: &Palette, name: &str, label: impl Into<SharedString>, color: u32) -> Div {
     row()
@@ -36,15 +29,19 @@ fn heading(left: Div, right: impl IntoElement) -> Div {
         .child(right)
 }
 
-fn more(p: &Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
+fn more_color(_p: &Palette, id: &'static str, label: &'static str, color: u32) -> Stateful<Div> {
     row()
         .id(id)
         .gap(px(4.))
         .px(px(6.))
         .py(px(3.))
         .rounded(px(6.))
-        .child(text(label, 12., p.text_2))
-        .child(icon("chevron-right", 14., p.text_2))
+        .child(text(label, 12., color))
+        .child(icon("chevron-right", 14., color))
+}
+
+fn more(p: &Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
+    more_color(p, id, label, p.text_2)
 }
 
 /// 彩色圆角小方块，里面一个白图标。
@@ -234,8 +231,8 @@ impl AppView {
                                 col()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(text(copy::APP_NAME, 16., p.text).font_weight(FontWeight::BOLD))
-                                    .child(text(i18n::tr("开源 SSH 客户端", "Open-Source SSH"), 11.5, p.text_3).truncate()),
+                                    .child(text(copy::app_name(), 16., p.text).font_weight(FontWeight::BOLD))
+                                    .child(text(i18n::tr("VioletTerm", "Open-Source Ops"), 11.5, p.text_3).truncate()),
                             ),
                     )
                     .child(
@@ -323,7 +320,7 @@ impl AppView {
                             .build(p),
                     )
                     .child(
-                        button("import", i18n::tr("导入配置", "Import Config"))
+                        button("import", i18n::tr("导入与备份", "Import & Backup"))
                             .icon("upload")
                             .height(32.)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -497,7 +494,7 @@ impl AppView {
                         row()
                             .gap(px(9.))
                             .child(div().size(px(8.)).rounded_full().bg(rgb(p.ok)))
-                            .child(text(copy::APP_NAME, 13., p.text_2)),
+                            .child(text(i18n::tr("紫薇终端 · VioletTerm", "VioletTerm"), 13., p.text_2)),
                     )
                     .child(
                         text(c.banner_title, 26., p.banner_title)
@@ -690,7 +687,11 @@ impl AppView {
             .h(px(217.))
             .child(heading(
                 title(p, "zap", i18n::tr("快捷功能", "Quick Actions"), p.primary),
-                soon(more(p, "more", i18n::tr("更多功能", "More"))),
+                clickable(
+                    p,
+                    more_color(p, "import-more", i18n::tr("导入与备份", "Import & Backup"), p.primary),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
             ))
             .child(
                 col()

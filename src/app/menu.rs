@@ -33,6 +33,8 @@ pub(super) enum Owner {
     AiMode(usize),
     /// 多执行栏的“按分组”快选菜单。
     BroadcastGroups,
+    /// 终端鼠标右键快捷菜单。
+    Terminal { session: usize, url: Option<String> },
 }
 
 pub(super) struct OpenMenu {
@@ -68,6 +70,17 @@ fn item(
     danger: bool,
     go: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
 ) -> PopupMenuItem {
+    item_with_key(app, icon, label, None, danger, go)
+}
+
+fn item_with_key(
+    app: &WeakEntity<AppView>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    danger: bool,
+    go: impl Fn(&mut AppView, &mut Window, &mut Context<AppView>) + 'static,
+) -> PopupMenuItem {
     let app = app.clone();
     let label: SharedString = label.into();
     let shown = label.clone();
@@ -75,12 +88,16 @@ fn item(
         let p = theme::current(cx);
         // 图标不写颜色，跟着这一行的字变。
         row()
+            .w_full()
             .h(px(30.))
             .gap(px(10.))
             .text_size(px(13.))
             .when(danger, |this| this.text_color(rgb(p.danger_text)))
             .child(Icon::empty().path(format!("icons/{icon}.svg")).with_size(px(15.)))
-            .child(div().max_w(px(320.)).truncate().child(shown.clone()))
+            .child(div().flex_1().max_w(px(260.)).truncate().child(shown.clone()))
+            .when_some(shortcut, |this, key| {
+                this.child(div().text_size(px(11.)).text_color(rgb(p.text_3)).child(key))
+            })
     })
     .accessibility_label(label)
     .on_click(move |_, window, cx| {
@@ -470,6 +487,119 @@ impl AppView {
                         .item(rename.disabled(!one || !usable))
                         .separator()
                         .item(delete.disabled(chosen == 0 || !usable))
+                })
+            }
+            Owner::Terminal { session: sid, url } => {
+                let sid = *sid;
+                let Some(sess) = self.session(sid) else {
+                    return;
+                };
+                let has_sel = sess.view.read(cx).has_selection();
+                let connected = matches!(sess.status, Status::Connected);
+                let url = url.clone();
+                let mac = cfg!(target_os = "macos");
+                let (k_copy, k_paste, k_all, k_find, k_clear) = if mac {
+                    ("⌘C", "⌘V", "⌘A", "⌘F", "⌘L")
+                } else {
+                    ("Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl+Shift+A", "Ctrl+Shift+F", "Ctrl+L")
+                };
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let mut menu = menu
+                        .min_w(px(238.))
+                        .item(
+                            item_with_key(
+                                &app,
+                                "copy",
+                                i18n::tr("复制", "Copy"),
+                                Some(k_copy),
+                                false,
+                                move |this, _, cx| {
+                                    if let Some(s) = this.session(sid) {
+                                        let view = s.view.clone();
+                                        view.update(cx, |v, cx| {
+                                            v.copy_selection(cx);
+                                        });
+                                    }
+                                },
+                            )
+                            .disabled(!has_sel),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "clipboard-paste",
+                                i18n::tr("粘贴", "Paste"),
+                                Some(k_paste),
+                                false,
+                                move |this, _, cx| {
+                                    if let Some(s) = this.session(sid) {
+                                        let view = s.view.clone();
+                                        view.update(cx, |v, cx| v.paste_from_clipboard(cx));
+                                    }
+                                },
+                            )
+                            .disabled(!connected),
+                        );
+                    if let Some(ref target_url) = url {
+                        let open_url = target_url.clone();
+                        let host_lbl = crate::term::url_host_label(target_url)
+                            .unwrap_or_else(|| target_url.clone());
+                        let label = match i18n::live() {
+                            Lang::ZhCn => format!("打开链接 {host_lbl}"),
+                            Lang::En => format!("Open Link {host_lbl}"),
+                        };
+                        menu = menu.item(item_with_key(
+                            &app,
+                            "external-link",
+                            label,
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                let _ = crate::term::open_external_url(&open_url, cx);
+                            },
+                        ));
+                    }
+                    menu.separator()
+                        .item(item_with_key(
+                            &app,
+                            "check",
+                            i18n::tr("全选输出", "Select All"),
+                            Some(k_all),
+                            false,
+                            move |this, _, cx| {
+                                if let Some(s) = this.session(sid) {
+                                    let view = s.view.clone();
+                                    view.update(cx, |v, cx| v.select_all(cx));
+                                }
+                            },
+                        ))
+                        .item(item_with_key(
+                            &app,
+                            "search",
+                            i18n::tr("查找…", "Find…"),
+                            Some(k_find),
+                            false,
+                            move |this, window, cx| {
+                                this.active = Some(sid);
+                                this.open_find(window, cx);
+                            },
+                        ))
+                        .item(
+                            item_with_key(
+                                &app,
+                                "eraser",
+                                i18n::tr("清空屏幕", "Clear Screen"),
+                                Some(k_clear),
+                                false,
+                                move |this, _, cx| {
+                                    if let Some(s) = this.session(sid) {
+                                        let view = s.view.clone();
+                                        view.update(cx, |v, cx| v.clear(cx));
+                                    }
+                                },
+                            )
+                            .disabled(!connected),
+                        )
                 })
             }
         };

@@ -11,30 +11,30 @@ case "$out" in
 esac
 version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)
 arch=$(uname -m)
-dmg="$out/SSH-Tool-${version}-${arch}.dmg"
+dmg="$out/VioletTerm-${version}-${arch}.dmg"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$repo"
 cargo build --release --offline
 "$repo/scripts/bundle-mac.sh" release
 
-app="$target/release/SSH Tool.app"
+app="$target/release/VioletTerm.app"
 codesign --verify --deep --strict "$app"
-if strings "$app/Contents/MacOS/ssh-tool" | grep -q 'SSH_TOOL_SELFTEST'; then
+if strings "$app/Contents/MacOS/violetterm" | grep -qE 'SSH_TOOL_SELFTEST|VIOLETTERM_SELFTEST'; then
   echo "错误：正式版里带进了 selftest 代码" >&2
   exit 1
 fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp -R "$app" "$stage/SSH Tool.app"
+cp -R "$app" "$stage/VioletTerm.app"
 ln -s /Applications "$stage/Applications"
 
 mkdir -p "$out"
 rm -f "$dmg"
 ok=0
 for attempt in 1 2 3; do
-  if hdiutil create -volname "SSH Tool" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null; then
+  if hdiutil create -volname "VioletTerm" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null; then
     ok=1
     break
   fi

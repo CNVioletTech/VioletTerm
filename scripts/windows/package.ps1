@@ -21,19 +21,19 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$exe = "$Root\target\release\ssh-tool.exe"
+$exe = "$Root\target\release\violetterm.exe"
 if (-not (Test-Path $exe)) { throw "找不到 $exe" }
 
 # 确认没有把 selftest 编译进正式版
 $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
-if ($text.Contains('SSH_TOOL_SELFTEST')) { throw '正式版里带进了 selftest 代码' }
+if ($text.Contains('SSH_TOOL_SELFTEST') -or $text.Contains('VIOLETTERM_SELFTEST')) { throw '正式版里带进了 selftest 代码' }
 
 # 1. 便携压缩包（zip）
-$zip = "$dist\SSH-Tool-$version-x64-portable.zip"
+$zip = "$dist\VioletTerm-$version-x64-portable.zip"
 $stage = "$Root\tmp\portable-stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item $exe "$stage\ssh-tool.exe"
+Copy-Item $exe "$stage\violetterm.exe"
 Copy-Item "$src\LICENSE" "$stage\LICENSE"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
@@ -48,7 +48,7 @@ if (-not $makensis) {
 }
 if (-not $makensis) { throw "找不到 makensis.exe（查了 $Nsis 和 PATH）" }
 
-$setup = "$dist\SSH-Tool-$version-x64-setup.exe"
+$setup = "$dist\VioletTerm-$version-x64-setup.exe"
 if (Test-Path $setup) { Remove-Item $setup -Force }
 & $makensis.FullName "/INPUTCHARSET" "UTF8" "/DVERSION=$version" "/DEXE_PATH=$exe" "/DOUT_FILE=$setup" "$src\scripts\windows\installer.nsi"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

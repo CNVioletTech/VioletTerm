@@ -203,6 +203,7 @@ fn build_aad(email: &str, salt_b64: &str, kdf: &KdfParams, includes_secrets: boo
     let email_norm = email.trim().to_ascii_lowercase();
     let kdf_canon = kdf.canonical_str();
     let mut aad = Vec::with_capacity(64 + email_norm.len() + salt_b64.len() + kdf_canon.len());
+    // 固定 v1 端到端加密协议的 AAD 域分隔标签，严禁随品牌改名变更，以免老云端密文仓库解密失败。
     aad.extend_from_slice(b"ssh-tool-e2ee-v1\0");
     for part in [
         email_norm.as_bytes(),
@@ -441,7 +442,17 @@ pub struct SyncedSettings {
     pub theme: ThemeId,
     pub light_theme: ThemeId,
     pub dark_theme: ThemeId,
+    #[serde(default = "default_true")]
+    pub copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub osc52_clipboard: bool,
+    #[serde(default = "default_true")]
+    pub click_open_url: bool,
     pub ai: AiConfig,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for SyncedSettings {
@@ -458,6 +469,9 @@ impl SyncedSettings {
             theme: s.theme,
             light_theme: s.light_theme,
             dark_theme: s.dark_theme,
+            copy_on_select: s.copy_on_select,
+            osc52_clipboard: s.osc52_clipboard,
+            click_open_url: s.click_open_url,
             ai: s.ai.clone(),
         }
     }
@@ -476,6 +490,9 @@ impl SyncedSettings {
         } else {
             ThemeId::Deepsea
         };
+        dst.copy_on_select = self.copy_on_select;
+        dst.osc52_clipboard = self.osc52_clipboard;
+        dst.click_open_url = self.click_open_url;
         dst.ai = self.ai.clone();
         dst.ai.sanitize();
     }

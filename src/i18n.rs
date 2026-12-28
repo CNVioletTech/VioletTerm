@@ -172,9 +172,10 @@ pub fn parse_locale_tag(raw: &str) -> Option<Lang> {
     }
 }
 
-/// 读取环境变量指定的语言（测试与自动验收优先使用 `SSH_TOOL_LANG`）。
+/// 读取环境变量指定的语言（测试与自动验收优先使用 `VIOLETTERM_LANG`，兼容 `SSH_TOOL_LANG`）。
 fn detect_env_override() -> Option<Lang> {
-    std::env::var("SSH_TOOL_LANG")
+    std::env::var("VIOLETTERM_LANG")
+        .or_else(|_| std::env::var("SSH_TOOL_LANG"))
         .ok()
         .and_then(|v| parse_locale_tag(&v))
 }

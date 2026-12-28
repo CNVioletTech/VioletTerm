@@ -167,7 +167,7 @@ pub fn build_upstream_client(upstream_url: &str) -> anyhow::Result<Client> {
         .redirect(Policy::none())
         .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
         .read_timeout(UPSTREAM_READ_TIMEOUT)
-        .user_agent(concat!("ssh-tool-server/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("violetterm-server/", env!("CARGO_PKG_VERSION")));
     if is_loopback_url(upstream_url) {
         b = b.no_proxy();
     }

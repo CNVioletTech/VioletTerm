@@ -1,10 +1,10 @@
 [package]
-name = "ssh-tool-server"
+name = "violetterm-server"
 version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "SSH Tool 自建端到端加密云同步与云端 AI 额度服务端（Rust + SQLite 单程序）"
+description = "紫薇终端（VioletTerm）自建端到端加密云同步与云端 AI 额度服务端（Rust + SQLite 单程序）"
 
 [dependencies]
 anyhow = "1"

@@ -1,4 +1,4 @@
-# SSH Tool
+# VioletTerm
 
 > **[中文](README.md) | English**
 
@@ -82,9 +82,9 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CNVioletTech/ssh-tool/releases/latest)**:
 
-- **macOS (Apple Silicon, macOS 14+)**: Download `SSH-Tool-*-arm64.dmg` and drag **SSH Tool** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
+- **macOS (Apple Silicon, macOS 14+)**: Download `VioletTerm-*-arm64.dmg` and drag **VioletTerm** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
   ```bash
-  xattr -cr "/Applications/SSH Tool.app"
+  xattr -cr "/Applications/VioletTerm.app"
   ```
 - **Windows (x64)**: Available as a per-user installer (`-setup.exe`, no admin privileges needed) or portable archive (`-portable.zip`). If Windows SmartScreen appears, click **More info → Run anyway**, or build directly from source.
 
@@ -105,7 +105,7 @@ Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CN
 # 1. Run unit tests
 cargo test
 
-# 2. Build release binary and assemble SSH Tool.app
+# 2. Build release binary and assemble VioletTerm.app
 cargo build --release
 ./scripts/bundle-mac.sh release
 
@@ -146,11 +146,11 @@ DB_PATH=./data/sync.db \
 AI_UPSTREAM_URL=https://api.deepseek.com/v1 \
 AI_UPSTREAM_KEY=sk-your-key \
 AI_MODELS=deepseek-chat,deepseek-reasoner \
-./target/release/ssh-tool-server
+./target/release/violetterm-server
 
 # Inspect and manage per-account Cloud AI quotas via CLI
-./target/release/ssh-tool-server quota list --db ./data/sync.db
-./target/release/ssh-tool-server quota set ops@example.com 500 --db ./data/sync.db
+./target/release/violetterm-server quota list --db ./data/sync.db
+./target/release/violetterm-server quota set ops@example.com 500 --db ./data/sync.db
 ```
 
 See **[server/README.md](server/README.md)** and **[server/Dockerfile](server/Dockerfile)** for full environment variables, Caddy HTTPS reverse proxy setup, and container deployment.

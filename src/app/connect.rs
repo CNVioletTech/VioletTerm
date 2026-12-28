@@ -330,6 +330,21 @@ impl AppView {
         let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
             this.on_terminal_user_input(id, input, window, cx);
         });
+        let _view_menu = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
+                this.open_menu(
+                    Owner::Terminal {
+                        session: id,
+                        url: req.url.clone(),
+                    },
+                    At::Pointer(req.position),
+                    window,
+                    cx,
+                );
+            },
+        );
 
         let screen = view.downgrade();
         let redraw = shared.clone();
@@ -337,6 +352,13 @@ impl AppView {
             while let Some(event) = events_rx.next().await {
                 if matches!(event, Event::Wakeup) {
                     redraw.woken();
+                    if let Some(clip) = redraw.take_osc52()
+                        && crate::term::osc52_enabled()
+                    {
+                        let _ = cx.update(|_, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                        });
+                    }
                     if screen.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
@@ -370,6 +392,7 @@ impl AppView {
             ai: AiPane::new(include_ctx),
             _view_sel,
             _view_input,
+            _view_menu,
             _wishes: None,
             _events,
         });
@@ -509,6 +532,21 @@ impl AppView {
         let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
             this.on_terminal_user_input(id, input, window, cx);
         });
+        let _view_menu = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
+                this.open_menu(
+                    Owner::Terminal {
+                        session: id,
+                        url: req.url.clone(),
+                    },
+                    At::Pointer(req.position),
+                    window,
+                    cx,
+                );
+            },
+        );
 
         let proxy_cfg = (!is_serial)
             .then(|| host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned()))
@@ -558,6 +596,13 @@ impl AppView {
             while let Some(event) = events_rx.next().await {
                 if matches!(event, Event::Wakeup) {
                     redraw.woken();
+                    if let Some(clip) = redraw.take_osc52()
+                        && crate::term::osc52_enabled()
+                    {
+                        let _ = cx.update(|_, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                        });
+                    }
                     if screen.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
@@ -591,6 +636,7 @@ impl AppView {
             ai: AiPane::new(include_ctx),
             _view_sel,
             _view_input,
+            _view_menu,
             _wishes,
             _events,
         });

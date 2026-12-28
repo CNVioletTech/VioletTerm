@@ -1,4 +1,4 @@
-# SSH Tool 自建端到端加密云同步与云端 AI 服务端
+# 紫薇终端（VioletTerm）自建端到端加密云同步与云端 AI 服务端
 
 单个 Rust 可执行文件 + 内嵌 SQLite，零外部数据库依赖，1C1G 轻量服务器即可运行。
 
@@ -16,7 +16,7 @@ DB_PATH=./data/sync.db \
 AI_UPSTREAM_URL=https://api.deepseek.com/v1 \
 AI_UPSTREAM_KEY=sk-your-key \
 AI_MODELS=deepseek-chat,deepseek-reasoner \
-./target/release/ssh-tool-server
+./target/release/violetterm-server
 ```
 
 如果不配 `AI_UPSTREAM_URL`，服务端照常提供账号与端到端加密云同步，云端 AI 中转默认关闭。
@@ -43,16 +43,16 @@ AI_MODELS=deepseek-chat,deepseek-reasoner \
 
 ```bash
 # 查看全部账号的剩余额度与累计 Token 消耗
-./ssh-tool-server quota list --db ./data/sync.db
+./violetterm-server quota list --db ./data/sync.db
 
 # 给指定账号设置总额度为 500 次
-./ssh-tool-server quota set ops@example.com 500 --db ./data/sync.db
+./violetterm-server quota set ops@example.com 500 --db ./data/sync.db
 
 # 给指定账号增加 100 次（支持负数扣减）
-./ssh-tool-server quota add ops@example.com 100 --db ./data/sync.db
+./violetterm-server quota add ops@example.com 100 --db ./data/sync.db
 
 # 清零指定账号的已用次数
-./ssh-tool-server quota reset ops@example.com --db ./data/sync.db
+./violetterm-server quota reset ops@example.com --db ./data/sync.db
 ```
 
 ## 推荐 HTTPS 反代（Caddy 示例）

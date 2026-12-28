@@ -18,13 +18,152 @@ use std::{
 };
 
 /// 数据目录。测试时用环境变量指到临时目录，免得动到真数据。
+/// 正式版首次切换到 `violetterm` 时，若旧 `ssh-tool` 目录存在且新目录不存在，会自动复制迁移并保留旧目录备份。
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("SSH_TOOL_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("VIOLETTERM_DATA_DIR")
+        .or_else(|| std::env::var_os("SSH_TOOL_DATA_DIR"))
+    {
         return PathBuf::from(dir);
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ssh-tool")
+    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+    let new_dir = base.join("violetterm");
+    let old_dir = base.join("ssh-tool");
+    static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    MIGRATED.get_or_init(|| {
+        let _ = migrate_legacy_dir(&old_dir, &new_dir);
+    });
+    new_dir
+}
+
+/// 将旧版 `ssh-tool` 数据目录无损复制到新版 `violetterm` 目录（原子就位，保留旧目录不删除，跳过符号链接与临时 `.rdp`）。
+pub fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) -> Result<bool> {
+    if new_dir.exists() {
+        return Ok(false);
+    }
+    let Ok(meta) = fs::symlink_metadata(old_dir) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let Some(parent) = new_dir.parent() else {
+        return Ok(false);
+    };
+    fs::create_dir_all(parent)?;
+    static MIGRATE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = MIGRATE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!("violetterm.migrating-{}-{seq}", std::process::id()));
+    create_private_dir_new(&staging)?;
+    let mut copied_files = 0usize;
+    let copy_res = copy_legacy_tree(old_dir, &staging, 0, &mut copied_files);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    match fs::rename(&staging, new_dir) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging);
+            if new_dir.exists() {
+                Ok(false)
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
+fn create_private_dir_new(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn copy_legacy_tree(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    copied_files: &mut usize,
+) -> Result<()> {
+    const MAX_DEPTH: usize = 4;
+    const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_FILES: usize = 512;
+    if depth > MAX_DEPTH || *copied_files >= MAX_FILES {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src)? {
+        if *copied_files >= MAX_FILES {
+            break;
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            create_private_dir(&dst_path)?;
+            copy_legacy_tree(&src_path, &dst_path, depth + 1, copied_files)?;
+        } else if ft.is_file() {
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            if src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
+            {
+                continue;
+            }
+            let bytes = fs::read(&src_path)?;
+            write_private_file(&dst_path, &bytes)?;
+            *copied_files += 1;
+        }
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 pub const DEFAULT_GROUP: &str = "默认分组";
@@ -347,7 +486,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let pid = std::process::id();
     let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
     let tmp = path.with_file_name(format!("{base}.{pid}.{seq}.tmp"));
-    let mut file = fs::File::create(&tmp)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -1166,12 +1312,25 @@ pub struct Settings {
     /// 跟随系统时，系统深色用的主题。
     #[serde(deserialize_with = "theme_or_deepsea")]
     pub dark_theme: ThemeId,
+    /// 鼠标拖选终端文字后自动复制到剪贴板。
+    #[serde(default = "default_true")]
+    pub copy_on_select: bool,
+    /// 允许远端通过 OSC 52 写入本机剪贴板（单次限 1 MB，绝不允许读取）。
+    #[serde(default = "default_true")]
+    pub osc52_clipboard: bool,
+    /// 按住 Cmd / Ctrl 点击终端里的 http(s) 链接直接用默认浏览器打开。
+    #[serde(default = "default_true")]
+    pub click_open_url: bool,
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
     /// 个人中心与云同步本机配置（不含登录令牌与同步主口令）。
     #[serde(default)]
     pub sync: SyncConfig,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 fn language_or_auto<'de, D: serde::Deserializer<'de>>(
@@ -1206,6 +1365,9 @@ impl Default for Settings {
             theme: ThemeId::Cloud,
             light_theme: ThemeId::Cloud,
             dark_theme: ThemeId::Deepsea,
+            copy_on_select: true,
+            osc52_clipboard: true,
+            click_open_url: true,
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
         }
@@ -1260,6 +1422,42 @@ pub enum KeyCheck {
     Changed { saved: String },
 }
 
+/// 供偏好设置「服务器指纹管理」展示的一条已信任主机记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    pub host_token: String,
+    pub display_host: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub key_openssh: String,
+}
+
+fn format_display_host(token: &str) -> String {
+    if let Some(rest) = token.strip_prefix('[')
+        && let Some((host, port)) = rest.split_once("]:")
+    {
+        if host.contains(':') {
+            return format!("[{host}]:{port}");
+        }
+        return format!("{host}:{port}");
+    }
+    token.to_string()
+}
+
+fn short_key_algorithm(raw: &str) -> String {
+    match raw {
+        "ssh-ed25519" => "Ed25519".into(),
+        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => "ECDSA".into(),
+        "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512" => "RSA".into(),
+        other => other.to_string(),
+    }
+}
+
+fn known_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
 /// 认识的服务器。一行一台：`[地址]:端口 算法 公钥`，和 OpenSSH 的 known_hosts 一个写法。
 #[derive(Clone)]
 pub struct KnownHosts {
@@ -1279,6 +1477,7 @@ impl KnownHosts {
 
     /// 文件读不出来或某一行看不懂时返回错误，不当成“没见过”放过去。
     pub fn check(&self, addr: &str, port: u16, key: &PublicKey) -> Result<KeyCheck> {
+        let _guard = known_lock().lock().unwrap_or_else(|e| e.into_inner());
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(KeyCheck::Unknown),
@@ -1307,8 +1506,7 @@ impl KnownHosts {
     }
 
     pub fn remember(&self, addr: &str, port: u16, key: &PublicKey) -> Result<()> {
-        static KNOWN_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = KNOWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = known_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1322,6 +1520,81 @@ impl KnownHosts {
         let key = key.split(' ').take(2).collect::<Vec<_>>().join(" ");
         text.push_str(&format!("{} {key}\n", Self::label(addr, port)));
         write_atomic(&self.path, text.as_bytes())
+    }
+
+    /// 列出全部可识别的已信任服务器指纹（跳过空行或坏行，不影响查看与移除其他主机）。
+    pub fn list(&self) -> Result<Vec<KnownHostEntry>> {
+        let _guard = known_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((host, rest)) = trimmed.split_once(' ') else {
+                continue;
+            };
+            let rest = rest.trim();
+            let Ok(known) = PublicKey::from_openssh(rest) else {
+                continue;
+            };
+            let key_openssh = rest.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            let raw_alg = key_openssh.split_whitespace().next().unwrap_or("");
+            entries.push(KnownHostEntry {
+                host_token: host.to_string(),
+                display_host: format_display_host(host),
+                algorithm: short_key_algorithm(raw_alg),
+                fingerprint: fingerprint(&known),
+                key_openssh,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// 按主机标记与规范化公钥移除指定条目（保留其他无法解析的行不误删）。
+    pub fn remove(&self, host_token: &str, key_openssh: &str) -> Result<bool> {
+        let _guard = known_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let target_key = key_openssh
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut removed = false;
+        let mut kept: Vec<&str> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((host, rest)) = trimmed.split_once(' ') {
+                let norm = rest
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if host == host_token && norm == target_key {
+                    removed = true;
+                    continue;
+                }
+            }
+            kept.push(line);
+        }
+        if !removed {
+            return Ok(false);
+        }
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        write_atomic(&self.path, out.as_bytes())?;
+        Ok(true)
     }
 }
 
@@ -1751,6 +2024,9 @@ mod tests {
             theme: ThemeId::Sand,
             light_theme: ThemeId::Sand,
             dark_theme: ThemeId::Mint,
+            copy_on_select: false,
+            osc52_clipboard: false,
+            click_open_url: true,
             ai: AiConfig {
                 mode: AiMode::Custom,
                 provider: "DeepSeek".into(),
@@ -1785,6 +2061,68 @@ mod tests {
         assert_eq!(fixed.ai.mode, AiMode::Local);
         assert!(!fixed.ai.has_api_key);
         assert!(!fixed.ai.include_context);
+        assert!(old.copy_on_select && old.osc52_clipboard && old.click_open_url);
+        assert!(fixed.copy_on_select && fixed.osc52_clipboard && fixed.click_open_url);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migrate_legacy_dir_preserves_old_and_skips_symlinks_and_rdp() {
+        let root = temp("migrate-legacy");
+        let _ = fs::remove_dir_all(&root);
+        let old_dir = root.join("ssh-tool");
+        let new_dir = root.join("violetterm");
+        fs::create_dir_all(old_dir.join("sync-backups")).unwrap();
+        fs::write(old_dir.join("hosts.json"), br#"{"hosts":[]}"#).unwrap();
+        fs::write(old_dir.join("sync-backups").join("b1.json"), b"backup").unwrap();
+        fs::write(old_dir.join("temp.rdp"), b"must-skip").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(old_dir.join("hosts.json"), old_dir.join("link.json"));
+
+        assert!(migrate_legacy_dir(&old_dir, &new_dir).unwrap());
+        assert_eq!(fs::read(new_dir.join("hosts.json")).unwrap(), br#"{"hosts":[]}"#);
+        assert_eq!(fs::read(new_dir.join("sync-backups").join("b1.json")).unwrap(), b"backup");
+        assert!(!new_dir.join("temp.rdp").exists());
+        assert!(!new_dir.join("link.json").exists());
+        // 旧目录原封不动保留作为兜底备份。
+        assert!(old_dir.join("hosts.json").exists());
+
+        // 若新目录已存在，不再覆盖。
+        fs::write(new_dir.join("hosts.json"), b"new-data").unwrap();
+        assert!(!migrate_legacy_dir(&old_dir, &new_dir).unwrap());
+        assert_eq!(fs::read(new_dir.join("hosts.json")).unwrap(), b"new-data");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_hosts_list_and_remove_handles_ipv6_and_corrupt_lines() {
+        let dir = temp("known-list");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let known = KnownHosts::open(&dir);
+        let key_a = PublicKey::from_openssh(KEY_A).unwrap();
+        let key_b = PublicKey::from_openssh(KEY_B).unwrap();
+        known.remember("bastion.example.com", 22, &key_a).unwrap();
+        known.remember("::1", 2222, &key_b).unwrap();
+        let mut raw = fs::read_to_string(dir.join("known_hosts")).unwrap();
+        raw.push_str("# comment line\nbroken_entry\n");
+        fs::write(dir.join("known_hosts"), raw).unwrap();
+
+        let entries = known.list().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].display_host, "bastion.example.com:22");
+        assert_eq!(entries[0].algorithm, "Ed25519");
+        assert_eq!(entries[1].display_host, "[::1]:2222");
+
+        assert!(known.remove(&entries[0].host_token, &entries[0].key_openssh).unwrap());
+        assert!(!known.remove(&entries[0].host_token, &entries[0].key_openssh).unwrap());
+        let left = known.list().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].display_host, "[::1]:2222");
+        // 未解析的注释行/坏行保留不被静默误删。
+        let after = fs::read_to_string(dir.join("known_hosts")).unwrap();
+        assert!(after.contains("# comment line"));
+        assert!(after.contains("broken_entry"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

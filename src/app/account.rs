@@ -1090,6 +1090,11 @@ impl AppView {
                 .font_size
                 .map_or_else(FontSize::default, FontSize::clamped),
         );
+        crate::term::set_live_prefs(
+            self.settings.copy_on_select,
+            self.settings.osc52_clipboard,
+            self.settings.click_open_url,
+        );
         window.refresh();
         // 清理已不存在的筛选分组
         if let Filter::Group(ref g) = self.filter
@@ -2895,7 +2900,7 @@ impl AppView {
                             .child(
                                 col()
                                     .gap(px(1.))
-                                    .child(text(copy::APP_NAME, 16., p.text).font_weight(FontWeight::BOLD))
+                                    .child(text(copy::app_name(), 16., p.text).font_weight(FontWeight::BOLD))
                                     .child(text(
                                         i18n::tr("个人中心与云同步", "Account & Cloud Sync"),
                                         11.5,

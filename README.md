@@ -1,4 +1,4 @@
-# SSH Tool
+# 紫薇终端（VioletTerm）
 
 > **中文 | [English](README_EN.md)**
 
@@ -78,7 +78,7 @@
 
 - **macOS（Apple Silicon，macOS 14+）**：下载 `.dmg` 打开后拖入「应用程序」。个人开源构建暂未含 Apple 公证，如首次打开提示无法验证，可在「系统设置 → 隐私与安全性」点「仍要打开」，或在终端执行：
   ```bash
-  xattr -cr "/Applications/SSH Tool.app"
+  xattr -cr "/Applications/VioletTerm.app"
   ```
 - **Windows（x64）**：提供免管理员安装版（`-setup.exe`）与解压即用便携版（`-portable.zip`）。如遇 SmartScreen 提示，点击「更多信息 → 仍要运行」即可，或拉取源码自行编译。
 
@@ -99,7 +99,7 @@
 # 1. 运行单元测试
 cargo test
 
-# 2. 编译发布版并打包为 SSH Tool.app
+# 2. 编译发布版并打包为 VioletTerm.app
 cargo build --release
 ./scripts/bundle-mac.sh release
 
@@ -107,7 +107,7 @@ cargo build --release
 ./scripts/package-mac.sh
 ```
 
-生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.2.0-<arch>.dmg`。
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/VioletTerm-1.2.0-<arch>.dmg`。
 
 ### Windows 编译与打包
 
@@ -142,11 +142,11 @@ DB_PATH=./data/sync.db \
 AI_UPSTREAM_URL=https://api.deepseek.com/v1 \
 AI_UPSTREAM_KEY=sk-your-key \
 AI_MODELS=deepseek-chat,deepseek-reasoner \
-./target/release/ssh-tool-server
+./target/release/violetterm-server
 
 # 管理员命令行查看与调整账号云端 AI 额度
-./target/release/ssh-tool-server quota list --db ./data/sync.db
-./target/release/ssh-tool-server quota set ops@example.com 500 --db ./data/sync.db
+./target/release/violetterm-server quota list --db ./data/sync.db
+./target/release/violetterm-server quota set ops@example.com 500 --db ./data/sync.db
 ```
 
 完整环境变量、Caddy HTTPS 反代示例与容器部署请查看 **[server/README.md](server/README.md)** 与 **[server/Dockerfile](server/Dockerfile)**。

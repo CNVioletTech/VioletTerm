@@ -2,7 +2,12 @@
 
 use crate::i18n::{self, Lang};
 
-pub const APP_NAME: &str = "SSH Tool";
+pub const APP_NAME_ZH: &str = "紫薇终端";
+pub const APP_NAME_EN: &str = "VioletTerm";
+
+pub fn app_name() -> &'static str {
+    i18n::tr(APP_NAME_ZH, APP_NAME_EN)
+}
 
 pub struct Copy {
     pub banner_title: &'static str,
@@ -17,7 +22,6 @@ pub struct Copy {
     pub quick_forward: &'static str,
     pub quick_settings: &'static str,
     pub group_add: &'static str,
-    pub coming: &'static str,
     pub key_new_title: &'static str,
     pub key_new_body: &'static str,
     pub key_changed_title: &'static str,
@@ -130,9 +134,8 @@ static ZH: Copy = Copy {
     quick_new: "添加一台服务器",
     quick_files: "上传和下载文件",
     quick_forward: "本地、远程和动态转发",
-    quick_settings: "调整终端、主题和语言",
+    quick_settings: "主题、指纹与更新",
     group_add: "给服务器分个类",
-    coming: "还在开发中",
     key_new_title: "第一次连接，核对服务器指纹",
     key_new_body: "指纹用来确认连对了服务器，防止被冒充。请和管理员给的或服务器本身的指纹比对，一致再继续。",
     key_changed_title: "服务器指纹变了，已拦下连接",
@@ -251,9 +254,8 @@ static EN: Copy = Copy {
     quick_new: "Add a server",
     quick_files: "Upload & download",
     quick_forward: "SSH port tunnels",
-    quick_settings: "Theme & terminal",
+    quick_settings: "Theme, keys & updates",
     group_add: "Organize your servers",
-    coming: "Coming soon",
     key_new_title: "First connection — verify host fingerprint",
     key_new_body: "Fingerprints confirm you're reaching the real server and prevent spoofing. Compare with the administrator's fingerprint before continuing.",
     key_changed_title: "Host fingerprint changed — connection blocked",
@@ -272,7 +274,7 @@ static EN: Copy = Copy {
     keychain_failed: "Signed in, but failed to save password to the OS keychain.",
     keychain_save_failed: "Settings saved, but password could not be stored in the OS keychain.",
     test_passed: "Connection succeeded",
-    delete_host: "Removes this host from SSH Tool only. The remote server is unaffected.",
+    delete_host: "Removes this host from VioletTerm only. The remote server is unaffected.",
     delete_group: "Hosts in this group will move to \"Default\" and will not be deleted.",
     not_found: "No matches",
     delete_remote: "Remote servers have no trash — deleted files cannot be recovered. Folders are deleted recursively.",

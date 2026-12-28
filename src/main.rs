@@ -24,6 +24,7 @@ mod theme;
 mod transfer;
 mod trash;
 mod ui;
+mod update;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
@@ -38,6 +39,11 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_component::init(cx);
             let initial_settings = store::Settings::open(&store::data_dir());
+            term::set_live_prefs(
+                initial_settings.copy_on_select,
+                initial_settings.osc52_clipboard,
+                initial_settings.click_open_url,
+            );
             let initial_lang = initial_settings.language.resolve(i18n::detect_system());
             i18n::apply_language(initial_lang, cx);
             ui::apply_theme(theme::ThemeId::Cloud, cx);
@@ -134,7 +140,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(620.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(copy::APP_NAME.into()),
+                    title: Some(copy::app_name().into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(10.), px(10.))),
                 }),

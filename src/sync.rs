@@ -296,7 +296,7 @@ fn http_client() -> Result<&'static Client, SyncError> {
                 .redirect(Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
-                .user_agent(concat!("ssh-tool/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("VioletTerm/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .map_err(|err| err.to_string())
         })
@@ -406,8 +406,8 @@ pub async fn health(base_url: &str) -> Result<(HealthInfo, Duration), SyncError>
     let info: HealthInfo = serde_json::from_slice(&body).map_err(|_| {
         SyncError::Message(
             i18n::tr(
-                "这个地址返回的不是 SSH Tool 同步服务",
-                "This URL is not an SSH Tool sync server",
+                "这个地址返回的不是紫薇终端同步服务",
+                "This URL is not a VioletTerm sync server",
             )
             .into(),
         )

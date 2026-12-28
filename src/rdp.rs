@@ -387,16 +387,18 @@ pub fn cleanup_all_temp_files() {
     }
 }
 
-/// 临时 `.rdp` 目录：Windows 走 `%LOCALAPPDATA%`（绝不进漫游目录），测试时遵循 `SSH_TOOL_DATA_DIR`。
+/// 临时 `.rdp` 目录：Windows 走 `%LOCALAPPDATA%`（绝不进漫游目录），测试时遵循 `VIOLETTERM_DATA_DIR` / `SSH_TOOL_DATA_DIR`。
 fn launch_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("SSH_TOOL_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("VIOLETTERM_DATA_DIR")
+        .or_else(|| std::env::var_os("SSH_TOOL_DATA_DIR"))
+    {
         return PathBuf::from(dir).join("rdp-launch");
     }
     #[cfg(windows)]
     {
         dirs::data_local_dir()
             .unwrap_or_else(data_dir)
-            .join("ssh-tool")
+            .join("violetterm")
             .join("rdp-launch")
     }
     #[cfg(not(windows))]

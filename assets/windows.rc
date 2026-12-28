@@ -10,11 +10,11 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "FileDescription", "SSH Tool"
+            VALUE "FileDescription", "VioletTerm"
             VALUE "FileVersion", "1.2.0"
-            VALUE "InternalName", "ssh-tool"
-            VALUE "OriginalFilename", "ssh-tool.exe"
-            VALUE "ProductName", "SSH Tool"
+            VALUE "InternalName", "violetterm"
+            VALUE "OriginalFilename", "violetterm.exe"
+            VALUE "ProductName", "VioletTerm"
             VALUE "ProductVersion", "1.2.0"
         END
     END

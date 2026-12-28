@@ -6426,42 +6426,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ssh-tool"
-version = "1.2.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "apple-native-keyring-store",
- "argon2",
- "base64 0.22.1",
- "dirs",
- "futures",
- "gpui",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "jiff 1.1.1",
- "keyring-core",
- "libc",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "reqwest",
- "ring",
- "russh",
- "russh-sftp",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "unicode-width",
- "windows-native-keyring-store",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7249,6 +7213,42 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "violetterm"
+version = "1.2.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "apple-native-keyring-store",
+ "argon2",
+ "base64 0.22.1",
+ "dirs",
+ "futures",
+ "gpui",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "jiff 1.1.1",
+ "keyring-core",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "reqwest",
+ "ring",
+ "russh",
+ "russh-sftp",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "unicode-width",
+ "windows-native-keyring-store",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "vswhom"
