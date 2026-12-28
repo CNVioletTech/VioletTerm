@@ -20,6 +20,10 @@
 | :---: | :---: |
 | ![个人中心与云同步](docs/screenshots/account-sync.png) | ![Windows 云端 AI 额度](docs/screenshots/windows.png) |
 
+| 免 Agent 服务器实时监控（CPU / 内存 / 网络 / 磁盘） |
+| :---: |
+| ![服务器实时监控](docs/screenshots/monitor.png) |
+
 ---
 
 ## 核心功能
