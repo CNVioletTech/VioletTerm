@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -29,6 +29,11 @@ jobs:
       - name: Resolve and validate release version
         id: info
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           desktop_ver=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
@@ -37,15 +42,20 @@ jobs:
             echo "Version mismatch: Cargo.toml=$desktop_ver server/Cargo.toml=$server_ver" >&2
             exit 1
           fi
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            tag="${{ inputs.tag }}"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            tag="${{ github.ref_name }}"
+          rc_ver=$(sed -n 's/.*VALUE "FileVersion", "\([^"]*\)".*/\1/p' assets/windows.rc | head -1)
+          if [ "$rc_ver" != "$desktop_ver" ]; then
+            echo "Version mismatch: Cargo.toml=$desktop_ver assets/windows.rc=$rc_ver" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
           else
             tag="v${desktop_ver}"
           fi
-          if [[ "$tag" == v* ]] && [ "${tag#v}" != "$desktop_ver" ]; then
-            echo "Tag $tag does not match Cargo.toml version $desktop_ver" >&2
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "${tag#v}" != "$desktop_ver" ]; then
+            echo "Tag '$tag' must match ^vX.Y.Z$ and Cargo.toml version '$desktop_ver'" >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -226,6 +236,8 @@ jobs:
     name: Publish GitHub Release
     needs: [meta, build-macos, build-windows, build-server]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -243,15 +255,16 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${{ needs.meta.outputs.tag }}"
-          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber --repo "${{ github.repository }}"
+          if gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$REPO"
           else
-            gh release create "$tag" dist/* \
-              --repo "${{ github.repository }}" \
-              --title "VioletTerm ${tag}" \
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$REPO" \
+              --title "VioletTerm ${RELEASE_TAG}" \
               --generate-notes \
               --latest
           fi

@@ -15,7 +15,7 @@ dmg="$out/VioletTerm-${version}-${arch}.dmg"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$repo"
-cargo build --release --offline
+cargo build --release --offline --locked
 "$repo/scripts/bundle-mac.sh" release
 
 app="$target/release/VioletTerm.app"

@@ -30,14 +30,16 @@ pub fn data_dir() -> PathBuf {
     let old_dir = base.join("ssh-tool");
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     MIGRATED.get_or_init(|| {
-        let _ = migrate_legacy_dir(&old_dir, &new_dir);
+        if let Err(err) = migrate_legacy_dir(&old_dir, &new_dir) {
+            eprintln!("legacy data migration warning: {err:#}");
+        }
     });
     new_dir
 }
 
 /// 将旧版 `ssh-tool` 数据目录无损复制到新版 `violetterm` 目录（原子就位，保留旧目录不删除，跳过符号链接与临时 `.rdp`）。
 pub fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) -> Result<bool> {
-    if new_dir.exists() {
+    if fs::symlink_metadata(new_dir).is_ok() {
         return Ok(false);
     }
     let Ok(meta) = fs::symlink_metadata(old_dir) else {
@@ -113,37 +115,53 @@ fn copy_legacy_tree(
     if depth > MAX_DEPTH || *copied_files >= MAX_FILES {
         return Ok(());
     }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
     for entry in fs::read_dir(src)? {
-        if *copied_files >= MAX_FILES {
-            break;
-        }
         let entry = entry?;
         let name = entry.file_name();
         let src_path = entry.path();
-        let dst_path = dst.join(&name);
         let meta = fs::symlink_metadata(&src_path)?;
         let ft = meta.file_type();
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            create_private_dir(&dst_path)?;
-            copy_legacy_tree(&src_path, &dst_path, depth + 1, copied_files)?;
+            dirs.push((name, src_path));
         } else if ft.is_file() {
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            if src_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
-            {
-                continue;
-            }
-            let bytes = fs::read(&src_path)?;
-            write_private_file(&dst_path, &bytes)?;
-            *copied_files += 1;
+            files.push((name, src_path, meta.len()));
         }
+    }
+    // 优先排序并先复制当前层的核心配置文件（如 hosts.json / settings.json / known_hosts），再递归子目录。
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, src_path, len) in files {
+        if *copied_files >= MAX_FILES {
+            eprintln!("legacy data migration hit {MAX_FILES}-file cap at {}", src.display());
+            return Ok(());
+        }
+        if len > MAX_FILE_BYTES {
+            continue;
+        }
+        if src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rdp"))
+        {
+            continue;
+        }
+        let bytes = fs::read(&src_path)?;
+        write_private_file(&dst.join(&name), &bytes)?;
+        *copied_files += 1;
+    }
+    for (name, src_path) in dirs {
+        if *copied_files >= MAX_FILES {
+            eprintln!("legacy data migration hit {MAX_FILES}-file cap at {}", src.display());
+            return Ok(());
+        }
+        let dst_path = dst.join(&name);
+        create_private_dir(&dst_path)?;
+        copy_legacy_tree(&src_path, &dst_path, depth + 1, copied_files)?;
     }
     Ok(())
 }

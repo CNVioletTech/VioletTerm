@@ -17,7 +17,7 @@ if (-not $verMatch.Success) { throw '读不到 Cargo.toml 里的版本号' }
 $version = $verMatch.Groups[1].Value
 
 if (-not $SkipBuild) {
-    & "$PSScriptRoot\build.ps1" -Cargo 'build --release --offline' -Root $Root
+    & "$PSScriptRoot\build.ps1" -Cargo 'build --release --offline --locked' -Root $Root
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

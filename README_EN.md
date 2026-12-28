@@ -32,17 +32,17 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 ### Multi-Protocol Connections & Host Management
 - **5 Remote Protocols + Local Terminal**:
-  - **SSH**: Password, Ed25519 / ECDSA / RSA private keys, and passphrase-protected keys.
+  - **SSH**: Password, Ed25519 / ECDSA / RSA private keys, passphrase-protected keys, local **SSH Agent** (`SSH_AUTH_SOCK` on macOS/Unix; `openssh-ssh-agent` named pipe & Pageant on Windows) with opt-in isolated `ForwardAgent`, multi-round **2FA / `keyboard-interactive`** prompt modal + optional OS-keychain **TOTP** (RFC 6238) autofill, visual multi-hop **`ProxyJump` chains** (cycle/depth checks + per-hop host-key verification), and scrollback-preserving **in-place reconnect** (`Enter` or exponential backoff) with configurable keepalive.
   - **Standalone SFTP**: Jump straight into the dual-pane file manager for storage-only nodes.
   - **Telnet**: Full RFC 854 / 1073 / 1091 / 1143 negotiation for routers, switches, and network gear.
   - **Serial / Console**: Native macOS `termios` and Windows Overlapped COM support with configurable baud rate, data bits, parity, stop bits, and flow control.
   - **RDP Remote Desktop**: X.224 reachability probe plus native client launch (Microsoft Windows App on macOS; `mstsc.exe` with Win32 DPAPI credential encryption on Windows).
   - **Local Terminal**: Built-in macOS PTY and Windows ConPTY tabs.
-- **Host Management, Migration & Backup**: Nested host groups, inline rename/delete, instant search, recent connections, and pre-connect reachability checks; one-click migration from **OpenSSH (safe `Include` & `ProxyJump` expansion), FinalShell, Xshell (`.xsh`), MobaXterm (`.mxtsessions`), and standard CSV** with deduplication and OS keychain storage for imported secrets; plus local end-to-end encrypted backup and restore (`.vtbak`).
+- **Host Management, Migration & Backup**: Nested host groups, inline rename/delete, instant search, recent connections, and pre-connect reachability checks; one-click migration from **OpenSSH (safe `Include` & `ProxyJump` expansion), FinalShell, Xshell (`.xsh`), MobaXterm (`.mxtsessions`), and standard CSV** with deduplication and OS keychain storage for imported secrets; plus local end-to-end encrypted backup and restore (`.vtbak`). Upgrading from legacy `ssh-tool` automatically migrates data directories and keychain entries without deleting the old folder.
 - **Proxy Support**: Built-in **SOCKS5** and **HTTP CONNECT** proxy tunneling for SSH, SFTP, and Telnet connections.
 
 ### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring
-- **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, and live font scaling.
+- **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, live font scaling, copy-on-select, right-click context menu (Copy / Paste / Select All / Find / Clear), write-only **OSC 52** remote clipboard (1 MB cap, toggleable), and `⌘`/`Ctrl`+click URL opening (`http://`/`https://`).
 - **Safe Quick Commands**: Store frequent ops snippets—clicking **only inserts into the prompt and never auto-executes**, with automatic protection when fullscreen TUI apps (`vim`, `top`, etc.) are active.
 - **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
 - **Dual-Pane SFTP File Manager**: Side-by-side local/remote browsing, sorting, multi-select, mkdir/rename/delete, recursive directory upload/download, live throughput, and conflict resolution. Prompts before closing active transfers and automatically cleans up remote `.part` temporary files on cancel or disconnect.
@@ -63,17 +63,18 @@ A cross-platform, open-source desktop terminal and server manager built natively
 - **Zero-Knowledge Encryption**: Sync payloads are encrypted locally with your Sync Master Passphrase via **Argon2id + AES-256-GCM** before upload; the server stores only ciphertext and can never recover your passphrase.
 - **Conflict Resolution & Backups**: Three-way smart merge, keep local, or use remote—with automatic `0600` local snapshots in `sync-backups/` before overwriting. Credential vault sync is opt-in and off by default.
 
-### Themes, Localization & Native Polish
+### Themes, Localization, Host Keys & Updates
 - Four built-in themes (**Cloud White**, **Warm Sand**, **Deep Sea**, **Mint Night**) with system light/dark auto-switching and top-bar quick toggle.
 - Built-in **English** and **Simplified Chinese** localization (follows your OS language by default) with live preview and instant switching in **Preferences**—no restart required. Includes bilingual offline AI playbooks, `Accept-Language` server responses, and a bilingual Windows installer.
+- **Fingerprint Manager & Safe Update Checker**: Manage saved `known_hosts` keys directly in Preferences (search & remove reinstalled host keys) and check GitHub Releases via a hardened, redirect-disabled HTTP client (64 KiB cap + strict URL whitelist).
 
 ---
 
 ## Security Design
 
-- **OS Keychain Isolation**: Host passwords, key passphrases, proxy passwords, AI API keys, and sync tokens live in macOS Keychain or Windows Credential Manager—never written in plaintext to JSON config files.
-- **MITM Protection**: First connections require explicit server host-key fingerprint verification stored in an isolated `known_hosts`; changed fingerprints immediately abort before credentials are sent.
-- **Hardened HTTP Clients**: AI and cloud sync clients disable HTTP redirects (`Policy::none()`) and enforce strict timeouts and response size caps.
+- **OS Keychain Isolation**: Host passwords, key passphrases, TOTP secrets, proxy passwords, AI API keys, and sync tokens live in macOS Keychain or Windows Credential Manager—never written in plaintext to JSON config files.
+- **MITM Protection**: First connections require explicit server host-key fingerprint verification stored in an isolated `known_hosts` (verified independently for every jump hop); changed fingerprints immediately abort before credentials are sent.
+- **Hardened HTTP Clients**: AI, cloud sync, and update-checker HTTP clients disable HTTP redirects (`Policy::none()`) and enforce strict timeouts, URL whitelists, and response size caps.
 - **Memory Zeroization**: Derived E2EE keys, sync tokens, and secret payloads use `zeroize` to wipe memory on lock or exit.
 
 ---
@@ -160,10 +161,16 @@ See **[server/README.md](server/README.md)** and **[server/Dockerfile](server/Do
 ## Repository Structure
 
 ```text
-ssh-tool/
+violetterm/
 ├── src/                # Desktop client source (Rust + GPUI)
-│   ├── app/            # Main UI, tabs, multi-exec broadcast, SFTP, monitor, forwarding, AI & account views
-│   ├── ssh.rs          # SSH sessions, keys & host-key fingerprint verification
+│   ├── app/            # Main UI, tabs, multi-exec broadcast, import/backup, SFTP, monitor, forwarding, AI & account views
+│   ├── ssh.rs          # SSH sessions, multi-hop ProxyJump, SSH Agent/ForwardAgent, 2FA & host-key verification
+│   ├── agent.rs        # Cross-platform local SSH Agent client (Unix socket / Windows named pipe & Pageant)
+│   ├── totp.rs         # Pure-Rust RFC 6238 TOTP generator (ring::hmac, OS keychain only)
+│   ├── ssh_config.rs   # OpenSSH config parser with safe Include & ProxyJump expansion
+│   ├── migrate.rs      # Multi-app migration (OpenSSH / FinalShell / Xshell / MobaXterm / CSV)
+│   ├── backup.rs       # Local E2EE backup & restore (.vtbak, Argon2id + AES-256-GCM)
+│   ├── update.rs       # Hardened GitHub Releases update checker (no redirects, URL whitelist)
 │   ├── files.rs        # Dual-pane local & SFTP remote file browser
 │   ├── transfer.rs     # Batch & recursive directory transfer engine
 │   ├── monitor.rs      # Agentless Linux system metrics collector & parser
@@ -176,9 +183,9 @@ ssh-tool/
 │   ├── ai.rs           # Local ops guide, OpenAI SSE & Cloud AI quota stream parser
 │   ├── sync_crypto.rs  # Argon2id + AES-256-GCM E2EE & three-way smart merge
 │   ├── sync.rs         # Cloud sync & Cloud AI HTTP client
-│   ├── secret.rs       # Cross-platform OS keychain wrapper (serialized FIFO queue)
+│   ├── secret.rs       # Cross-platform OS keychain wrapper (FIFO queue + legacy migration)
 │   ├── i18n.rs         # OS locale detection & live English / Simplified Chinese switching
-│   └── store.rs        # Host, group, snippet & settings persistence
+│   └── store.rs        # Host, group, snippet & settings persistence + legacy dir migration
 ├── server/             # Standalone self-hosted E2EE sync & AI relay server (Rust + SQLite)
 ├── assets/             # App icons (.icns / .ico), SVG icons & Windows resources
 ├── scripts/            # macOS & Windows build, packaging & automated verification scripts

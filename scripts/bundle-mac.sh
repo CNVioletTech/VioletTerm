@@ -52,5 +52,9 @@ fi
 if [ -z "$sign" ]; then
   sign="-"
 fi
-codesign --force --sign "$sign" "$app"
+if [ "$sign" != "-" ] && security find-identity -v -p codesigning 2>/dev/null | grep -F "\"Developer ID Application:" | grep -F -q -- "$sign"; then
+  codesign --force --options runtime --timestamp --sign "$sign" "$app"
+else
+  codesign --force --sign "$sign" "$app"
+fi
 echo "$app (signed: $sign)"

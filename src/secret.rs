@@ -25,7 +25,9 @@ where
             .name("keychain-fifo".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    job();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                        eprintln!("keychain-fifo job panicked and was isolated");
+                    }
                 }
             });
         Mutex::new(tx)
