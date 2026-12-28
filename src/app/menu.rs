@@ -709,17 +709,24 @@ impl AppView {
                 for rule_id in doomed_host_forwards {
                     self.forwards.remove(&rule_id);
                 }
-                // 主机没了，正在连的那次就算成功也不再存密码。
+                // 主机没了，正在连的那次就算成功也不再存密码（含把它作为跳板机的会话）。
+                let doomed_slot = Slot::of(&host);
                 for session in self.sessions.iter_mut() {
+                    if host.auth != crate::store::Auth::Agent {
+                        session.keep_all.retain(|(slot, _)| *slot != doomed_slot);
+                    }
                     if let SessionKind::Ssh(h) = &mut session.kind
                         && h.id == host.id
                     {
                         h.remember = false;
-                        session.keep = None;
+                        session.keep_all.clear();
                     }
                 }
-                if host.remember {
+                if host.remember && host.auth != crate::store::Auth::Agent {
                     self.forget(Slot::of(&host), window, cx);
+                }
+                if host.ssh_opts().has_totp {
+                    self.forget_totp(Slot::of_totp(&host), window, cx);
                 }
             }
             (Ok(()), Doomed::Group(name)) => {

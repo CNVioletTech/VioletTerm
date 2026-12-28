@@ -122,19 +122,27 @@ pub fn url_host_label(raw: &str) -> Option<String> {
 /// 严禁响应 `ClipboardLoad`，绝不允许远端偷读用户本机剪贴板。
 #[derive(Clone)]
 pub struct Listener {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: Arc<Mutex<mpsc::UnboundedSender<Command>>>,
     osc52: Arc<Mutex<Option<String>>>,
-    ui: ui_mpsc::UnboundedSender<UiEvent>,
+    ui: Arc<Mutex<ui_mpsc::UnboundedSender<UiEvent>>>,
 }
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
         match event {
             TermEvent::PtyWrite(text) => {
-                let _ = self.commands.send(Command::Input(text.into_bytes()));
+                let _ = self
+                    .commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(Command::Input(text.into_bytes()));
             }
             TermEvent::ColorRequest(index, format) => {
-                let _ = self.commands.send(Command::Input(format(palette(index)).into_bytes()));
+                let _ = self
+                    .commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(Command::Input(format(palette(index)).into_bytes()));
             }
             TermEvent::ClipboardStore(_, text) => {
                 if osc52_enabled() && !text.is_empty() && text.len() <= MAX_OSC52_BYTES {
@@ -145,7 +153,11 @@ impl EventListener for Listener {
                         .replace(text)
                         .is_none();
                     if was_empty {
-                        let _ = self.ui.unbounded_send(UiEvent::Wakeup);
+                        let _ = self
+                            .ui
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .unbounded_send(UiEvent::Wakeup);
                     }
                 }
             }
@@ -161,7 +173,8 @@ pub struct Shared {
     /// 内容每变一次加一，查找结果靠它判断过没过时。
     revision: AtomicUsize,
     osc52: Arc<Mutex<Option<String>>>,
-    ui: ui_mpsc::UnboundedSender<UiEvent>,
+    commands: Arc<Mutex<mpsc::UnboundedSender<Command>>>,
+    ui: Arc<Mutex<ui_mpsc::UnboundedSender<UiEvent>>>,
 }
 
 impl Shared {
@@ -175,8 +188,10 @@ impl Shared {
             ..Default::default()
         };
         let osc52 = Arc::new(Mutex::new(None));
+        let commands = Arc::new(Mutex::new(commands));
+        let ui = Arc::new(Mutex::new(ui));
         let listener = Listener {
-            commands,
+            commands: commands.clone(),
             osc52: osc52.clone(),
             ui: ui.clone(),
         };
@@ -186,8 +201,34 @@ impl Shared {
             dirty: AtomicBool::new(false),
             revision: AtomicUsize::new(0),
             osc52,
+            commands,
             ui,
         }
+    }
+
+    /// 原地重连时重新绑定底层输入/事件通道，保留终端滚屏历史不丢失。
+    pub fn rebind(
+        &self,
+        commands: mpsc::UnboundedSender<Command>,
+        ui: ui_mpsc::UnboundedSender<UiEvent>,
+    ) {
+        *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = commands;
+        *self.ui.lock().unwrap_or_else(|e| e.into_inner()) = ui;
+        self.dirty.store(false, Ordering::Release);
+    }
+
+    /// 原地重连时先软复位远端遗留模式（备用屏/鼠标追踪/括号粘贴），再追加一行淡色分隔提示。
+    pub fn append_notice_line(&self, text: &str) {
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let reset = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1l\x1b[0m";
+        let safe: String = text.chars().filter(|c| !c.is_control()).collect();
+        let line = format!("\r\n\x1b[2m─── {safe} ───\x1b[0m\r\n");
+        let mut term = self.term.lock();
+        parser.advance(&mut *term, reset);
+        parser.advance(&mut *term, line.as_bytes());
+        drop(term);
+        self.wake();
     }
 
     pub fn take_osc52(&self) -> Option<String> {
@@ -215,7 +256,11 @@ impl Shared {
     pub fn wake(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
         if !self.dirty.swap(true, Ordering::AcqRel) {
-            let _ = self.ui.unbounded_send(UiEvent::Wakeup);
+            let _ = self
+                .ui
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unbounded_send(UiEvent::Wakeup);
         }
     }
 
@@ -735,7 +780,7 @@ mod tests {
         let (ui_tx, mut ui_rx) = ui_mpsc::unbounded();
         let shared = Shared::new(TermSize { cols: 40, rows: 10 }, cmd_tx.clone(), ui_tx);
         let listener = Listener {
-            commands: cmd_tx,
+            commands: Arc::new(Mutex::new(cmd_tx)),
             osc52: shared.osc52.clone(),
             ui: shared.ui.clone(),
         };

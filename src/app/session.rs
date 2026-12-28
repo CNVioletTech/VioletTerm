@@ -124,29 +124,50 @@ impl AppView {
                 },
             )));
 
-        let (state, tone, back) = match &session.status {
-            Status::Connected => (
-                if local { i18n::tr("运行中", "Running") } else { i18n::tr("已连接", "Connected") },
-                p.ok_text,
-                p.ok_soft,
-            ),
-            Status::Connecting => (
-                if local { i18n::tr("正在打开", "Starting") } else { i18n::tr("正在连接", "Connecting") },
+        let (state, tone, back) = if session
+            .reconnect
+            .as_ref()
+            .is_some_and(|rc| !rc.paused && rc.remaining_secs > 0)
+        {
+            (
+                i18n::tr("等待重连", "Reconnecting"),
                 p.warn_text,
                 p.warn_soft,
-            ),
-            Status::Closed => (
-                if local { i18n::tr("已结束", "Exited") } else { i18n::tr("已断开", "Disconnected") },
-                p.text_3,
-                p.badge,
-            ),
-            Status::Failed(_) => (
-                if local { i18n::tr("打不开", "Failed") } else { i18n::tr("没连上", "Failed") },
-                p.danger_text,
-                p.danger_soft,
-            ),
+            )
+        } else {
+            match &session.status {
+                Status::Connected => (
+                    if local { i18n::tr("运行中", "Running") } else { i18n::tr("已连接", "Connected") },
+                    p.ok_text,
+                    p.ok_soft,
+                ),
+                Status::Connecting => (
+                    if local { i18n::tr("正在打开", "Starting") } else { i18n::tr("正在连接", "Connecting") },
+                    p.warn_text,
+                    p.warn_soft,
+                ),
+                Status::Closed => (
+                    if local { i18n::tr("已结束", "Exited") } else { i18n::tr("已断开", "Disconnected") },
+                    p.text_3,
+                    p.badge,
+                ),
+                Status::Failed(_) => (
+                    if local { i18n::tr("打不开", "Failed") } else { i18n::tr("没连上", "Failed") },
+                    p.danger_text,
+                    p.danger_soft,
+                ),
+            }
         };
-        let subtitle = session.subtitle();
+        let jump_suffix = session
+            .host()
+            .and_then(|h| self.hosts.get(h.id).unwrap_or(h).ssh_opts().jump_id)
+            .and_then(|jid| self.hosts.get(jid))
+            .map(|jh| match i18n::live() {
+                Lang::ZhCn => format!(" · 经 {}", jh.name),
+                Lang::En => format!(" · via {}", jh.name),
+            })
+            .unwrap_or_default();
+        let subtitle = format!("{}{jump_suffix}", session.subtitle());
         let size = view.read(cx).size();
         let small = |content: String| text(content, 11.5, p.text_3);
         let status = row()
@@ -239,11 +260,23 @@ impl AppView {
             .child(main_col)
             .when(session.ai.open, |this| this.child(self.ai_drawer(session, window, cx)))
             .children(session.pending_key.as_ref().and_then(|pending| {
-                let host = session.host()?;
-                let server = format!("{}:{}", host.addr, host.port);
+                let server = if !pending.server.is_empty() {
+                    pending.server.clone()
+                } else {
+                    let host = session.host()?;
+                    format!("{}:{}", host.addr, host.port)
+                };
                 Some(self.key_dialog(server, pending, cx, move |this, trust, cx| {
                     this.answer_key(id, trust, cx)
                 }))
+            }))
+            .children(session.pending_auth.as_ref().map(|auth| {
+                self.auth_dialog(
+                    auth,
+                    cx,
+                    move |this, window, cx| this.submit_session_auth(id, window, cx),
+                    move |this, window, cx| this.cancel_session_auth(id, window, cx),
+                )
             }))
     }
 
@@ -320,59 +353,125 @@ impl AppView {
         let c = copy::get();
         let id = session.id;
         let local = session.is_local();
-        let retry = button(
-            "retry",
-            if local {
-                i18n::tr("重新打开", "Reopen")
-            } else {
-                i18n::tr("重新连接", "Reconnect")
-            },
-        )
-            .icon("terminal")
+        let retry_label = if session.ever_connected && !local {
+            i18n::tr("立即重连", "Reconnect Now")
+        } else if local {
+            i18n::tr("重新打开", "Reopen")
+        } else {
+            i18n::tr("重新连接", "Reconnect")
+        };
+        let retry = button("retry", retry_label)
+            .icon("rotate-ccw")
             .primary()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.retry(id, window, cx)
             }))
             .build(p);
-        let bottom = |content: String, retry: gpui::Stateful<gpui::Div>| {
+        let bottom = |content: String, warn_style: bool, show_stop: bool, retry_btn: gpui::Stateful<gpui::Div>| {
+            let stop_btn = show_stop.then(|| {
+                button("stop-reconnect", i18n::tr("停止重试", "Stop Retry"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_auto_reconnect(id, cx)
+                    }))
+                    .build(p)
+            });
             row()
                 .absolute()
                 .left(px(14.))
                 .right(px(14.))
                 .bottom(px(10.))
-                .p(px(12.))
+                .px(px(14.))
+                .py(px(10.))
                 .gap(px(10.))
                 .rounded(px(10.))
-                .bg(rgb(p.pop))
+                .bg(rgb(if warn_style { p.warn_soft } else { p.pop }))
                 .border_1()
-                .border_color(rgb(p.pop_line))
+                .border_color(rgb(if warn_style { p.warn } else { p.pop_line }))
                 .shadow(shadow(p.shadow_menu, 3., 14.))
-                .child(icon(if local { "square-terminal" } else { "cable" }, 17., p.text_2))
-                .child(text(content, 13., p.text).flex_1())
-                .child(retry)
+                .child(icon(
+                    if warn_style {
+                        "triangle-alert"
+                    } else if local {
+                        "square-terminal"
+                    } else {
+                        "unplug"
+                    },
+                    16.,
+                    if warn_style { p.warn_text } else { p.text_2 },
+                ))
+                .child(
+                    text(content, 12.5, if warn_style { p.warn_text } else { p.text })
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(retry_btn)
+                .children(stop_btn)
                 .into_any_element()
         };
+        let in_terminal = session.tab == Tab::Terminal;
+        let rc_counting = session
+            .reconnect
+            .as_ref()
+            .filter(|rc| !rc.paused && rc.remaining_secs > 0)
+            .map(|rc| rc.remaining_secs);
         let (title, detail, retry) = match &session.status {
             Status::Connected => return None,
             Status::Closed => {
-                return Some(bottom(
-                    if local {
-                        c.local_ended
-                    } else {
-                        i18n::tr("会话已经结束。", "Session ended.")
-                    }
-                    .into(),
-                    retry,
-                ));
+                let msg = if local {
+                    c.local_ended.into()
+                } else {
+                    i18n::tr(
+                        "会话已结束（屏幕与历史输出已保留）· 按 Enter 立即原地重连",
+                        "Session ended (scrollback preserved) · Press Enter to reconnect in place",
+                    )
+                    .into()
+                };
+                return Some(bottom(msg, false, false, retry));
             }
             Status::Failed(Failure::Lost(why)) => {
-                return Some(bottom(
-                    match i18n::live() {
-                        Lang::ZhCn => format!("连接断开了：{why}"),
-                        Lang::En => format!("Connection lost: {why}"),
-                    },
-                    retry,
-                ));
+                let msg = match (i18n::live(), rc_counting) {
+                    (Lang::ZhCn, Some(secs)) => format!(
+                        "网络连接已中断（屏幕与历史输出已保留）· 按 Enter 立即原地重连，或等待自动重试 ({secs}s)"
+                    ),
+                    (Lang::En, Some(secs)) => format!(
+                        "Connection lost (scrollback preserved) · Press Enter to reconnect, or retrying in {secs}s"
+                    ),
+                    (Lang::ZhCn, None) => format!(
+                        "连接断开了（{why}）· 屏幕与历史输出已保留，按 Enter 立即原地重连"
+                    ),
+                    (Lang::En, None) => format!(
+                        "Connection lost ({why}) · Scrollback preserved, press Enter to reconnect"
+                    ),
+                };
+                return Some(bottom(msg, true, rc_counting.is_some(), retry));
+            }
+            Status::Connecting if session.ever_connected && !local && in_terminal => {
+                return Some(
+                    row()
+                        .absolute()
+                        .left(px(14.))
+                        .right(px(14.))
+                        .bottom(px(10.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .gap(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgb(p.pop))
+                        .border_1()
+                        .border_color(rgb(p.pop_line))
+                        .shadow(shadow(p.shadow_menu, 3., 14.))
+                        .child(icon("rotate-ccw", 15., p.primary))
+                        .child(
+                            text(
+                                i18n::tr("正在原地重新连接…（历史输出已保留）", "Reconnecting in place… (scrollback preserved)"),
+                                12.5,
+                                p.text,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .into_any_element(),
+                );
             }
             Status::Connecting => (
                 if local {
@@ -385,8 +484,20 @@ impl AppView {
             ),
             Status::Failed(why) => {
                 let (title, detail) = connect::explain(why);
+                let changed = matches!(why, Failure::KeyChanged { .. })
+                    || matches!(why, Failure::Jump { cause, .. } if matches!(cause.as_ref(), Failure::KeyChanged { .. }));
+                if session.ever_connected && !local && in_terminal && !changed {
+                    return Some(bottom(
+                        match i18n::live() {
+                            Lang::ZhCn => format!("{title}：{detail}"),
+                            Lang::En => format!("{title}: {detail}"),
+                        },
+                        true,
+                        false,
+                        retry,
+                    ));
+                }
                 // 指纹变了：故意不给“仍然连接”的按钮。
-                let changed = matches!(why, Failure::KeyChanged { .. });
                 (title, detail, (!changed).then_some(retry))
             }
         };

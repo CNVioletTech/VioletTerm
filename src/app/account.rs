@@ -968,8 +968,11 @@ impl AppView {
         let mut refs = Vec::new();
         if self.settings.sync.sync_secrets {
             for h in &hosts {
-                if h.remember {
+                if h.remember && h.auth != crate::store::Auth::Agent {
                     refs.push(SecretRef::from_host(h));
+                }
+                if matches!(h.protocol, Protocol::Ssh | Protocol::Sftp) && h.ssh_opts().has_totp {
+                    refs.push(SecretRef::from_totp(h));
                 }
             }
             for p in &proxies {
@@ -1060,6 +1063,7 @@ impl AppView {
                     sh.id = m.id;
                     sh.name = m.name.clone();
                     sh.proxy_id = m.proxy_id;
+                    sh.ssh = m.ssh.clone();
                 } else {
                     sh.id = 0;
                 }
@@ -1110,9 +1114,13 @@ impl AppView {
             let mut allowed: HashSet<SecretRef> = HashSet::new();
             for h in self.hosts.hosts() {
                 if h.remember
+                    && h.auth != crate::store::Auth::Agent
                     && matches!(h.protocol, Protocol::Ssh | Protocol::Sftp | Protocol::Rdp)
                 {
                     allowed.insert(SecretRef::from_host(h));
+                }
+                if matches!(h.protocol, Protocol::Ssh | Protocol::Sftp) && h.ssh_opts().has_totp {
+                    allowed.insert(SecretRef::from_totp(h));
                 }
             }
             for proxy in self.hosts.proxies() {
@@ -1126,7 +1134,13 @@ impl AppView {
             let items: Vec<(Slot, Zeroizing<String>)> = secrets
                 .iter()
                 .filter(|s| {
-                    !s.value.is_empty() && s.value.len() <= 2048 && allowed.contains(&s.target)
+                    if s.value.is_empty() || s.value.len() > 2048 || !allowed.contains(&s.target) {
+                        return false;
+                    }
+                    if matches!(s.target, SecretRef::Totp { .. }) {
+                        return crate::totp::validate_and_normalize(&s.value).is_ok();
+                    }
+                    true
                 })
                 .take(200)
                 .map(|s| (s.target.to_slot(), Zeroizing::new(s.value.clone())))

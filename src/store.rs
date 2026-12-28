@@ -396,7 +396,87 @@ pub struct Proxy {
     pub has_password: bool,
 }
 
-/// 用什么登录。密码和密钥口令都不在这里，在系统钥匙串里（见 secret.rs）。
+pub const DEFAULT_KEEPALIVE_SECS: u16 = 30;
+pub const MAX_KEEPALIVE_SECS: u16 = 3600;
+pub const MAX_JUMP_HOPS: usize = 8;
+
+/// 仅 `Protocol::Ssh` / `Protocol::Sftp` 使用的进阶连接选项（跳板机、Agent 转发、2FA TOTP 标记、心跳与自动重连）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_id: Option<u64>,
+    #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default)]
+    pub has_totp: bool,
+    /// `None` 表示默认 30 秒；`Some(0)` 表示关闭心跳；`Some(1..=3600)` 表示自定义秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u16>,
+    #[serde(default)]
+    pub auto_reconnect: bool,
+}
+
+impl SshOptions {
+    pub fn is_default(&self) -> bool {
+        self.jump_id.is_none()
+            && !self.forward_agent
+            && !self.has_totp
+            && self.keepalive_secs.is_none()
+            && !self.auto_reconnect
+    }
+
+    pub fn normalized(mut self) -> Option<Self> {
+        self.keepalive_secs = match self.keepalive_secs {
+            Some(DEFAULT_KEEPALIVE_SECS) | None => None,
+            Some(secs) => Some(secs.min(MAX_KEEPALIVE_SECS)),
+        };
+        if self.jump_id == Some(0) {
+            self.jump_id = None;
+        }
+        (!self.is_default()).then_some(self)
+    }
+
+    pub fn effective_keepalive_secs(&self) -> u16 {
+        self.keepalive_secs
+            .unwrap_or(DEFAULT_KEEPALIVE_SECS)
+            .min(MAX_KEEPALIVE_SECS)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpChainError {
+    Cycle,
+    Missing(u64),
+    InvalidProtocol(String),
+    TooDeep,
+}
+
+impl JumpChainError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Cycle => i18n::tr(
+                "跳板机链路存在环形引用，请调整跳板主机",
+                "Jump host chain contains a cycle. Please choose another jump host.",
+            )
+            .into(),
+            Self::Missing(id) => match i18n::live() {
+                Lang::ZhCn => format!("找不到指定的跳板主机（#{id}）"),
+                Lang::En => format!("Jump host not found (#{id})"),
+            },
+            Self::InvalidProtocol(name) => match i18n::live() {
+                Lang::ZhCn => format!("跳板主机「{name}」必须是 SSH 协议"),
+                Lang::En => format!("Jump host \"{name}\" must use the SSH protocol"),
+            },
+            Self::TooDeep => match i18n::live() {
+                Lang::ZhCn => format!("跳板机级数超过上限（最多 {MAX_JUMP_HOPS} 跳）"),
+                Lang::En => format!("Jump host chain exceeds maximum depth ({MAX_JUMP_HOPS} hops)"),
+            },
+        }
+    }
+}
+
+/// 用什么登录。密码、密钥口令与 TOTP 密钥都不在这里，只在系统钥匙串里（见 secret.rs）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
@@ -404,6 +484,8 @@ pub enum Auth {
     Password,
     /// 密钥文件的位置。只记位置，不抄内容。
     Key(String),
+    /// 本机 SSH Agent（Mac/Unix 读 SSH_AUTH_SOCK，Windows 读 openssh-ssh-agent 命名管道 / Pageant）。
+    Agent,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -468,12 +550,21 @@ pub struct Host {
     /// 仅 `Protocol::Rdp` 使用的远程桌面参数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp: Option<RdpConfig>,
+    /// 仅 `Protocol::Ssh` / `Protocol::Sftp` 使用的跳板机、Agent 转发、2FA、心跳与自动重连参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshOptions>,
     /// 密码或口令要不要存进系统钥匙串。
     #[serde(default)]
     pub remember: bool,
     /// 上次连上的时间，从 1970 年起的秒数。
     #[serde(default)]
     pub last: Option<u64>,
+}
+
+impl Host {
+    pub fn ssh_opts(&self) -> SshOptions {
+        self.ssh.clone().unwrap_or_default()
+    }
 }
 
 /// 先写到旁边的唯一临时文件再改名，写到一半断电也不会弄坏原文件，并发写也不互撞。
@@ -628,6 +719,7 @@ fn sanitize_saved(saved: &mut Saved) {
                 cfg.sanitize();
                 host.serial = Some(cfg);
                 host.rdp = None;
+                host.ssh = None;
             }
             Protocol::Telnet => {
                 host.addr = normalize_addr(&host.addr);
@@ -639,6 +731,7 @@ fn sanitize_saved(saved: &mut Saved) {
                 host.remember = false;
                 host.serial = None;
                 host.rdp = None;
+                host.ssh = None;
             }
             Protocol::Rdp => {
                 host.addr = normalize_addr(&host.addr);
@@ -660,17 +753,29 @@ fn sanitize_saved(saved: &mut Saved) {
                 host.auth = Auth::Password;
                 host.serial = None;
                 host.rdp = Some(host.rdp.take().unwrap_or_default());
+                host.ssh = None;
             }
             Protocol::Ssh | Protocol::Sftp => {
                 host.addr = normalize_addr(&host.addr);
                 if host.port == 0 {
                     host.port = host.protocol.default_port();
                 }
+                if host.auth == Auth::Agent {
+                    host.remember = false;
+                }
                 host.serial = None;
                 host.rdp = None;
+                if let Some(mut opts) = host.ssh.take() {
+                    if host.protocol == Protocol::Sftp {
+                        opts.forward_agent = false;
+                    }
+                    host.ssh = opts.normalized();
+                }
             }
         }
     }
+    // 第二遍校验跳板机引用：必须指向存在且为 SSH 协议的其它主机，无环且级数 <= MAX_JUMP_HOPS。
+    sanitize_jump_chains(&mut saved.hosts);
     let valid_hosts: std::collections::HashSet<u64> =
         saved.hosts.iter().map(|h| h.id).collect();
     saved.forwards.retain(|f| {
@@ -707,6 +812,62 @@ fn sanitize_saved(saved: &mut Saved) {
             seen_forwards.insert(rule.id);
         }
     }
+}
+
+/// 校验并清理所有无效的跳板机引用（目标不存在、非 SSH、成环或超出级数上限）。
+pub(crate) fn sanitize_jump_chains(hosts: &mut [Host]) {
+    let bad_jump_ids: Vec<u64> = hosts
+        .iter()
+        .filter_map(|h| {
+            let jid = h.ssh.as_ref()?.jump_id?;
+            if resolve_jump_chain_slice(hosts, Some(jid), h.id).is_err() {
+                Some(h.id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !bad_jump_ids.is_empty() {
+        for host in hosts {
+            if bad_jump_ids.contains(&host.id)
+                && let Some(mut opts) = host.ssh.take()
+            {
+                opts.jump_id = None;
+                host.ssh = opts.normalized();
+            }
+        }
+    }
+}
+
+fn resolve_jump_chain_slice(
+    hosts: &[Host],
+    jump_id: Option<u64>,
+    self_id: u64,
+) -> std::result::Result<Vec<Host>, JumpChainError> {
+    let mut visited = std::collections::HashSet::new();
+    if self_id != 0 {
+        visited.insert(self_id);
+    }
+    let mut cur = jump_id;
+    let mut rev_chain = Vec::new();
+    while let Some(id) = cur {
+        if !visited.insert(id) {
+            return Err(JumpChainError::Cycle);
+        }
+        if rev_chain.len() >= MAX_JUMP_HOPS {
+            return Err(JumpChainError::TooDeep);
+        }
+        let Some(hop) = hosts.iter().find(|h| h.id == id) else {
+            return Err(JumpChainError::Missing(id));
+        };
+        if hop.protocol != Protocol::Ssh {
+            return Err(JumpChainError::InvalidProtocol(hop.name.clone()));
+        }
+        rev_chain.push(hop.clone());
+        cur = hop.ssh.as_ref().and_then(|s| s.jump_id);
+    }
+    rev_chain.reverse();
+    Ok(rev_chain)
 }
 
 /// 主机、分组和代理。每次改动都先写进文件，写成了才算数。
@@ -786,6 +947,28 @@ impl HostStore {
         self.saved.hosts.iter().find(|host| host.id == id)
     }
 
+    /// 按“本机 → 第一跳 → ... → 直接上级跳板”顺序解析跳板机链，拦截环路、不存在、非 SSH 或超深链路。
+    pub fn resolve_jump_chain(
+        &self,
+        jump_id: Option<u64>,
+        self_id: u64,
+    ) -> std::result::Result<Vec<Host>, JumpChainError> {
+        resolve_jump_chain_slice(&self.saved.hosts, jump_id, self_id)
+    }
+
+    pub fn would_create_jump_cycle(&self, self_id: u64, candidate_jump_id: u64) -> bool {
+        self.resolve_jump_chain(Some(candidate_jump_id), self_id)
+            .is_err()
+    }
+
+    pub fn hosts_jumping_via(&self, jump_id: u64) -> usize {
+        self.saved
+            .hosts
+            .iter()
+            .filter(|h| h.ssh.as_ref().and_then(|s| s.jump_id) == Some(jump_id))
+            .count()
+    }
+
     /// 所有分组和各有几台，默认分组排第一。
     pub fn groups(&self) -> Vec<(String, usize)> {
         let count = |name: &str| self.saved.hosts.iter().filter(|h| h.group == name).count();
@@ -816,6 +999,7 @@ impl HostStore {
                     saved.hosts.push(host.clone());
                 }
             }
+            sanitize_jump_chains(&mut saved.hosts);
             host
         })
     }
@@ -868,6 +1052,14 @@ impl HostStore {
     pub fn remove(&mut self, id: u64) -> Result<()> {
         self.change(|saved| {
             saved.hosts.retain(|host| host.id != id);
+            for host in &mut saved.hosts {
+                if let Some(mut opts) = host.ssh.take() {
+                    if opts.jump_id == Some(id) {
+                        opts.jump_id = None;
+                    }
+                    host.ssh = opts.normalized();
+                }
+            }
             saved.forwards.retain(|rule| rule.host_id != id);
         })
     }
@@ -1662,9 +1854,103 @@ mod tests {
             auth: Auth::Key("/tmp/key".into()),
             serial: None,
             rdp: None,
+            ssh: None,
             remember: true,
             last: None,
         }
+    }
+
+    #[test]
+    fn ssh_options_agent_and_jump_chain_validation() {
+        let dir = temp("jump-chain");
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = HostStore::open(&dir).unwrap();
+        let bastion = store
+            .put(Host {
+                name: "跳板一".into(),
+                addr: "bastion.example.com".into(),
+                auth: Auth::Agent,
+                remember: true,
+                ssh: Some(SshOptions {
+                    forward_agent: false,
+                    has_totp: true,
+                    keepalive_secs: Some(45),
+                    auto_reconnect: true,
+                    ..Default::default()
+                }),
+                ..host("跳板一", DEFAULT_GROUP)
+            })
+            .unwrap();
+        let mid = store
+            .put(Host {
+                name: "跳板二".into(),
+                addr: "mid.example.com".into(),
+                auth: Auth::Agent,
+                ssh: Some(SshOptions {
+                    jump_id: Some(bastion.id),
+                    keepalive_secs: Some(30),
+                    ..Default::default()
+                }),
+                ..host("跳板二", DEFAULT_GROUP)
+            })
+            .unwrap();
+        let core = store
+            .put(Host {
+                name: "核心库".into(),
+                addr: "10.0.24.15".into(),
+                auth: Auth::Agent,
+                ssh: Some(SshOptions {
+                    jump_id: Some(mid.id),
+                    forward_agent: true,
+                    ..Default::default()
+                }),
+                ..host("核心库", DEFAULT_GROUP)
+            })
+            .unwrap();
+
+        let chain = store
+            .resolve_jump_chain(core.ssh_opts().jump_id, core.id)
+            .unwrap();
+        assert_eq!(chain.iter().map(|h| h.id).collect::<Vec<_>>(), vec![bastion.id, mid.id]);
+        assert!(store.would_create_jump_cycle(bastion.id, core.id));
+        assert!(store.would_create_jump_cycle(bastion.id, bastion.id));
+        assert_eq!(store.hosts_jumping_via(bastion.id), 1);
+
+        // 重开时清洗 Auth::Agent 冗余 remember 与默认 30s 心跳；删跳板二后核心库解绑 jump_id。
+        let mut reopened = HostStore::open(&dir).unwrap();
+        assert!(!reopened.get(bastion.id).unwrap().remember);
+        assert_eq!(reopened.get(mid.id).unwrap().ssh_opts().keepalive_secs, None);
+        assert_eq!(reopened.get(bastion.id).unwrap().ssh_opts().keepalive_secs, Some(45));
+
+        reopened.remove(mid.id).unwrap();
+        assert_eq!(reopened.get(core.id).unwrap().ssh_opts().jump_id, None);
+
+        // 手改 JSON 构造环路 A -> B -> A，打开时自动解环。
+        let raw = format!(
+            r#"{{"next_id":2,"groups":[],"hosts":[
+                {{"id":1,"name":"A","addr":"a.example.com","port":22,"user":"ops","group":"默认分组","protocol":"ssh","auth":"agent","ssh":{{"jump_id":2}}}},
+                {{"id":2,"name":"B","addr":"b.example.com","port":22,"user":"ops","group":"默认分组","protocol":"ssh","auth":"agent","ssh":{{"jump_id":1}}}}
+            ]}}"#
+        );
+        fs::write(dir.join("hosts.json"), raw).unwrap();
+        let fixed = HostStore::open(&dir).unwrap();
+        assert_eq!(fixed.get(1).unwrap().ssh_opts().jump_id, None);
+        assert_eq!(fixed.get(2).unwrap().ssh_opts().jump_id, None);
+
+        // 超过 MAX_JUMP_HOPS 被拦截。
+        let mut deep_hosts = Vec::new();
+        for i in 1..=(MAX_JUMP_HOPS as u64 + 1) {
+            deep_hosts.push(Host {
+                id: i,
+                ssh: (i > 1).then(|| SshOptions { jump_id: Some(i - 1), ..Default::default() }),
+                ..host(&format!("h{i}"), DEFAULT_GROUP)
+            });
+        }
+        assert_eq!(
+            resolve_jump_chain_slice(&deep_hosts, Some(MAX_JUMP_HOPS as u64 + 1), 99),
+            Err(JumpChainError::TooDeep)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1835,6 +2121,7 @@ mod tests {
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: true,
                 last: None,
             })
@@ -1858,6 +2145,7 @@ mod tests {
                     flow: SerialFlow::RtsCts,
                 }),
                 rdp: None,
+                ssh: None,
                 remember: true,
                 last: None,
             })
@@ -1879,6 +2167,7 @@ mod tests {
                     clipboard: false,
                     admin_session: true,
                 }),
+                ssh: None,
                 remember: true,
                 last: None,
             })

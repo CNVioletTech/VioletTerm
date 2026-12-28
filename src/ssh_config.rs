@@ -44,6 +44,7 @@ impl ParsedHost {
             auth: self.auth,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: true,
             last: None,
         }
@@ -575,6 +576,7 @@ mod tests {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: true,
             last: None,
         }];

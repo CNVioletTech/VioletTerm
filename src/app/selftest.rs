@@ -20,6 +20,7 @@ mod i18n;
 mod multi_exec;
 mod polish;
 mod v12_batch1;
+mod v12_batch2;
 mod v2_batch1;
 mod v2_batch2;
 mod v2_batch3;
@@ -371,6 +372,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: false,
             last: None,
         })
@@ -725,6 +727,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         i18n::check(&app, cx, id, &host).await?;
         multi_exec::check(&app, cx, id, &host, password).await?;
         v12_batch1::check(&app, cx, id, &host).await?;
+        v12_batch2::check(&app, cx, id, &host).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -772,6 +775,10 @@ async fn show(
         "v12-batch1" => return v12_batch1::check(app, cx, id, host).await,
         _ if hold.starts_with("v12-batch1-") => {
             return v12_batch1::pose(app, cx, hold, id, host).await;
+        }
+        "v12-batch2" => return v12_batch2::check(app, cx, id, host).await,
+        _ if hold.starts_with("v12-batch2-") => {
+            return v12_batch2::pose(app, cx, hold, id, host).await;
         }
         _ if hold.starts_with("multi-exec-") => {
             return multi_exec::pose(app, cx, hold, id, host, password).await;

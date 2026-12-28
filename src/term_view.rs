@@ -246,6 +246,14 @@ impl TerminalView {
         self.layout.size
     }
 
+    pub fn shared_handle(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    pub fn rebind_commands(&mut self, commands: UnboundedSender<Command>) {
+        self.commands = commands;
+    }
+
     #[cfg(feature = "selftest")]
     pub fn shared(&self) -> &Arc<Shared> {
         &self.shared
@@ -560,6 +568,7 @@ impl TerminalView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        cx.notify();
         let open_mod = if cfg!(target_os = "macos") {
             event.modifiers.platform
         } else {

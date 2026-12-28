@@ -2,7 +2,7 @@
 //! 转发规则存进 HostStore，运行时状态独立挂在 AppView::forwards 上，关掉弹窗后继续在后台运行。
 
 use super::{
-    connect::{explain, login, resolve_proxy_target, target},
+    connect::{AuthModalState, PlanPrepError, explain, login, prepare_ssh_plan},
     dialogs::{field, problem, title},
     form::Choice,
     *,
@@ -33,6 +33,7 @@ pub(super) enum ForwardState {
     Starting {
         host_id: u64,
         pending_key: Option<PendingKey>,
+        pending_auth: Option<AuthModalState>,
         server: String,
         _task: Option<Task<()>>,
     },
@@ -701,7 +702,11 @@ impl AppView {
             );
             return;
         }
-        let cmd = forward::ssh_command(rule, host);
+        let jump_chain = self
+            .hosts
+            .resolve_jump_chain(host.ssh_opts().jump_id, host.id)
+            .unwrap_or_default();
+        let cmd = forward::ssh_command(rule, host, &jump_chain);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         let msg = if host.proxy_id.is_some() {
             i18n::tr(
@@ -715,9 +720,14 @@ impl AppView {
         window.push_notification(note, cx);
     }
 
-    /// 优先找这条主机已经连好、且真实端点（地址/端口/用户/代理）完全一致的 SSH Link。
+    /// 优先找这条主机已经连好、且真实端点（含跳板链、代理与 Agent 转发开关）完全一致的 SSH Link。
     fn reusable_link(&self, host: &Host) -> Option<Arc<Link>> {
         let proxy = host.proxy_id.and_then(|pid| self.hosts.proxy(pid));
+        let jump_chain = self
+            .hosts
+            .resolve_jump_chain(host.ssh_opts().jump_id, host.id)
+            .ok()?;
+        let proxies = self.hosts.proxies();
         if let Some(link) = self
             .sessions
             .iter()
@@ -727,14 +737,14 @@ impl AppView {
                     && matches!(s.status, Status::Connected)
             })
             .and_then(|s| s.link.clone())
-            .filter(|link| !link.is_closed() && link.matches_host(host, proxy))
+            .filter(|link| !link.is_closed() && link.matches_host_for_forward(host, proxy, &jump_chain, proxies))
         {
             return Some(link);
         }
         for state in self.forwards.values() {
             if let ForwardState::Running { link, .. } = state
                 && !link.is_closed()
-                && link.matches_host(host, proxy)
+                && link.matches_host_for_forward(host, proxy, &jump_chain, proxies)
             {
                 return Some(link.clone());
             }
@@ -803,11 +813,17 @@ impl AppView {
                 ForwardState::Starting {
                     host_id: host.id,
                     pending_key: None,
+                    pending_auth: None,
                     server,
                     _task: None,
                 },
             );
             cx.notify();
+            return;
+        }
+
+        if host.auth == Auth::Agent {
+            self.connect_and_start_forward(rule, host, Login::Agent, None, window, cx);
             return;
         }
 
@@ -834,7 +850,13 @@ impl AppView {
         });
         self.forwards.insert(
             rule_id,
-            ForwardState::Starting { host_id, pending_key: None, server, _task: Some(task) },
+            ForwardState::Starting {
+                host_id,
+                pending_key: None,
+                pending_auth: None,
+                server,
+                _task: Some(task),
+            },
         );
         cx.notify();
     }
@@ -851,6 +873,9 @@ impl AppView {
             Auth::Key(_) => {
                 let login = login(&host, String::new());
                 self.connect_and_start_forward(rule, host, login, None, window, cx);
+            }
+            Auth::Agent => {
+                self.connect_and_start_forward(rule, host, Login::Agent, None, window, cx);
             }
         }
     }
@@ -895,7 +920,7 @@ impl AppView {
         }
 
         let hint = match host.auth {
-            Auth::Password => i18n::tr("登录密码", "Password"),
+            Auth::Password | Auth::Agent => i18n::tr("登录密码", "Password"),
             Auth::Key(_) => i18n::tr("密钥口令", "Key passphrase"),
         };
         let secret = Self::input(hint, "", true, window, cx);
@@ -979,17 +1004,52 @@ impl AppView {
     ) {
         let rule_id = rule.id;
         let host_id = host.id;
-        let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
+        let jumps = match self.hosts.resolve_jump_chain(host.ssh_opts().jump_id, host.id) {
+            Ok(j) => j,
+            Err(err) => {
+                let msg: SharedString = err.message().into();
+                self.forwards.insert(rule_id, ForwardState::Failed(msg.clone()));
+                self.fail_waiters(host_id, &msg);
+                cx.notify();
+                return;
+            }
+        };
+        let proxies = self.hosts.proxies().to_vec();
         let known = self.known.clone();
         let server = format!("{}:{}", host.addr, host.port);
+        let bg_host = host.clone();
+        let bg_login = login;
         let task = cx.spawn_in(window, async move |this, cx| {
-            let proxy = match cx
-                .background_executor()
-                .spawn(async move { resolve_proxy_target(proxy_cfg) })
-                .await
-            {
-                Ok(proxy) => proxy,
-                Err(why) => {
+            let prep_rx = crate::secret::enqueue(move || {
+                let mut overrides = super::connect::HopOverrides::new();
+                overrides.insert(host_id, (bg_login, None));
+                prepare_ssh_plan(jumps, bg_host, proxies, overrides, None)
+            });
+            let Ok(prep_res) = prep_rx.await else {
+                return;
+            };
+            let plan = match prep_res {
+                Ok(plan) => plan,
+                Err(PlanPrepError::NeedSecret { host: need_host, .. }) => {
+                    let msg: SharedString = match i18n::live() {
+                        Lang::ZhCn => format!(
+                            "跳板机「{}」需要先在连接配置里保存密码或改用密钥 / SSH Agent",
+                            need_host.name
+                        ),
+                        Lang::En => format!(
+                            "Jump host \"{}\" needs a saved password, key, or SSH Agent first",
+                            need_host.name
+                        ),
+                    }
+                    .into();
+                    let _ = this.update(cx, |this, cx| {
+                        this.forwards.insert(rule_id, ForwardState::Failed(msg.clone()));
+                        this.fail_waiters(host_id, &msg);
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(PlanPrepError::Failed(why)) => {
                     let (t, d) = explain(&why);
                     let msg: SharedString = match i18n::live() {
                         Lang::ZhCn => format!("{t}：{d}"),
@@ -1005,7 +1065,7 @@ impl AppView {
                 }
             };
             let (events_tx, mut events_rx) = ui_mpsc::unbounded();
-            ssh::connect_tunnel(target(&host, proxy), login, known, events_tx);
+            ssh::connect_tunnel_plan(plan, known, events_tx);
             while let Some(event) = events_rx.next().await {
                 let done = match event {
                     Event::ConfirmKey(pending) => {
@@ -1018,6 +1078,12 @@ impl AppView {
                                 window.focus(&this.forward_key_focus, cx);
                                 cx.notify();
                             }
+                        });
+                        false
+                    }
+                    Event::PromptAuth(pending) => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.open_forward_auth_modal(rule_id, pending, window, cx);
                         });
                         false
                     }
@@ -1082,7 +1148,13 @@ impl AppView {
         });
         self.forwards.insert(
             rule_id,
-            ForwardState::Starting { host_id, pending_key: None, server, _task: Some(task) },
+            ForwardState::Starting {
+                host_id,
+                pending_key: None,
+                pending_auth: None,
+                server,
+                _task: Some(task),
+            },
         );
         cx.notify();
     }
@@ -1168,10 +1240,116 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn pending_forward_auth_rule(&self) -> Option<u64> {
+        self.forwards.iter().find_map(|(&id, state)| match state {
+            ForwardState::Starting { pending_auth: Some(_), .. } => Some(id),
+            _ => None,
+        })
+    }
+
+    fn open_forward_auth_modal(
+        &mut self,
+        rule_id: u64,
+        pending: ssh::PendingAuth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = self.build_auth_modal(
+            pending,
+            window,
+            cx,
+            move |this, window, cx| this.submit_forward_auth(rule_id, window, cx),
+            move |this| {
+                if let Some(ForwardState::Starting { pending_auth: Some(m), .. }) =
+                    this.forwards.get_mut(&rule_id)
+                    && !m.updating_totp
+                    && !m.user_edited
+                {
+                    m.user_edited = true;
+                    return true;
+                }
+                false
+            },
+            move |this, window, cx| {
+                let mut modal_opt = match this.forwards.get_mut(&rule_id) {
+                    Some(ForwardState::Starting { pending_auth, .. }) => pending_auth.take(),
+                    _ => None,
+                };
+                if let Some(ref mut modal) = modal_opt {
+                    Self::tick_auth_modal(modal, window, cx);
+                    if let Some(ForwardState::Starting { pending_auth, .. }) =
+                        this.forwards.get_mut(&rule_id)
+                    {
+                        *pending_auth = modal_opt;
+                    }
+                }
+            },
+        );
+        if let Some(ForwardState::Starting { pending_auth, .. }) = self.forwards.get_mut(&rule_id) {
+            *pending_auth = Some(modal);
+            window.activate_window();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_forward_auth(
+        &mut self,
+        rule_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut modal_opt = match self.forwards.get_mut(&rule_id) {
+            Some(ForwardState::Starting { pending_auth, .. }) => pending_auth.take(),
+            _ => return,
+        };
+        if let Some(ref mut modal) = modal_opt {
+            let answers = modal.read_answers(cx);
+            modal.answer(Some(answers));
+        }
+        if self.dialog.is_some() {
+            window.focus(&self.dialog_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_forward_auth(
+        &mut self,
+        rule_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ForwardState::Starting { pending_auth, .. }) = self.forwards.get_mut(&rule_id)
+            && let Some(mut modal) = pending_auth.take()
+        {
+            modal.answer(None);
+        }
+        if self.dialog.is_some() {
+            window.focus(&self.dialog_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_forward_auth_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (rule_id, auth) = self.forwards.iter().find_map(|(&id, state)| match state {
+            ForwardState::Starting { pending_auth: Some(m), .. } => Some((id, m)),
+            _ => None,
+        })?;
+        Some(self.auth_dialog(
+            auth,
+            cx,
+            move |this, window, cx| this.submit_forward_auth(rule_id, window, cx),
+            move |this, window, cx| this.cancel_forward_auth(rule_id, window, cx),
+        ))
+    }
+
     /// 独立渲染后台端口转发触发的服务器指纹确认框（不依赖 self.dialog 是否还开着）。
     pub(super) fn render_forward_key_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (rule_id, server, pending) = self.pending_forward_key()?;
-        let server = server.to_string();
+        let server = if !pending.server.is_empty() {
+            pending.server.clone()
+        } else {
+            server.to_string()
+        };
         let p = theme::current(cx);
         let label_w = if i18n::is_en() { 84. } else { 64. };
         let line = |label: &'static str, value: String| {
@@ -1832,7 +2010,13 @@ impl AppView {
                 let lan_warn = ff.allow_lan
                     || is_wildcard_addr(&ff.bind_addr.read(cx).value());
                 let preview = preview_rule_from_form(ff, cx).and_then(|(hid, r)| {
-                    self.hosts.get(hid).map(|h| (forward::ssh_command(&r, h), h.proxy_id.is_some()))
+                    self.hosts.get(hid).map(|h| {
+                        let jumps = self
+                            .hosts
+                            .resolve_jump_chain(h.ssh_opts().jump_id, h.id)
+                            .unwrap_or_default();
+                        (forward::ssh_command(&r, h, &jumps), h.proxy_id.is_some())
+                    })
                 });
 
                 dialog(p, 496.)

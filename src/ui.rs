@@ -24,7 +24,8 @@ gpui_kit_assets::icon_assets!(
         Files, Cpu, MemoryStick, Network, MonitorOff, MonitorCog, Check, Sparkles, BookOpen,
         Globe, Cloud, CloudUpload, CloudDownload, LogOut, GitMerge, SlidersHorizontal,
         CornerDownLeft, ArrowUpRight, Square, Play, Radio, SendHorizontal, ListChecks, Pause,
-        ClipboardPaste, ExternalLink, FingerprintPattern, Archive
+        ClipboardPaste, ExternalLink, FingerprintPattern, Archive,
+        GitFork, ArrowRight, Eye, EyeOff, ShieldAlert, RotateCcw, Unplug, Route
     ]
 );
 

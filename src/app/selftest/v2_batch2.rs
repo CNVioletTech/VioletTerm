@@ -694,6 +694,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host, password: &s
                     auth: Auth::Password,
                     serial: None,
                     rdp: None,
+                    ssh: None,
                     remember: true,
                     last: None,
                 };

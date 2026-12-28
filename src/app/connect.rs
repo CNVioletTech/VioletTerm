@@ -1,4 +1,5 @@
-//! 从“点了连接”到“连上了”：密码从哪来、要不要记住、连上以后记一笔。
+//! 从“点了连接”到“连上了”：多级跳板机链路解析、密码/口令/TOTP 钥匙串读取、
+//! 2FA 交互式弹窗、断线原地重连与指数退避自动重连。
 
 use super::*;
 use crate::{
@@ -6,20 +7,85 @@ use crate::{
     i18n::{self, Lang},
     proxy::ProxyTarget,
     secret::Slot,
-    ssh::Login,
+    ssh::{self, HopPlan, Login, SshPlan},
     store::{Auth, Protocol, Proxy},
+    totp,
 };
-use gpui_component::{WindowExt as _, notification::{Notification, NotificationType}};
-use std::{path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use gpui_component::{
+    WindowExt as _,
+    notification::{Notification, NotificationType},
+};
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zeroize::Zeroizing;
 
-/// 连接前问一次密码，或者密钥文件的口令。
+/// 连接前问一次密码，或者密钥文件的口令；若正在替跳板机问密码，`resume_target` 记录要继续连的目标主机及可选原地重连会话编号。
+pub(super) type HopOverrides = std::collections::HashMap<u64, (Login, Option<(Slot, String)>)>;
+
 pub(super) struct AskSecret {
     pub host: Host,
     pub secret: Entity<InputState>,
     pub remember: bool,
+    pub resume_target: Option<(Host, Option<usize>, HopOverrides)>,
     pub error: Option<SharedString>,
     _enter: Subscription,
 }
+
+/// 2FA / keyboard-interactive 交互验证弹窗状态（支持 TOTP 自动填码与每秒倒计时刷新）。
+pub(super) struct AuthModalState {
+    pub server: String,
+    pub user: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<ssh::AuthPromptItem>,
+    pub step: usize,
+    pub inputs: Vec<Entity<InputState>>,
+    pub totp_secret: Option<Zeroizing<String>>,
+    pub totp_auto_filled: bool,
+    pub totp_refresh_in: Option<u64>,
+    pub user_edited: bool,
+    pub updating_totp: bool,
+    reply: Option<futures::channel::oneshot::Sender<Option<Vec<String>>>>,
+    _subs: Vec<Subscription>,
+    _ticker: Option<Task<()>>,
+}
+
+impl AuthModalState {
+    pub fn answer(&mut self, values: Option<Vec<String>>) {
+        self._ticker = None;
+        if let Some(tx) = self.reply.take() {
+            let _ = tx.send(values);
+        }
+    }
+
+    pub fn read_answers(&self, cx: &App) -> Vec<String> {
+        self.inputs
+            .iter()
+            .map(|input| input.read(cx).value().to_string())
+            .collect()
+    }
+}
+
+impl Drop for AuthModalState {
+    fn drop(&mut self) {
+        self._ticker = None;
+        if let Some(tx) = self.reply.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+
+/// 断线原地重连倒计时状态（指数退避，最多 5 次自动重试防风暴）。
+pub(super) struct ReconnectState {
+    pub attempt: u8,
+    pub remaining_secs: u8,
+    pub paused: bool,
+    pub _timer: Option<Task<()>>,
+}
+
+const RECONNECT_BACKOFF: [u8; 5] = [2, 4, 8, 16, 30];
 
 pub(super) fn target(host: &Host, proxy: Option<ProxyTarget>) -> Target {
     Target {
@@ -71,6 +137,102 @@ pub(super) fn resolve_proxy_target(proxy: Option<Proxy>) -> Result<Option<ProxyT
     }))
 }
 
+pub(super) enum PlanPrepError {
+    NeedSecret { host: Host, is_jump_hop: bool },
+    Failed(Failure),
+}
+
+/// 在后台 FIFO 钥匙串队列里一次性解析跳板链全部代理、登录凭据与 TOTP 密钥。
+pub(super) fn prepare_ssh_plan(
+    jumps: Vec<Host>,
+    final_host: Host,
+    proxies: Vec<Proxy>,
+    overrides: HopOverrides,
+    override_totp: Option<Zeroizing<String>>,
+) -> Result<SshPlan, PlanPrepError> {
+    let resolve_one = |host: &Host, is_jump_hop: bool, is_final: bool| -> Result<HopPlan, PlanPrepError> {
+        let proxy_cfg = host
+            .proxy_id
+            .and_then(|pid| proxies.iter().find(|p| p.id == pid).cloned());
+        let proxy = match resolve_proxy_target(proxy_cfg) {
+            Ok(p) => p,
+            Err(why) => {
+                let err = if is_jump_hop {
+                    Failure::Jump {
+                        hop: host.name.clone(),
+                        cause: Box::new(why),
+                    }
+                } else {
+                    why
+                };
+                return Err(PlanPrepError::Failed(err));
+            }
+        };
+        let login_val = if let Some((ol, _)) = overrides.get(&host.id) {
+            ol.clone()
+        } else {
+            match &host.auth {
+                Auth::Agent => Login::Agent,
+                Auth::Key(path) => {
+                    let pass = if host.remember {
+                        Slot::of(host).read().ok().flatten().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    Login::Key {
+                        path: from_home(path),
+                        passphrase: (!pass.is_empty()).then_some(pass),
+                    }
+                }
+                Auth::Password => {
+                    if host.remember
+                        && let Ok(Some(pw)) = Slot::of(host).read()
+                    {
+                        Login::Password(pw)
+                    } else {
+                        return Err(PlanPrepError::NeedSecret {
+                            host: host.clone(),
+                            is_jump_hop,
+                        });
+                    }
+                }
+            }
+        };
+        let totp_secret = if is_final && override_totp.is_some() {
+            override_totp.clone()
+        } else if host.ssh_opts().has_totp {
+            Slot::of_totp(host)
+                .read()
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new)
+        } else {
+            None
+        };
+        let opts = host.ssh_opts();
+        Ok(HopPlan {
+            label: host.name.clone(),
+            target: target(host, proxy),
+            login: login_val,
+            totp_secret,
+            keepalive_secs: opts.effective_keepalive_secs(),
+            // 安全铁律：中间跳板机及 SFTP 连接强制禁用 ForwardAgent。
+            forward_agent: is_final && host.protocol == Protocol::Ssh && opts.forward_agent,
+        })
+    };
+
+    let mut hop_plans = Vec::with_capacity(jumps.len());
+    for hop in &jumps {
+        hop_plans.push(resolve_one(hop, true, false)?);
+    }
+    let final_plan = resolve_one(&final_host, false, true)?;
+    Ok(SshPlan {
+        jumps: hop_plans,
+        final_hop: final_plan,
+    })
+}
+
 /// 空着的口令当成没有口令。
 pub(super) fn login(host: &Host, secret: String) -> Login {
     match &host.auth {
@@ -79,6 +241,7 @@ pub(super) fn login(host: &Host, secret: String) -> Login {
             path: from_home(path),
             passphrase: (!secret.is_empty()).then_some(secret),
         },
+        Auth::Agent => Login::Agent,
     }
 }
 
@@ -97,6 +260,34 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
     match why {
         Failure::Auth => (i18n::tr("登录失败", "Authentication Failed"), c.auth_failed.into()),
         Failure::KeyRejected => (i18n::tr("登录失败", "Authentication Failed"), c.key_rejected.into()),
+        Failure::AgentUnavailable(msg) => (
+            i18n::tr("SSH Agent 不可用", "SSH Agent Unavailable"),
+            msg.clone(),
+        ),
+        Failure::AgentEmpty => (
+            i18n::tr("SSH Agent 里没有密钥", "No Keys in SSH Agent"),
+            i18n::tr(
+                "已连上本机 SSH Agent，但里面没有任何可用密钥。请先执行 ssh-add 或解锁 1Password。",
+                "Connected to local SSH Agent, but it holds no identities. Run ssh-add or unlock 1Password first.",
+            )
+            .into(),
+        ),
+        Failure::AgentRejected => (
+            i18n::tr("SSH Agent 认证被拒", "SSH Agent Auth Rejected"),
+            i18n::tr(
+                "服务器没有接受本机 SSH Agent 提供的任何密钥，请核对用户名和服务器 authorized_keys。",
+                "The server rejected all keys offered by your local SSH Agent. Check username and authorized_keys.",
+            )
+            .into(),
+        ),
+        Failure::AuthCancelled => (
+            i18n::tr("已取消二次验证", "Verification Cancelled"),
+            i18n::tr(
+                "你取消了动态口令 / 交互式身份验证。",
+                "You cancelled two-factor / keyboard-interactive authentication.",
+            )
+            .into(),
+        ),
         Failure::Passphrase { wrong: false } => {
             (i18n::tr("密钥有口令", "Passphrase Required"), c.passphrase_needed.into())
         }
@@ -129,18 +320,237 @@ pub(super) fn explain(why: &Failure) -> (&'static str, String) {
                 Lang::En => format!("{}\n\nSaved fingerprint: {saved}\nReceived fingerprint: {got}", c.key_changed_body),
             },
         ),
+        Failure::Jump { hop, cause } => {
+            let (inner_t, inner_d) = explain(cause);
+            let title = match i18n::live() {
+                Lang::ZhCn => "跳板机连接失败",
+                Lang::En => "Jump Host Failed",
+            };
+            let detail = match i18n::live() {
+                Lang::ZhCn => format!("跳板机「{hop}」{inner_t}：{inner_d}"),
+                Lang::En => format!("Jump host \"{hop}\" — {inner_t}: {inner_d}"),
+            };
+            (title, detail)
+        }
     }
 }
 
 impl AppView {
-    /// 连一台保存过的主机：有记住的密码就直接连，没有就问；Telnet 与串口不需要先输 SSH 密码；RDP 唤起系统原生客户端。
+    /// 构建 2FA / keyboard-interactive 交互弹窗（带可选 TOTP 自动算码与每秒倒计时刷新）。
+    pub(super) fn build_auth_modal(
+        &mut self,
+        pending: ssh::PendingAuth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_submit: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        on_edit: impl Fn(&mut Self) -> bool + Clone + 'static,
+        on_tick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> AuthModalState {
+        let initial_totp = pending
+            .totp_secret
+            .as_deref()
+            .and_then(|sec| totp::generate_now(sec).ok());
+        let totp_auto_filled = initial_totp.is_some() && pending.prompts.len() == 1;
+        let totp_refresh_in = initial_totp.as_ref().map(|(_, rem)| *rem);
+
+        let mut inputs = Vec::with_capacity(pending.prompts.len());
+        let mut _subs = Vec::with_capacity(pending.prompts.len() * 2);
+        for (idx, item) in pending.prompts.iter().enumerate() {
+            let initial_val = if idx == 0 {
+                initial_totp.as_ref().map(|(code, _)| code.as_str()).unwrap_or("")
+            } else {
+                ""
+            };
+            let hint = if item.prompt.trim().is_empty() {
+                i18n::tr("请输入验证内容", "Enter verification code")
+            } else {
+                ""
+            };
+            let item_echo = item.echo;
+            let masked = !item_echo && !totp_auto_filled;
+            let input = Self::input(hint, initial_val, masked, window, cx);
+            let submit_cb = on_submit.clone();
+            let edit_cb = on_edit.clone();
+            let sub = cx.subscribe_in(&input, window, move |this, emitter, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => submit_cb(this, window, cx),
+                    InputEvent::Change => {
+                        let first_edit = edit_cb(this);
+                        if first_edit && !item_echo && totp_auto_filled {
+                            let inp = emitter.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = inp.update(cx, |s, cx| s.set_masked(true, window, cx));
+                            });
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+            _subs.push(sub);
+            inputs.push(input);
+        }
+        if let Some(first) = inputs.first() {
+            first.update(cx, |input, cx| {
+                input.focus(window, cx);
+                if totp_auto_filled {
+                    input.select_all(window, cx);
+                }
+            });
+        }
+        let _ticker = pending.totp_secret.is_some().then(|| {
+            let tick_cb = on_tick.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let alive = this.update_in(cx, |this, window, cx| {
+                        tick_cb(this, window, cx);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+
+        AuthModalState {
+            server: pending.server,
+            user: pending.user,
+            name: pending.name,
+            instructions: pending.instructions,
+            prompts: pending.prompts,
+            step: pending.step,
+            inputs,
+            totp_secret: pending.totp_secret,
+            totp_auto_filled,
+            totp_refresh_in,
+            user_edited: false,
+            updating_totp: false,
+            reply: Some(pending.reply),
+            _subs,
+            _ticker,
+        }
+    }
+
+    pub(super) fn tick_auth_modal(
+        modal: &mut AuthModalState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref secret) = modal.totp_secret else {
+            return;
+        };
+        if let Ok((code, rem)) = totp::generate_now(secret) {
+            modal.totp_refresh_in = Some(rem);
+            if !modal.user_edited
+                && let Some(first) = modal.inputs.first()
+            {
+                let cur = first.read(cx).value().to_string();
+                if cur != code {
+                    modal.updating_totp = true;
+                    first.update(cx, |input, cx| input.set_value(code, window, cx));
+                    modal.updating_totp = false;
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn open_session_auth_modal(
+        &mut self,
+        id: usize,
+        pending: ssh::PendingAuth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = self.build_auth_modal(
+            pending,
+            window,
+            cx,
+            move |this, window, cx| this.submit_session_auth(id, window, cx),
+            move |this| {
+                if let Some(s) = this.session_mut(id)
+                    && let Some(m) = &mut s.pending_auth
+                    && !m.updating_totp
+                    && !m.user_edited
+                {
+                    m.user_edited = true;
+                    return true;
+                }
+                false
+            },
+            move |this, window, cx| {
+                let mut modal_opt = this.session_mut(id).and_then(|s| s.pending_auth.take());
+                if let Some(ref mut modal) = modal_opt {
+                    Self::tick_auth_modal(modal, window, cx);
+                    if let Some(s) = this.session_mut(id) {
+                        s.pending_auth = modal_opt;
+                    }
+                }
+            },
+        );
+        if let Some(session) = self.session_mut(id) {
+            session.pending_auth = Some(modal);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_session_auth(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut modal) = self.session_mut(id).and_then(|s| s.pending_auth.take()) else {
+            return;
+        };
+        let answers = modal.read_answers(cx);
+        modal.answer(Some(answers));
+        if self.active == Some(id) && !self.has_modal() {
+            self.show(Some(id), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_session_auth(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut modal) = self.session_mut(id).and_then(|s| s.pending_auth.take()) {
+            modal.answer(None);
+        }
+        if self.active == Some(id) && !self.has_modal() {
+            self.show(Some(id), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 连一台保存过的主机：自动解析跳板链与钥匙串凭据（缺失密码时会弹出对应跳板或主机的密码框）。
     pub(super) fn start(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_inner(host, HopOverrides::new(), None, window, cx);
+    }
+
+    pub(super) fn start_inner(
+        &mut self,
+        host: Host,
+        overrides: HopOverrides,
+        in_place_id: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if host.protocol == Protocol::Rdp {
             self.launch_rdp(host, None, window, cx);
             return;
         }
         if host.protocol == Protocol::Serial {
-            // 串口设备独占，若已有活着的会话占着同一串口，直接切过去而不是重复打开。
+            if let Some(id) = in_place_id {
+                self.reconnect_non_ssh_in_place(id, host, window, cx);
+                return;
+            }
             let norm = crate::serial::validate_device_path(&host.addr).ok();
             if let Some(existing_id) = self.sessions.iter().rev().find_map(|s| {
                 let h = s.host()?;
@@ -161,46 +571,74 @@ impl AppView {
             return;
         }
         if host.protocol == Protocol::Telnet {
+            if let Some(id) = in_place_id {
+                self.reconnect_non_ssh_in_place(id, host, window, cx);
+                return;
+            }
             self.connect(host, Login::Password(String::new()), None, window, cx);
             return;
         }
-        if !host.remember {
-            return self.start_without_saved(host, window, cx);
-        }
-        // 系统可能弹窗让用户点“允许”，所以放到 FIFO 钥匙串队列里等，界面不能卡住也不乱序。
-        let slot = Slot::of(&host);
-        let reading = crate::secret::enqueue(move || slot.read());
+
+        // 先校验跳板机链无环且有效。
+        let jumps = match self.hosts.resolve_jump_chain(host.ssh_opts().jump_id, host.id) {
+            Ok(chain) => chain,
+            Err(err) => {
+                self.warn(err.message(), window, cx);
+                return;
+            }
+        };
+        let proxies = self.hosts.proxies().to_vec();
+        let bg_jumps = jumps.clone();
+        let bg_final = host.clone();
+        let keep_all: Vec<(Slot, String)> = overrides
+            .values()
+            .filter_map(|(_, kp)| kp.clone())
+            .collect();
+        let resume_overrides = overrides.clone();
+        let reading = crate::secret::enqueue(move || {
+            prepare_ssh_plan(bg_jumps, bg_final, proxies, overrides, None)
+        });
         self.unlocking = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(saved) = reading.await else {
+            let Ok(prep) = reading.await else {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unlocking = None;
-                match saved {
-                    Ok(Some(secret)) => {
-                        let login = login(&host, secret);
-                        this.connect(host, login, None, window, cx);
+                match prep {
+                    Ok(plan) => {
+                        if let Some(id) = in_place_id {
+                            this.connect_ssh_plan_in_place(id, host, plan, keep_all, window, cx);
+                        } else {
+                            this.connect_ssh_plan(host, plan, keep_all, window, cx);
+                        }
                     }
-                    // 读不出来就当没存过，再问一次（如果中途开了别的弹窗，不顶掉）。
-                    Ok(None) | Err(_) if !this.has_modal() => this.start_without_saved(host, window, cx),
-                    Ok(None) | Err(_) => {}
+                    Err(PlanPrepError::NeedSecret { host: need_host, is_jump_hop }) => {
+                        if !this.has_modal() {
+                            let resume = if is_jump_hop || !resume_overrides.is_empty() {
+                                Some((host, in_place_id, resume_overrides))
+                            } else {
+                                in_place_id.map(|id| (host, Some(id), resume_overrides))
+                            };
+                            this.ask_secret_for(need_host, resume, window, cx);
+                        }
+                    }
+                    Err(PlanPrepError::Failed(why)) => {
+                        let (t, d) = explain(&why);
+                        this.warn(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("{t}：{d}"),
+                                Lang::En => format!("{t}: {d}"),
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                 }
             });
         }));
     }
 
-    fn start_without_saved(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        match host.auth {
-            Auth::Password => self.ask_secret(host, window, cx),
-            // 大多数密钥没有口令，先直接试；真有口令时会停下来问。
-            Auth::Key(_) => {
-                let login = login(&host, String::new());
-                self.connect(host, login, None, window, cx);
-            }
-        }
-    }
-
-    /// “重新连接” / “重新打开”：本地终端原地重开一个；SSH 上次密码不对就直接问。
+    /// “重新连接” / “重新打开”：本地终端新开；远端已连上过则保留滚屏历史原地重连！
     pub(super) fn retry(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(id) else {
             return;
@@ -210,19 +648,118 @@ impl AppView {
             self.open_local(window, cx);
             return;
         }
+        let ever_connected = session.ever_connected;
+        let in_terminal = session.tab == Tab::Terminal;
         let was_auth_fail = matches!(
             session.status,
             Status::Failed(Failure::Auth | Failure::Passphrase { .. })
         );
-        // 会话开着的时候主机可能改过，以保存的为准。
         let host = session.host().expect("非本地会话必有主机");
         let host = self.hosts.get(host.id).unwrap_or(host).clone();
-        let ask = was_auth_fail && matches!(host.protocol, Protocol::Ssh | Protocol::Sftp);
-        if ask {
-            self.ask_secret(host, window, cx);
+        if was_auth_fail
+            && matches!(host.protocol, Protocol::Ssh | Protocol::Sftp)
+            && host.auth != Auth::Agent
+        {
+            let resume = (ever_connected && in_terminal)
+                .then(|| (host.clone(), Some(id), HopOverrides::new()));
+            self.ask_secret_for(host, resume, window, cx);
+        } else if ever_connected && in_terminal {
+            self.reconnect_in_place(id, window, cx);
         } else {
             self.start(host, window, cx);
         }
+    }
+
+    /// 断线后保留当前标签页、终端滚屏历史与文件/监控面板，原地发起重连。
+    pub(super) fn reconnect_in_place(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let host = match self.session_mut(id) {
+            Some(s) if !s.is_local() => {
+                s.reconnect = None;
+                s.pending_key = None;
+                s.pending_auth = None;
+                let h = s.host().expect("非本地会话必有主机").clone();
+                self.hosts.get(h.id).cloned().unwrap_or(h)
+            }
+            _ => return,
+        };
+        self.start_inner(host, HopOverrides::new(), Some(id), window, cx);
+    }
+
+    pub(super) fn stop_auto_reconnect(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(session) = self.session_mut(id)
+            && let Some(rc) = &mut session.reconnect
+        {
+            rc.paused = true;
+            rc._timer = None;
+            cx.notify();
+        }
+    }
+
+    fn schedule_auto_reconnect(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let auto = {
+            let Some(session) = self.session(id) else {
+                return;
+            };
+            if !session.ever_connected || session.is_local() {
+                return;
+            }
+            session
+                .host()
+                .is_some_and(|h| self.hosts.get(h.id).unwrap_or(h).ssh_opts().auto_reconnect)
+        };
+        if !auto {
+            return;
+        }
+        let Some(session) = self.session_mut(id) else {
+            return;
+        };
+        let next_attempt = session.reconnect.as_ref().map_or(1, |r| r.attempt.saturating_add(1));
+        if session.reconnect.as_ref().is_some_and(|r| r.paused)
+            || (next_attempt as usize) > RECONNECT_BACKOFF.len()
+        {
+            session.reconnect = Some(ReconnectState {
+                attempt: RECONNECT_BACKOFF.len() as u8,
+                remaining_secs: 0,
+                paused: true,
+                _timer: None,
+            });
+            return;
+        }
+        let delay = RECONNECT_BACKOFF[next_attempt as usize - 1];
+        let timer = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let action = this.update_in(cx, |this, window, cx| {
+                    let Some(s) = this.session_mut(id) else {
+                        return;
+                    };
+                    let Some(rc) = &mut s.reconnect else {
+                        return;
+                    };
+                    if rc.paused || !matches!(s.status, Status::Failed(Failure::Lost(_))) {
+                        rc._timer = None;
+                        return;
+                    }
+                    if rc.remaining_secs > 1 {
+                        rc.remaining_secs -= 1;
+                        cx.notify();
+                    } else {
+                        rc.remaining_secs = 0;
+                        rc._timer = None;
+                        this.reconnect_in_place(id, window, cx);
+                    }
+                });
+                if action.is_err() {
+                    break;
+                }
+            }
+        });
+        session.reconnect = Some(ReconnectState {
+            attempt: next_attempt,
+            remaining_secs: delay,
+            paused: false,
+            _timer: Some(timer),
+        });
     }
 
     /// 唤起系统原生 RDP 客户端（Windows: mstsc.exe，macOS: Microsoft Windows App），并记入“最近连接”。
@@ -234,7 +771,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let host_for_bg = host.clone();
-        // 先经 FIFO 钥匙串队列读完（Windows 上保证排在刚提交的写入/删除后面），再在后台线程启动客户端。
         #[cfg(windows)]
         let pw_rx = if one_time_password.as_ref().is_some_and(|p| !p.is_empty()) {
             None
@@ -382,7 +918,10 @@ impl AppView {
             status: Status::Connecting,
             link: None,
             pending_key: None,
-            keep: None,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all: Vec::new(),
             commands,
             view,
             find: None,
@@ -400,9 +939,20 @@ impl AppView {
     }
 
     pub(super) fn ask_secret(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_secret_for(host, None, window, cx);
+    }
+
+    pub(super) fn ask_secret_for(
+        &mut self,
+        host: Host,
+        resume_target: Option<(Host, Option<usize>, HopOverrides)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let hint = match host.auth {
             Auth::Password => i18n::tr("登录密码", "Login password"),
             Auth::Key(_) => i18n::tr("密钥口令", "Key passphrase"),
+            Auth::Agent => i18n::tr("登录密码", "Login password"),
         };
         let secret = Self::input(hint, "", true, window, cx);
         secret.update(cx, |input, cx| input.focus(window, cx));
@@ -415,6 +965,7 @@ impl AppView {
             remember: host.remember,
             host,
             secret,
+            resume_target,
             error: None,
             _enter,
         }));
@@ -432,7 +983,7 @@ impl AppView {
             return;
         }
         let mut host = ask.host.clone();
-        // 这台可能已经从列表里删了，那就只连接，不记密码。
+        let resume_target = ask.resume_target.clone();
         let saved = self.hosts.get(host.id).is_some();
         let changed = saved && host.remember != ask.remember;
         host.remember = saved && ask.remember;
@@ -452,30 +1003,38 @@ impl AppView {
             }
         }
         let keep = host.remember.then(|| secret.clone());
-        let login = login(&host, secret);
-        self.connect(host, login, keep, window, cx);
+        let login_val = login(&host, secret);
+        if let Some((target_host, in_place_id, mut overrides)) = resume_target {
+            // 跳板机与目标机凭据都暂存于内存，直到整条链路登录成功（Event::Connected）才写入钥匙串。
+            let kp = keep.map(|s| (Slot::of(&host), s));
+            overrides.insert(host.id, (login_val, kp));
+            self.start_inner(target_host, overrides, in_place_id, window, cx);
+        } else {
+            self.connect(host, login_val, keep, window, cx);
+        }
     }
 
-    /// keep 是登录成功后要存进钥匙串的密码。没登录成功的不存。
+    /// 兼容表单刚保存并立即连接/直连路径：SSH/SFTP 同步创建标签页并激活（供自动验收与即时反馈），跳板链与钥匙串在后台任务里解析。
     pub(super) fn connect(
         &mut self,
         host: Host,
-        login: Login,
+        login_val: Login,
         keep: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 同一台上次失败或断开的标签直接换掉，不越攒越多。
-        // 文件管理接着用原来的：开着的文件夹、没传完的都还在，点一下就能重传。
+        if !matches!(host.protocol, Protocol::Ssh | Protocol::Sftp) {
+            self.connect_non_ssh(host, window, cx);
+            return;
+        }
         let mut before: Option<(Entity<Files>, Tab)> = None;
         self.sessions.retain(|s| {
             let Some(old) = s.host() else {
                 return true;
             };
-            let keep =
+            let keep_sess =
                 old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
-            if !keep {
-                // 改过地址、端口、用户名或代理就是另一台了，不能把没传完的接着往那边传。
+            if !keep_sess {
                 let was = (&old.addr, old.port, &old.user, old.proxy_id);
                 if was == (&host.addr, host.port, &host.user, host.proxy_id)
                     && let Some(files) = s.files.clone()
@@ -483,36 +1042,26 @@ impl AppView {
                     before = Some((files, s.tab));
                 }
             }
-            keep
+            keep_sess
         });
         let is_sftp = host.protocol == Protocol::Sftp;
-        let is_telnet = host.protocol == Protocol::Telnet;
-        let is_serial = host.protocol == Protocol::Serial;
-        let is_ssh_like = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp);
-        let (files, tab) = if is_ssh_like {
-            let (f, t) = before.unwrap_or_else(|| {
-                let name = host.name.clone().into();
-                let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
-                let left = self.leftovers.entry(server).or_default().clone();
-                let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
-                (cx.new(|cx| Files::new(name, left, window, cx)), initial)
-            });
-            let t = if is_sftp { Tab::Files } else { t };
-            f.update(cx, |files, _| files.title = host.name.clone().into());
-            (Some(f), t)
-        } else {
-            (None, Tab::Terminal)
-        };
-        let _wishes = files.as_ref().map(|files| {
-            // 有同名文件要问时，弹窗画在整个窗口上。
-            cx.observe(files, |_, _, cx| cx.notify()).detach();
-            cx.subscribe_in(files, window, |this, files, wish, window, cx| {
+        let (files, tab) = before.unwrap_or_else(|| {
+            let name = host.name.clone().into();
+            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+            let left = self.leftovers.entry(server).or_default().clone();
+            let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
+            (cx.new(|cx| Files::new(name, left, window, cx)), initial)
+        });
+        let tab = if is_sftp { Tab::Files } else { tab };
+        files.update(cx, |files, _| files.title = host.name.clone().into());
+        let _wishes = Some({
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
                 this.grant(files, wish, window, cx)
             })
         });
         let monitor = (host.protocol == Protocol::Ssh).then(|| {
             let monitor = cx.new(|_| Monitor::new());
-            // 读不到时的说明画在会话页上。
             cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
             monitor
         });
@@ -520,38 +1069,119 @@ impl AppView {
         self.next_id += 1;
 
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (events, mut events_rx) = ui_mpsc::unbounded();
+        let (events, events_rx) = ui_mpsc::unbounded();
         let size = TermSize { cols: 80, rows: 24 };
         let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
         let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
-        let _view_sel = cx.subscribe(&view, move |this, _, _: &crate::term_view::SelectionChanged, cx| {
-            if this.session(id).is_some_and(|s| s.ai.open && s.ai.include_context) {
-                cx.notify();
+        let (_view_sel, _view_input, _view_menu) =
+            self.subscribe_terminal_view(id, &view, window, cx);
+
+        let kp = keep.map(|s| (Slot::of(&host), s));
+        let keep_all: Vec<(Slot, String)> = kp.iter().cloned().collect();
+        let mut overrides = HopOverrides::new();
+        overrides.insert(host.id, (login_val, kp));
+        let resume_overrides = overrides.clone();
+        let jumps_res = self
+            .hosts
+            .resolve_jump_chain(host.ssh_opts().jump_id, host.id);
+        let proxies = self.hosts.proxies().to_vec();
+        let bg_host = host.clone();
+        let resume_host = host.clone();
+        let known = self.known.clone();
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            let jumps = match jumps_res {
+                Ok(chain) => chain,
+                Err(err) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_event(id, Event::Failed(Failure::Connect(err.message())), window, cx);
+                    });
+                    return;
+                }
+            };
+            let Ok(prep) = crate::secret::enqueue(move || {
+                prepare_ssh_plan(jumps, bg_host, proxies, overrides, None)
+            })
+            .await
+            else {
+                return;
+            };
+            match prep {
+                Ok(plan) => {
+                    if is_sftp {
+                        ssh::connect_sftp_plan(plan, known, commands_rx, events);
+                    } else {
+                        ssh::connect_plan(plan, known, shared, commands_rx, events);
+                    }
+                    Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+                }
+                Err(PlanPrepError::NeedSecret { host: need_host, .. }) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if !this.has_modal() {
+                            this.ask_secret_for(
+                                need_host,
+                                Some((resume_host, Some(id), resume_overrides)),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }
+                Err(PlanPrepError::Failed(why)) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_event(id, Event::Failed(why), window, cx);
+                    });
+                }
             }
         });
-        let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
-            this.on_terminal_user_input(id, input, window, cx);
-        });
-        let _view_menu = cx.subscribe_in(
-            &view,
-            window,
-            move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
-                this.open_menu(
-                    Owner::Terminal {
-                        session: id,
-                        url: req.url.clone(),
-                    },
-                    At::Pointer(req.position),
-                    window,
-                    cx,
-                );
-            },
-        );
 
+        let include_ctx = self.settings.ai.include_context;
+        self.sessions.push(Session {
+            id,
+            kind: SessionKind::Ssh(host),
+            status: Status::Connecting,
+            link: None,
+            pending_key: None,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all,
+            commands,
+            view,
+            find: None,
+            tab,
+            files: Some(files),
+            monitor,
+            ai: AiPane::new(include_ctx),
+            _view_sel,
+            _view_input,
+            _view_menu,
+            _wishes,
+            _events,
+        });
+        self.show(Some(id), window, cx);
+    }
+
+    fn connect_non_ssh(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions.retain(|s| {
+            let Some(old) = s.host() else {
+                return true;
+            };
+            old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected)
+        });
+        let is_serial = host.protocol == Protocol::Serial;
+        let id = self.next_id;
+        self.next_id += 1;
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let (_view_sel, _view_input, _view_menu) = self.subscribe_terminal_view(id, &view, window, cx);
         let proxy_cfg = (!is_serial)
             .then(|| host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned()))
             .flatten();
-        let known = self.known.clone();
         let connect_host = host.clone();
         let screen = view.downgrade();
         let redraw = shared.clone();
@@ -573,50 +1203,18 @@ impl AppView {
                         return;
                     }
                 };
-                if is_telnet {
-                    crate::telnet::connect(
-                        crate::telnet::TelnetTarget {
-                            addr: connect_host.addr.clone(),
-                            port: connect_host.port,
-                            proxy,
-                        },
-                        shared,
-                        commands_rx,
-                        events,
-                    );
-                } else {
-                    let tgt = target(&connect_host, proxy);
-                    if is_sftp {
-                        ssh::connect_sftp(tgt, login, known, commands_rx, events);
-                    } else {
-                        ssh::connect(tgt, login, known, shared, commands_rx, events);
-                    }
-                }
+                crate::telnet::connect(
+                    crate::telnet::TelnetTarget {
+                        addr: connect_host.addr.clone(),
+                        port: connect_host.port,
+                        proxy,
+                    },
+                    shared,
+                    commands_rx,
+                    events,
+                );
             }
-            while let Some(event) = events_rx.next().await {
-                if matches!(event, Event::Wakeup) {
-                    redraw.woken();
-                    if let Some(clip) = redraw.take_osc52()
-                        && crate::term::osc52_enabled()
-                    {
-                        let _ = cx.update(|_, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
-                        });
-                    }
-                    if screen.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                    // 猛刷屏时最多一秒叫 120 次，留出时间给键盘鼠标。
-                    cx.background_executor().timer(Duration::from_millis(8)).await;
-                    continue;
-                }
-                let alive = this.update_in(cx, |this, window, cx| {
-                    this.on_event(id, event, window, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
         });
 
         let include_ctx = self.settings.ai.include_context;
@@ -626,12 +1224,176 @@ impl AppView {
             status: Status::Connecting,
             link: None,
             pending_key: None,
-            keep,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all: Vec::new(),
+            commands,
+            view,
+            find: None,
+            tab: Tab::Terminal,
+            files: None,
+            monitor: None,
+            ai: AiPane::new(include_ctx),
+            _view_sel,
+            _view_input,
+            _view_menu,
+            _wishes: None,
+            _events,
+        });
+        self.show(Some(id), window, cx);
+    }
+
+    fn reconnect_non_ssh_in_place(
+        &mut self,
+        id: usize,
+        host: Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let is_serial = host.protocol == Protocol::Serial;
+        let view = session.view.clone();
+        let shared = view.read(cx).shared_handle().clone();
+        if session.ever_connected {
+            shared.append_notice_line(i18n::tr("正在重新连接…", "Reconnecting…"));
+        }
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        shared.rebind(commands.clone(), events.clone());
+        view.update(cx, |v, _| v.rebind_commands(commands.clone()));
+        let proxy_cfg = (!is_serial)
+            .then(|| host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned()))
+            .flatten();
+        let connect_host = host.clone();
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            if is_serial {
+                let cfg = connect_host.serial.clone().unwrap_or_default();
+                crate::serial::connect(connect_host.addr.clone(), cfg, shared, commands_rx, events);
+            } else {
+                let proxy = match cx
+                    .background_executor()
+                    .spawn(async move { resolve_proxy_target(proxy_cfg) })
+                    .await
+                {
+                    Ok(proxy) => proxy,
+                    Err(why) => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.on_event(id, Event::Failed(why), window, cx);
+                        });
+                        return;
+                    }
+                };
+                crate::telnet::connect(
+                    crate::telnet::TelnetTarget {
+                        addr: connect_host.addr.clone(),
+                        port: connect_host.port,
+                        proxy,
+                    },
+                    shared,
+                    commands_rx,
+                    events,
+                );
+            }
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+        });
+        if let Some(s) = self.session_mut(id) {
+            s.kind = SessionKind::Ssh(host);
+            s.status = Status::Connecting;
+            s.link = None;
+            s.commands = commands;
+            s._events = _events;
+        }
+        self.show(Some(id), window, cx);
+    }
+
+    pub(super) fn connect_ssh_plan(
+        &mut self,
+        host: Host,
+        plan: SshPlan,
+        keep_all: Vec<(Slot, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut before: Option<(Entity<Files>, Tab)> = None;
+        self.sessions.retain(|s| {
+            let Some(old) = s.host() else {
+                return true;
+            };
+            let keep_sess =
+                old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
+            if !keep_sess {
+                let was = (&old.addr, old.port, &old.user, old.proxy_id);
+                if was == (&host.addr, host.port, &host.user, host.proxy_id)
+                    && let Some(files) = s.files.clone()
+                {
+                    before = Some((files, s.tab));
+                }
+            }
+            keep_sess
+        });
+        let is_sftp = host.protocol == Protocol::Sftp;
+        let (files, tab) = before.unwrap_or_else(|| {
+            let name = host.name.clone().into();
+            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+            let left = self.leftovers.entry(server).or_default().clone();
+            let initial = if is_sftp { Tab::Files } else { Tab::Terminal };
+            (cx.new(|cx| Files::new(name, left, window, cx)), initial)
+        });
+        let tab = if is_sftp { Tab::Files } else { tab };
+        files.update(cx, |files, _| files.title = host.name.clone().into());
+        let _wishes = Some({
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
+                this.grant(files, wish, window, cx)
+            })
+        });
+        let monitor = (host.protocol == Protocol::Ssh).then(|| {
+            let monitor = cx.new(|_| Monitor::new());
+            cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
+            monitor
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let (_view_sel, _view_input, _view_menu) = self.subscribe_terminal_view(id, &view, window, cx);
+        let known = self.known.clone();
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            if is_sftp {
+                ssh::connect_sftp_plan(plan, known, commands_rx, events);
+            } else {
+                ssh::connect_plan(plan, known, shared, commands_rx, events);
+            }
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+        });
+
+        let include_ctx = self.settings.ai.include_context;
+        self.sessions.push(Session {
+            id,
+            kind: SessionKind::Ssh(host),
+            status: Status::Connecting,
+            link: None,
+            pending_key: None,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all,
             commands,
             view,
             find: None,
             tab,
-            files,
+            files: Some(files),
             monitor,
             ai: AiPane::new(include_ctx),
             _view_sel,
@@ -643,25 +1405,159 @@ impl AppView {
         self.show(Some(id), window, cx);
     }
 
-    fn on_event(&mut self, id: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
-        let front = self.active == Some(id) && !self.has_modal();
-        let Some(session) = self.session_mut(id) else {
+    pub(super) fn connect_ssh_plan_in_place(
+        &mut self,
+        id: usize,
+        host: Host,
+        plan: SshPlan,
+        keep_all: Vec<(Slot, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(id) else {
             return;
         };
+        let is_sftp = host.protocol == Protocol::Sftp;
+        let view = session.view.clone();
+        let shared = view.read(cx).shared_handle().clone();
+        if session.ever_connected {
+            shared.append_notice_line(i18n::tr("正在重新连接…", "Reconnecting…"));
+        }
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        shared.rebind(commands.clone(), events.clone());
+        view.update(cx, |v, _| v.rebind_commands(commands.clone()));
+        let known = self.known.clone();
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            if is_sftp {
+                ssh::connect_sftp_plan(plan, known, commands_rx, events);
+            } else {
+                ssh::connect_plan(plan, known, shared, commands_rx, events);
+            }
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+        });
+        if let Some(s) = self.session_mut(id) {
+            s.kind = SessionKind::Ssh(host);
+            s.status = Status::Connecting;
+            s.link = None;
+            s.pending_key = None;
+            s.pending_auth = None;
+            s.keep_all = keep_all;
+            s.commands = commands;
+            s._events = _events;
+        }
+        self.show(Some(id), window, cx);
+    }
+
+    fn subscribe_terminal_view(
+        &mut self,
+        id: usize,
+        view: &Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Subscription, Subscription, Subscription) {
+        let sel = cx.subscribe(view, move |this, _, _: &crate::term_view::SelectionChanged, cx| {
+            if this.session(id).is_some_and(|s| s.ai.open && s.ai.include_context) {
+                cx.notify();
+            }
+        });
+        let input = cx.subscribe_in(view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
+            this.on_terminal_user_input(id, input, window, cx);
+        });
+        let menu = cx.subscribe_in(
+            view,
+            window,
+            move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
+                this.open_menu(
+                    Owner::Terminal {
+                        session: id,
+                        url: req.url.clone(),
+                    },
+                    At::Pointer(req.position),
+                    window,
+                    cx,
+                );
+            },
+        );
+        (sel, input, menu)
+    }
+
+    async fn pump_session_events(
+        id: usize,
+        screen: gpui::WeakEntity<TerminalView>,
+        redraw: Arc<Shared>,
+        mut events_rx: ui_mpsc::UnboundedReceiver<Event>,
+        this: gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) {
+        while let Some(event) = events_rx.next().await {
+            if matches!(event, Event::Wakeup) {
+                redraw.woken();
+                if let Some(clip) = redraw.take_osc52()
+                    && crate::term::osc52_enabled()
+                {
+                    let _ = cx.update(|_, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                    });
+                }
+                if screen.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(8)).await;
+                continue;
+            }
+            let alive = this.update_in(cx, |this, window, cx| {
+                this.on_event(id, event, window, cx);
+            });
+            if alive.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn on_event(&mut self, id: usize, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let front = self.active == Some(id) && !self.has_modal();
         match event {
-            Event::ConfirmKey(pending) => session.pending_key = Some(pending),
+            Event::PromptAuth(pending) => {
+                self.open_session_auth_modal(id, pending, window, cx);
+                return;
+            }
+            Event::ConfirmKey(pending) => {
+                if let Some(session) = self.session_mut(id) {
+                    session.pending_key = Some(pending);
+                }
+            }
             Event::LocalStarted(shell) => {
-                session.status = Status::Connected;
-                if let SessionKind::Local { shell: slot } = &mut session.kind {
-                    *slot = shell;
+                if let Some(session) = self.session_mut(id) {
+                    session.status = Status::Connected;
+                    session.ever_connected = true;
+                    if let SessionKind::Local { shell: slot } = &mut session.kind {
+                        *slot = shell;
+                    }
                 }
                 if front {
                     self.show(Some(id), window, cx);
                 }
             }
             Event::StreamConnected => {
-                session.status = Status::Connected;
-                let host_id = session.host().map(|h| h.id);
+                let host_id = if let Some(session) = self.session_mut(id) {
+                    let was_reconnected = session.ever_connected;
+                    session.status = Status::Connected;
+                    session.ever_connected = true;
+                    session.reconnect = None;
+                    if was_reconnected {
+                        session
+                            .view
+                            .read(cx)
+                            .shared_handle()
+                            .append_notice_line(i18n::tr("已重新连接", "Reconnected"));
+                    }
+                    session.host().map(|h| h.id)
+                } else {
+                    None
+                };
                 if let Some(hid) = host_id
                     && self.broken.is_none()
                 {
@@ -673,22 +1569,38 @@ impl AppView {
                 }
             }
             Event::Connected(link) => {
-                session.status = Status::Connected;
-                session.link = Some(link.clone());
-                let tab = session.tab;
-                let files = session.files.clone();
-                let monitor = session.monitor.clone();
-                let ssh_host = session.host().cloned();
-                if let Some(ref host) = ssh_host {
-                    let slot = Slot::of(host);
-                    if let Some(secret) = session.keep.take() {
-                        self.keep(slot, secret, window, cx);
+                let (tab, files, monitor, ssh_host, keep_secret) = {
+                    let Some(session) = self.session_mut(id) else {
+                        return;
+                    };
+                    let was_reconnected = session.ever_connected;
+                    session.status = Status::Connected;
+                    session.ever_connected = true;
+                    session.reconnect = None;
+                    session.link = Some(link.clone());
+                    if was_reconnected && session.tab == Tab::Terminal {
+                        session
+                            .view
+                            .read(cx)
+                            .shared_handle()
+                            .append_notice_line(i18n::tr("已重新连接", "Reconnected"));
                     }
-                    if self.broken.is_none() {
-                        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                        // “最近连接”没记上不值得打断用户。
-                        let _ = self.hosts.touch(host.id, now.map_or(0, |now| now.as_secs()));
-                    }
+                    (
+                        session.tab,
+                        session.files.clone(),
+                        session.monitor.clone(),
+                        session.host().cloned(),
+                        std::mem::take(&mut session.keep_all),
+                    )
+                };
+                for (slot, secret) in keep_secret {
+                    self.keep(slot, secret, window, cx);
+                }
+                if let Some(ref host) = ssh_host
+                    && self.broken.is_none()
+                {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    let _ = self.hosts.touch(host.id, now.map_or(0, |now| now.as_secs()));
                 }
                 if let Some(monitor) = monitor {
                     monitor.update(cx, |monitor, cx| {
@@ -711,16 +1623,30 @@ impl AppView {
                 }
             }
             Event::Closed => {
-                session.status = Status::Closed;
-                session.let_go(cx);
+                if let Some(session) = self.session_mut(id) {
+                    session.status = Status::Closed;
+                    session.pending_auth = None;
+                    session.reconnect = None;
+                    session.let_go(cx);
+                }
             }
             Event::Failed(why) => {
                 let ask = front && matches!(why, Failure::Passphrase { .. });
-                let host = session.host().cloned();
-                session.pending_key = None;
-                session.keep = None;
-                session.status = Status::Failed(why);
-                session.let_go(cx);
+                let is_lost = matches!(why, Failure::Lost(_));
+                let host = if let Some(session) = self.session_mut(id) {
+                    let h = session.host().cloned();
+                    session.pending_key = None;
+                    session.pending_auth = None;
+                    session.keep_all.clear();
+                    session.status = Status::Failed(why);
+                    session.let_go(cx);
+                    h
+                } else {
+                    None
+                };
+                if is_lost {
+                    self.schedule_auto_reconnect(id, window, cx);
+                }
                 if ask && let Some(host) = host {
                     self.ask_secret(host, window, cx);
                 }
@@ -798,6 +1724,34 @@ impl AppView {
                         match i18n::live() {
                             Lang::ZhCn => format!("旧密码没能从钥匙串里删掉：{err}"),
                             Lang::En => format!("Failed to remove old password from OS keychain: {err}"),
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 删除 TOTP 动态口令密钥槽位（确认没有其他启用 TOTP 的主机共享同一槽位）。
+    pub(super) fn forget_totp(&self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .hosts
+            .hosts()
+            .iter()
+            .any(|host| host.ssh_opts().has_totp && Slot::of_totp(host) == slot)
+        {
+            return;
+        }
+        let deleting = crate::secret::enqueue(move || slot.delete());
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Err(err)) = deleting.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.warn(
+                        match i18n::live() {
+                            Lang::ZhCn => format!("旧 TOTP 密钥没能从钥匙串里删掉：{err}"),
+                            Lang::En => format!("Failed to remove old TOTP secret from OS keychain: {err}"),
                         },
                         window,
                         cx,

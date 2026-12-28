@@ -67,7 +67,17 @@ impl Slot {
                 format!("password {}@[{addr}]:{}", host.user, host.port)
             }
             Auth::Key(path) => format!("key {path}"),
+            Auth::Agent => {
+                let addr = normalize_addr(&host.addr).to_ascii_lowercase();
+                format!("agent-unused {}@[{addr}]:{}", host.user, host.port)
+            }
         })
+    }
+
+    /// 2FA / TOTP 动态口令密钥独立槽位，仅存于系统钥匙串，与登录密码/密钥口令严格隔离。
+    pub fn of_totp(host: &Host) -> Self {
+        let addr = normalize_addr(&host.addr).to_ascii_lowercase();
+        Self(format!("totp {}@[{addr}]:{}", host.user, host.port))
     }
 
     pub fn of_proxy(proxy: &Proxy) -> Self {
@@ -217,6 +227,7 @@ mod tests {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: true,
             last: None,
         };
@@ -277,6 +288,16 @@ mod tests {
         assert_ne!(st_a, sp_a);
         assert_ne!(st_a, Slot::of_sync_token("https://other.example.com", "ops@example.com"));
         assert_ne!(st_a, ai_a);
+
+        // TOTP 密钥槽位与密码、密钥、RDP、代理、AI、云同步令牌全部隔离。
+        let totp_a = Slot::of_totp(&host);
+        assert_eq!(totp_a, Slot::of_totp(&Host { id: 9, name: "丙".into(), addr: "example.com".into(), ..host.clone() }));
+        assert_ne!(totp_a, slot);
+        assert_ne!(totp_a, Slot::of(&rdp_host));
+        assert_ne!(totp_a, pslot);
+        assert_ne!(totp_a, ai_a);
+        assert_ne!(totp_a, st_a);
+        assert_ne!(totp_a, Slot::of(&Host { auth: Auth::Agent, ..host }));
     }
 
     #[test]

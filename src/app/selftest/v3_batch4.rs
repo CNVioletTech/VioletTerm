@@ -715,6 +715,7 @@ pub async fn pose(
                     auth: Auth::Password,
                     serial: None,
                     rdp: None,
+                    ssh: None,
                     remember: false,
                     last: None,
                 });

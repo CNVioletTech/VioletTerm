@@ -1,16 +1,21 @@
 //! 新建和编辑连接：填表、检查、保存、测试连接；还有新建分组和给分组改名。
 
 use super::{
-    connect::{explain, login, resolve_proxy_target, target},
+    connect::{AuthModalState, PlanPrepError, explain, login, prepare_ssh_plan},
     proxy::ProxyModal,
     *,
 };
 use crate::{
+    agent::{self, AgentStatus},
     i18n::{self, Lang},
     rdp::{self, DISPLAY_OPTIONS},
     secret::Slot,
     serial::{self, BAUD_RATES, SerialPortInfo},
-    store::{Auth, Protocol, RdpConfig, RdpDisplay, SerialConfig, SerialFlow, SerialParity},
+    store::{
+        Auth, DEFAULT_KEEPALIVE_SECS, MAX_KEEPALIVE_SECS, Protocol, RdpConfig, RdpDisplay,
+        SerialConfig, SerialFlow, SerialParity, SshOptions,
+    },
+    totp,
 };
 use gpui::{PathPromptOptions, ScrollHandle};
 use gpui_component::{IndexPath, select::{SelectEvent, SelectState}};
@@ -34,6 +39,15 @@ pub(super) struct Form {
     pub proxy_ids: Vec<Option<u64>>,
     pub proxy_sub: Subscription,
     pub proxy_modal: Option<ProxyModal>,
+    pub jump: Choice,
+    pub jump_ids: Vec<Option<u64>>,
+    pub forward_agent: bool,
+    pub agent_status: AgentStatus,
+    pub totp: Entity<InputState>,
+    pub totp_has_saved: bool,
+    pub totp_clear_saved: bool,
+    pub keepalive: Entity<InputState>,
+    pub auto_reconnect: bool,
     pub password: Entity<InputState>,
     pub key_file: Entity<InputState>,
     pub passphrase: Entity<InputState>,
@@ -63,13 +77,56 @@ pub(super) struct Form {
 }
 
 impl Form {
+    pub fn self_host_id(&self) -> u64 {
+        self.old.as_ref().map_or(0, |h| h.id)
+    }
+
     pub fn uses_key(&self, cx: &App) -> bool {
         self.auth.read(cx).selected_index(cx).is_some_and(|at| at.row == 1)
+    }
+
+    pub fn uses_agent(&self, cx: &App) -> bool {
+        self.auth.read(cx).selected_index(cx).is_some_and(|at| at.row == 2)
     }
 
     pub fn selected_proxy_id(&self, cx: &App) -> Option<u64> {
         let row = self.proxy.read(cx).selected_index(cx)?.row;
         self.proxy_ids.get(row).copied().flatten()
+    }
+
+    pub fn selected_jump_id(&self, cx: &App) -> Option<u64> {
+        let row = self.jump.read(cx).selected_index(cx)?.row;
+        self.jump_ids.get(row).copied().flatten()
+    }
+
+    pub fn totp_slot_still_saved(&self, cx: &App) -> bool {
+        if !self.totp_has_saved || self.totp_clear_saved {
+            return false;
+        }
+        let Some(old) = self.old.as_ref() else {
+            return false;
+        };
+        if !matches!(old.protocol, Protocol::Ssh | Protocol::Sftp) || !old.ssh_opts().has_totp {
+            return false;
+        }
+        let addr = crate::store::normalize_addr(self.addr.read(cx).value().trim());
+        let port = self.port.read(cx).value().trim().parse::<u16>().unwrap_or(0);
+        let user = self.user.read(cx).value().trim().to_string();
+        let probe = Host {
+            addr,
+            port,
+            user,
+            ..old.clone()
+        };
+        Slot::of_totp(old) == Slot::of_totp(&probe)
+    }
+
+    pub fn totp_placeholder(&self, cx: &App) -> &'static str {
+        if self.totp_slot_still_saved(cx) {
+            i18n::tr("留空则保留已存密钥（已存钥匙串）", "Leave blank to keep saved secret")
+        } else {
+            i18n::tr("Base32 密钥或 otpauth:// 链接（可选）", "Base32 secret or otpauth:// URI (optional)")
+        }
     }
 
     pub fn editing(&self) -> bool {
@@ -168,7 +225,9 @@ impl Form {
 pub(super) struct Test {
     pub state: TestState,
     pub pending_key: Option<PendingKey>,
+    pub pending_auth: Option<AuthModalState>,
     pub server: String,
+    pub via_jump: bool,
     /// 从什么时候开始算耗时。用户核对指纹花的时间不算。
     since: Instant,
     abort: Option<tokio::task::AbortHandle>,
@@ -228,11 +287,41 @@ impl AppView {
         };
         let group = group_keys.iter().position(|name| *name == group).unwrap_or(0);
         let get = |read: fn(&Host) -> String| old.as_ref().map(read).unwrap_or_default();
-        let key = get(|host| match &host.auth {
-            Auth::Key(path) => path.clone(),
-            Auth::Password => String::new(),
-        });
+        let (auth_idx, key) = match old.as_ref().map(|h| &h.auth) {
+            Some(Auth::Key(path)) => (1usize, path.clone()),
+            Some(Auth::Agent) => (2usize, String::new()),
+            _ => (0usize, String::new()),
+        };
         let protocol = old.as_ref().map_or(Protocol::Ssh, |host| host.protocol);
+        let ssh_opts = old.as_ref().map(Host::ssh_opts).unwrap_or_default();
+        let self_id = old.as_ref().map_or(0, |h| h.id);
+        let (jump_labels, jump_ids) = self.jump_options(self_id);
+        let jump_selected = ssh_opts
+            .jump_id
+            .and_then(|jid| jump_ids.iter().position(|id| *id == Some(jid)))
+            .unwrap_or(0);
+        let jump = Self::choice(jump_labels, jump_selected, window, cx);
+        let agent_status = agent::detect_status();
+        let totp_has_saved = old
+            .as_ref()
+            .is_some_and(|h| matches!(h.protocol, Protocol::Ssh | Protocol::Sftp) && h.ssh_opts().has_totp);
+        let totp_hint = if totp_has_saved {
+            i18n::tr("留空则保留已存密钥（已存钥匙串）", "Leave blank to keep saved secret")
+        } else {
+            i18n::tr("Base32 密钥或 otpauth:// 链接（可选）", "Base32 secret or otpauth:// URI (optional)")
+        };
+        let totp_input = Self::input(totp_hint, "", true, window, cx);
+        let keepalive_initial = ssh_opts
+            .keepalive_secs
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_KEEPALIVE_SECS.to_string());
+        let keepalive = Self::input("30", &keepalive_initial, false, window, cx);
+        let has_ssh_adv = matches!(protocol, Protocol::Ssh | Protocol::Sftp)
+            && (ssh_opts.jump_id.is_some()
+                || ssh_opts.has_totp
+                || ssh_opts.keepalive_secs.is_some()
+                || ssh_opts.auto_reconnect
+                || ssh_opts.forward_agent);
         let port = match (&old, protocol) {
             (_, Protocol::Serial) => String::new(),
             (Some(host), _) if host.port > 0 => host.port.to_string(),
@@ -411,8 +500,9 @@ impl AppView {
                 vec![
                     i18n::tr("密码", "Password").into(),
                     i18n::tr("密钥文件", "Private Key").into(),
+                    i18n::tr("SSH Agent（本机密钥代理）", "SSH Agent (local key agent)").into(),
                 ],
-                !key.is_empty() as usize,
+                auth_idx,
                 window,
                 cx,
             ),
@@ -420,6 +510,15 @@ impl AppView {
             proxy_ids,
             proxy_sub,
             proxy_modal: None,
+            jump,
+            jump_ids,
+            forward_agent: ssh_opts.forward_agent,
+            agent_status,
+            totp: totp_input,
+            totp_has_saved,
+            totp_clear_saved: false,
+            keepalive,
+            auto_reconnect: ssh_opts.auto_reconnect,
             password: Self::input(i18n::tr("登录密码", "Login password"), "", true, window, cx),
             passphrase: Self::input(
                 i18n::tr("没设口令就空着", "Leave blank if unencrypted"),
@@ -446,7 +545,7 @@ impl AppView {
             rdp_admin: rdp_cfg.admin_session,
             rdp_client_found,
             remember: old.as_ref().is_none_or(|host| host.remember),
-            advanced: !key.is_empty() || has_proxy || serial_non_default || rdp_non_default,
+            advanced: !key.is_empty() || has_proxy || has_ssh_adv || serial_non_default || rdp_non_default,
             scroll: ScrollHandle::new(),
             key_file: Self::input(i18n::tr("私钥文件的位置", "Path to private key"), &key, false, window, cx),
             test: None,
@@ -465,6 +564,8 @@ impl AppView {
             &form.serial_device,
             &form.rdp_user,
             &form.rdp_password,
+            &form.totp,
+            &form.keepalive,
         ];
         let mut _events: Vec<_> = inputs
             .into_iter()
@@ -472,8 +573,10 @@ impl AppView {
             .map(|(idx, input)| {
                 let is_addr = idx == 1;
                 let is_port = idx == 2;
+                let is_user = idx == 3;
                 let is_rdp_user = idx == 8;
                 let is_rdp_pw = idx == 9;
+                let is_totp = idx == 10;
                 cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
                     match event {
                         InputEvent::PressEnter { .. } => this.submit_form(true, window, cx),
@@ -492,8 +595,17 @@ impl AppView {
                             {
                                 f.rdp_clear_saved = false;
                             }
+                            if is_totp
+                                && let Some(Dialog::Form(f)) = &mut this.dialog
+                                && !f.totp.read(cx).value().is_empty()
+                            {
+                                f.totp_clear_saved = false;
+                            }
                             if is_addr || is_port || is_rdp_user || is_rdp_pw {
                                 this.sync_rdp_pw_placeholder(window, cx);
+                            }
+                            if is_addr || is_port || is_user || is_totp {
+                                this.sync_totp_placeholder(window, cx);
                             }
                             this.drop_test(cx);
                         }
@@ -504,6 +616,7 @@ impl AppView {
             .collect();
         for ch in [
             &form.auth,
+            &form.jump,
             &form.serial_baud,
             &form.serial_data_bits,
             &form.serial_parity,
@@ -516,6 +629,45 @@ impl AppView {
         self.unlocking = None;
         form.name.update(cx, |input, cx| input.focus(window, cx));
         self.dialog = Some(Dialog::Form(Form { _events, ..form }));
+        cx.notify();
+    }
+
+    fn jump_options(&self, self_id: u64) -> (Vec<SharedString>, Vec<Option<u64>>) {
+        let mut labels: Vec<SharedString> = vec![i18n::tr("直连（不使用跳板机）", "Direct (no jump host)").into()];
+        let mut ids: Vec<Option<u64>> = vec![None];
+        for h in self.hosts.hosts().iter().filter(|h| h.protocol == Protocol::Ssh) {
+            if self_id != 0 && (h.id == self_id || self.hosts.would_create_jump_cycle(self_id, h.id)) {
+                continue;
+            }
+            let label = match i18n::live() {
+                Lang::ZhCn => format!("{}（{}@{}:{}）", h.name, h.user, h.addr, h.port),
+                Lang::En => format!("{} ({}@{}:{})", h.name, h.user, h.addr, h.port),
+            };
+            labels.push(label.into());
+            ids.push(Some(h.id));
+        }
+        (labels, ids)
+    }
+
+    pub(super) fn sync_totp_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Form(form)) = &self.dialog else {
+            return;
+        };
+        let hint = form.totp_placeholder(cx);
+        form.totp
+            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+    }
+
+    pub(super) fn clear_totp_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &mut self.dialog {
+            Some(Dialog::Form(form)) => {
+                form.totp_clear_saved = true;
+                form.totp.clone()
+            }
+            _ => return,
+        };
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.sync_totp_placeholder(window, cx);
         cx.notify();
     }
 
@@ -652,8 +804,8 @@ impl AppView {
         }
     }
 
-    /// 读出填好的主机和密码（或口令）。没填对就说哪里不对。
-    fn read_form(&self, form: &Form, cx: &App) -> Result<(Host, String), String> {
+    /// 读出填好的主机、主凭据与可选 TOTP 密钥。没填对就说哪里不对。
+    fn read_form(&self, form: &Form, cx: &App) -> Result<(Host, String, Option<String>), String> {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let or = |text: String, other: &str| if text.is_empty() { other.to_string() } else { text };
         let group = form
@@ -679,10 +831,11 @@ impl AppView {
                 auth: Auth::Password,
                 serial: Some(serial_cfg),
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: form.old.as_ref().and_then(|old| old.last),
             };
-            return Ok((host, String::new()));
+            return Ok((host, String::new(), None));
         }
 
         let addr = crate::store::normalize_addr(&read(&form.addr));
@@ -713,10 +866,11 @@ impl AppView {
                 auth: Auth::Password,
                 serial: None,
                 rdp: Some(rdp_cfg),
+                ssh: None,
                 remember: form.remember && !form.rdp_clear_saved,
                 last: form.old.as_ref().and_then(|old| old.last),
             };
-            return Ok((host, secret));
+            return Ok((host, secret, None));
         }
 
         if form.protocol == Protocol::Telnet {
@@ -732,27 +886,94 @@ impl AppView {
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: form.old.as_ref().and_then(|old| old.last),
             };
-            return Ok((host, String::new()));
+            return Ok((host, String::new(), None));
         }
 
         let user = read(&form.user);
         if user.is_empty() {
             return Err(i18n::tr("用户名没填", "Username is required").into());
         }
-        let (auth, secret) = if form.uses_key(cx) {
+        if user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+        {
+            return Err(i18n::tr(
+                "用户名不能包含空格、逗号或控制字符",
+                "Username cannot contain spaces, commas, or control characters",
+            )
+            .into());
+        }
+        let (auth, secret, remember) = if form.uses_agent(cx) {
+            (Auth::Agent, String::new(), false)
+        } else if form.uses_key(cx) {
             let path = read(&form.key_file);
             if path.is_empty() {
                 return Err(i18n::tr("密钥文件没选", "Please select a private key file").into());
             }
-            (Auth::Key(path), &form.passphrase)
+            (Auth::Key(path), form.passphrase.read(cx).value().to_string(), form.remember)
         } else {
-            (Auth::Password, &form.password)
+            (Auth::Password, form.password.read(cx).value().to_string(), form.remember)
         };
+
+        let self_id = form.self_host_id();
+        let jump_id = form.selected_jump_id(cx);
+        if let Err(err) = self.hosts.resolve_jump_chain(jump_id, self_id) {
+            return Err(err.message());
+        }
+
+        let raw_keepalive = read(&form.keepalive);
+        let keepalive_secs = if raw_keepalive.is_empty() {
+            None
+        } else {
+            let val = raw_keepalive.parse::<u16>().map_err(|_| {
+                match i18n::live() {
+                    Lang::ZhCn => format!("心跳间隔请填 0 到 {MAX_KEEPALIVE_SECS} 的数字（0 为关闭）"),
+                    Lang::En => format!("Keepalive must be 0 to {MAX_KEEPALIVE_SECS} seconds (0 disables)"),
+                }
+            })?;
+            if val > MAX_KEEPALIVE_SECS {
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("心跳间隔请填 0 到 {MAX_KEEPALIVE_SECS} 的数字（0 为关闭）"),
+                    Lang::En => format!("Keepalive must be 0 to {MAX_KEEPALIVE_SECS} seconds (0 disables)"),
+                });
+            }
+            (val != DEFAULT_KEEPALIVE_SECS).then_some(val)
+        };
+
+        let raw_totp = read(&form.totp);
+        let new_totp = if raw_totp.is_empty() {
+            None
+        } else {
+            Some(totp::validate_and_normalize(&raw_totp)?)
+        };
+        let keep_old_totp = form.old.as_ref().is_some_and(|old| {
+            !form.totp_clear_saved
+                && old.ssh_opts().has_totp
+                && Slot::of_totp(old)
+                    == Slot::of_totp(&Host {
+                        addr: addr.clone(),
+                        port,
+                        user: user.clone(),
+                        ..old.clone()
+                    })
+        });
+        let has_totp = new_totp.is_some() || keep_old_totp;
+        let forward_agent = form.protocol == Protocol::Ssh && form.forward_agent;
+        let ssh = SshOptions {
+            jump_id,
+            forward_agent,
+            has_totp,
+            keepalive_secs,
+            auto_reconnect: form.auto_reconnect,
+        }
+        .normalized();
+
         let host = Host {
-            id: form.old.as_ref().map_or(0, |old| old.id),
+            id: self_id,
             name: or(read(&form.name), &addr),
             addr,
             port,
@@ -763,10 +984,11 @@ impl AppView {
             auth,
             serial: None,
             rdp: None,
-            remember: form.remember,
+            ssh,
+            remember,
             last: form.old.as_ref().and_then(|old| old.last),
         };
-        Ok((host, secret.read(cx).value().to_string()))
+        Ok((host, secret, new_totp))
     }
 
     pub(super) fn submit_form(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -779,14 +1001,13 @@ impl AppView {
         let old = form.old.clone();
         let clear_saved = form.rdp_clear_saved;
         let read = self.read_form(form, cx);
-        let saved = read.and_then(|(mut host, secret)| {
+        let saved = read.and_then(|(mut host, secret, new_totp)| {
             let needs_ssh_pw = matches!(host.protocol, Protocol::Ssh | Protocol::Sftp)
                 && host.auth == Auth::Password;
             let same_slot = old.as_ref().is_some_and(|old| {
                 old.remember && host.remember && Slot::of(old) == Slot::of(&host)
             });
             if host.protocol == Protocol::Rdp && secret.is_empty() {
-                // RDP 密码可选：新建不填密码或改了端点/点了清除时，不虚标“已记住密码”。
                 host.remember = same_slot && !clear_saved;
             }
             if connect && secret.is_empty() && needs_ssh_pw && !same_slot {
@@ -802,9 +1023,9 @@ impl AppView {
                 Lang::ZhCn => format!("没存下来：{err}"),
                 Lang::En => format!("Failed to save: {err}"),
             })?;
-            Ok((host, secret))
+            Ok((host, secret, new_totp))
         });
-        let (host, secret) = match saved {
+        let (host, secret, new_totp) = match saved {
             Ok(saved) => saved,
             Err(problem) => return self.edit_form(cx, |form| form.error = Some(problem.into())),
         };
@@ -815,15 +1036,43 @@ impl AppView {
                 || old.port != host.port
                 || old.user != host.user
                 || old.proxy_id != host.proxy_id
+                || old.auth != host.auth
+                || old.ssh != host.ssh
         });
         if host.protocol != Protocol::Ssh || endpoint_changed {
-            self.stop_forwards_for_host(host.id, cx);
+            let mut affected = vec![host.id];
+            for other in self.hosts.hosts() {
+                if other.id == host.id {
+                    continue;
+                }
+                if self
+                    .hosts
+                    .resolve_jump_chain(other.ssh_opts().jump_id, other.id)
+                    .is_ok_and(|chain| chain.iter().any(|jh| jh.id == host.id))
+                {
+                    affected.push(other.id);
+                }
+            }
+            for hid in affected {
+                self.stop_forwards_for_host(hid, cx);
+            }
         }
         // 改了地址、用户名或者不再记住：旧的那份密码没用了。
-        if let Some(old) = old.filter(|old| old.remember)
-            && (!host.remember || Slot::of(&old) != Slot::of(&host))
+        if let Some(ref old) = old
+            && old.remember
+            && (!host.remember || Slot::of(old) != Slot::of(&host))
         {
-            self.forget(Slot::of(&old), window, cx);
+            self.forget(Slot::of(old), window, cx);
+        }
+        // 同步 TOTP 密钥槽位（写新清旧，绝不落 hosts.json）。
+        if let Some(totp_sec) = new_totp {
+            self.keep_saved(Slot::of_totp(&host), totp_sec, window, cx);
+        }
+        if let Some(ref old) = old
+            && old.ssh_opts().has_totp
+            && (!host.ssh_opts().has_totp || Slot::of_totp(old) != Slot::of_totp(&host))
+        {
+            self.forget_totp(Slot::of_totp(old), window, cx);
         }
         if host.protocol == Protocol::Rdp {
             if host.remember && !secret.is_empty() {
@@ -887,7 +1136,7 @@ impl AppView {
         if form.proxy_modal.is_some() {
             return;
         }
-        let (host, secret) = match self.read_form(form, cx) {
+        let (host, secret, new_totp) = match self.read_form(form, cx) {
             Ok(read) => read,
             Err(why) => return self.edit_form(cx, |form| form.error = Some(why.into())),
         };
@@ -919,7 +1168,9 @@ impl AppView {
                 form.test = Some(Test {
                     state: TestState::Running,
                     pending_key: None,
+                    pending_auth: None,
                     server,
+                    via_jump: false,
                     since: Instant::now(),
                     abort: Some(abort),
                     _events,
@@ -952,7 +1203,9 @@ impl AppView {
                 form.test = Some(Test {
                     state: TestState::Running,
                     pending_key: None,
+                    pending_auth: None,
                     server,
+                    via_jump: false,
                     since: Instant::now(),
                     abort: None,
                     _events,
@@ -973,83 +1226,162 @@ impl AppView {
                 form.error = Some(i18n::tr("密码没填", "Password is required").into())
             });
         }
+        let is_telnet = host.protocol == Protocol::Telnet;
+        let via_jump = !is_telnet && host.ssh_opts().jump_id.is_some();
+        let jumps = if is_telnet {
+            Vec::new()
+        } else {
+            match self.hosts.resolve_jump_chain(host.ssh_opts().jump_id, host.id) {
+                Ok(c) => c,
+                Err(err) => {
+                    return self.edit_form(cx, |form| form.error = Some(err.message().into()));
+                }
+            }
+        };
+        let proxies = self.hosts.proxies().to_vec();
         let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
-        let reading = cx.background_executor().spawn(async move {
-            let secret = slot.and_then(|slot| slot.read().ok().flatten()).unwrap_or(secret);
-            let proxy = resolve_proxy_target(proxy_cfg);
-            (secret, proxy)
-        });
         let known = self.known.clone();
         let server = format!("{}:{}", host.addr, host.port);
+        let bg_host = host.clone();
+        let bg_totp = new_totp.map(zeroize::Zeroizing::new);
         let _events = cx.spawn_in(window, async move |this, cx| {
-            let (secret, proxy) = reading.await;
-            let proxy = match proxy {
-                Ok(proxy) => proxy,
-                Err(why) => {
-                    let (title, detail) = explain(&why);
-                    let _ = this.update(cx, |this, cx| {
-                        this.edit_form(cx, |form| {
-                            if let Some(test) = &mut form.test {
-                                test.pending_key = None;
-                                test.state = TestState::Failed(
-                                    match i18n::live() {
-                                        Lang::ZhCn => format!("{title}：{detail}"),
-                                        Lang::En => format!("{title}: {detail}"),
-                                    }
-                                    .into(),
-                                );
-                                form.scroll.scroll_to_bottom();
-                            }
-                        })
-                    });
-                    return;
-                }
-            };
-            // 读钥匙串时系统可能弹窗，等用户点“允许”的时间不算。
-            let _ = this.update(cx, |this, cx| {
-                this.edit_form(cx, |form| {
-                    form.test.iter_mut().for_each(|test| test.since = Instant::now())
-                })
-            });
             let (events, mut events_rx) = ui_mpsc::unbounded();
-            if host.protocol == Protocol::Telnet {
+            if is_telnet {
+                let proxy = match cx
+                    .background_executor()
+                    .spawn(async move { super::connect::resolve_proxy_target(proxy_cfg) })
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(why) => {
+                        let (title, detail) = explain(&why);
+                        let _ = this.update(cx, |this, cx| {
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.state = TestState::Failed(
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("{title}：{detail}"),
+                                            Lang::En => format!("{title}: {detail}"),
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            })
+                        });
+                        return;
+                    }
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.edit_form(cx, |form| {
+                        form.test.iter_mut().for_each(|test| test.since = Instant::now())
+                    })
+                });
                 crate::telnet::test(
                     crate::telnet::TelnetTarget {
-                        addr: host.addr.clone(),
-                        port: host.port,
+                        addr: bg_host.addr.clone(),
+                        port: bg_host.port,
                         proxy,
                     },
                     events,
                 );
             } else {
-                let login = login(&host, secret);
-                ssh::test(host.protocol, target(&host, proxy), login, known, events);
+                let mut overrides = super::connect::HopOverrides::new();
+                if !secret.is_empty() {
+                    overrides.insert(bg_host.id, (login(&bg_host, secret), None));
+                }
+                let prep_rx = crate::secret::enqueue(move || {
+                    prepare_ssh_plan(jumps, bg_host, proxies, overrides, bg_totp)
+                });
+                let Ok(prep_res) = prep_rx.await else {
+                    return;
+                };
+                let plan = match prep_res {
+                    Ok(plan) => plan,
+                    Err(PlanPrepError::NeedSecret { host: need_host, .. }) => {
+                        let msg = match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "跳板机「{}」未保存密码，请先为其保存密码或改用密钥 / SSH Agent",
+                                need_host.name
+                            ),
+                            Lang::En => format!(
+                                "Jump host \"{}\" has no saved password. Save one or switch it to key / SSH Agent first.",
+                                need_host.name
+                            ),
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.state = TestState::Failed(msg.into());
+                                }
+                            })
+                        });
+                        return;
+                    }
+                    Err(PlanPrepError::Failed(why)) => {
+                        let (title, detail) = explain(&why);
+                        let _ = this.update(cx, |this, cx| {
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.state = TestState::Failed(
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("{title}：{detail}"),
+                                            Lang::En => format!("{title}: {detail}"),
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            })
+                        });
+                        return;
+                    }
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.edit_form(cx, |form| {
+                        form.test.iter_mut().for_each(|test| test.since = Instant::now())
+                    })
+                });
+                ssh::test_plan(host.protocol, plan, known, events);
             }
             while let Some(event) = events_rx.next().await {
-                let alive = this.update(cx, |this, cx| {
-                    this.edit_form(cx, |form| {
-                        let Some(test) = &mut form.test else { return };
-                        match event {
-                            Event::ConfirmKey(pending) => test.pending_key = Some(pending),
-                            Event::Connected(_) | Event::StreamConnected => {
-                                test.state = TestState::Passed(test.since.elapsed())
-                            }
-                            Event::Failed(why) => {
-                                let (title, detail) = explain(&why);
-                                test.pending_key = None;
-                                test.state = TestState::Failed(
-                                    match i18n::live() {
-                                        Lang::ZhCn => format!("{title}：{detail}"),
-                                        Lang::En => format!("{title}: {detail}"),
-                                    }
-                                    .into(),
-                                );
-                                // 原因可能有好几行，滚下去才看得全。
-                                form.scroll.scroll_to_bottom();
-                            }
-                            Event::Closed | Event::Wakeup | Event::LocalStarted(_) => {}
+                let alive = this.update_in(cx, |this, window, cx| {
+                    match event {
+                        Event::ConfirmKey(pending) => {
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.pending_key = Some(pending);
+                                }
+                            });
                         }
-                    })
+                        Event::PromptAuth(pending) => {
+                            this.open_test_auth_modal(pending, window, cx);
+                        }
+                        Event::Connected(_) | Event::StreamConnected => {
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.pending_auth = None;
+                                    test.state = TestState::Passed(test.since.elapsed());
+                                }
+                            });
+                        }
+                        Event::Failed(why) => {
+                            let (title, detail) = explain(&why);
+                            this.edit_form(cx, |form| {
+                                if let Some(test) = &mut form.test {
+                                    test.pending_key = None;
+                                    test.pending_auth = None;
+                                    test.state = TestState::Failed(
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("{title}：{detail}"),
+                                            Lang::En => format!("{title}: {detail}"),
+                                        }
+                                        .into(),
+                                    );
+                                    form.scroll.scroll_to_bottom();
+                                }
+                            });
+                        }
+                        Event::Closed | Event::Wakeup | Event::LocalStarted(_) => {}
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -1061,7 +1393,9 @@ impl AppView {
             form.test = Some(Test {
                 state: TestState::Running,
                 pending_key: None,
+                pending_auth: None,
                 server,
+                via_jump,
                 since: Instant::now(),
                 abort: None,
                 _events,
@@ -1076,6 +1410,74 @@ impl AppView {
             {
                 test.since = Instant::now();
                 let _ = pending.reply.send(trust);
+            }
+        });
+    }
+
+    pub(super) fn open_test_auth_modal(
+        &mut self,
+        pending: ssh::PendingAuth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = self.build_auth_modal(
+            pending,
+            window,
+            cx,
+            |this, _, cx| this.submit_test_auth(cx),
+            |this| {
+                if let Some(Dialog::Form(Form { test: Some(t), .. })) = &mut this.dialog
+                    && let Some(m) = &mut t.pending_auth
+                    && !m.updating_totp
+                    && !m.user_edited
+                {
+                    m.user_edited = true;
+                    return true;
+                }
+                false
+            },
+            |this, window, cx| {
+                let mut modal_opt = match &mut this.dialog {
+                    Some(Dialog::Form(Form { test: Some(t), .. })) => t.pending_auth.take(),
+                    _ => None,
+                };
+                if let Some(ref mut modal) = modal_opt {
+                    Self::tick_auth_modal(modal, window, cx);
+                    if let Some(Dialog::Form(Form { test: Some(t), .. })) = &mut this.dialog {
+                        t.pending_auth = modal_opt;
+                    }
+                }
+            },
+        );
+        self.edit_form(cx, |form| {
+            if let Some(test) = &mut form.test {
+                test.pending_auth = Some(modal);
+            }
+        });
+    }
+
+    pub(super) fn submit_test_auth(&mut self, cx: &mut Context<Self>) {
+        let mut modal_opt = match &mut self.dialog {
+            Some(Dialog::Form(Form { test: Some(t), .. })) => t.pending_auth.take(),
+            _ => return,
+        };
+        if let Some(ref mut modal) = modal_opt {
+            let answers = modal.read_answers(cx);
+            modal.answer(Some(answers));
+        }
+        self.edit_form(cx, |form| {
+            if let Some(test) = &mut form.test {
+                test.since = Instant::now();
+            }
+        });
+    }
+
+    pub(super) fn answer_test_auth(&mut self, answers: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.edit_form(cx, |form| {
+            if let Some(test) = &mut form.test
+                && let Some(mut modal) = test.pending_auth.take()
+            {
+                modal.answer(answers);
             }
         });
     }

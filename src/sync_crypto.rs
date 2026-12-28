@@ -328,6 +328,11 @@ pub enum SecretRef {
         user: String,
         auth: Auth,
     },
+    Totp {
+        addr: String,
+        port: u16,
+        user: String,
+    },
     Proxy {
         kind: ProxyKind,
         addr: String,
@@ -347,6 +352,14 @@ impl SecretRef {
             port: host.port,
             user: host.user.clone(),
             auth: host.auth.clone(),
+        }
+    }
+
+    pub fn from_totp(host: &Host) -> Self {
+        Self::Totp {
+            addr: normalize_addr(&host.addr).to_ascii_lowercase(),
+            port: host.port,
+            user: host.user.clone(),
         }
     }
 
@@ -386,10 +399,30 @@ impl SecretRef {
                     auth: auth.clone(),
                     serial: None,
                     rdp: None,
+                    ssh: None,
                     remember: true,
                     last: None,
                 };
                 Slot::of(&probe)
+            }
+            Self::Totp { addr, port, user } => {
+                let probe = Host {
+                    id: 0,
+                    name: String::new(),
+                    addr: addr.clone(),
+                    port: *port,
+                    user: user.clone(),
+                    group: DEFAULT_GROUP.into(),
+                    protocol: Protocol::Ssh,
+                    proxy_id: None,
+                    auth: Auth::Password,
+                    serial: None,
+                    rdp: None,
+                    ssh: None,
+                    remember: false,
+                    last: None,
+                };
+                Slot::of_totp(&probe)
             }
             Self::Proxy {
                 kind,
@@ -602,6 +635,7 @@ pub fn merge_payloads(
     let auth_disc = |a: &Auth| match a {
         Auth::Password => 0u8,
         Auth::Key(_) => 1u8,
+        Auth::Agent => 2u8,
     };
     let host_key = |h: &Host, mapped_pid: Option<u64>| {
         let pkey = mapped_pid.and_then(|pid| proxy_key_by_new_id.get(&pid).cloned());
@@ -648,6 +682,7 @@ pub fn merge_payloads(
     let mut host_idx_by_key = HashMap::new();
     let mut local_host_map: HashMap<u64, u64> = HashMap::new();
     let mut remote_host_map: HashMap<u64, u64> = HashMap::new();
+    let mut host_from_remote: Vec<bool> = Vec::new();
     let mut next_hid = 1u64;
 
     for h in &local.hosts {
@@ -663,6 +698,7 @@ pub fn merge_payloads(
         copy.proxy_id = mapped_pid;
         copy.group = normalize_group(&copy.group, &mut seen_groups, &mut groups);
         hosts.push(copy);
+        host_from_remote.push(false);
     }
     for h in &remote.hosts {
         let rem_proxy = h.proxy_id.and_then(|pid| remote_proxy_map.get(&pid).copied());
@@ -680,6 +716,7 @@ pub fn merge_payloads(
                 chosen.proxy_id = rem_proxy;
                 chosen.group = normalize_group(&chosen.group, &mut seen_groups, &mut groups);
                 hosts[idx] = chosen;
+                host_from_remote[idx] = true;
             }
         } else {
             let id = next_hid;
@@ -691,8 +728,26 @@ pub fn merge_payloads(
             copy.proxy_id = rem_proxy;
             copy.group = normalize_group(&copy.group, &mut seen_groups, &mut groups);
             hosts.push(copy);
+            host_from_remote.push(true);
         }
     }
+
+    // 第二遍重映射每台主机的跳板机引用 `ssh.jump_id`，指向合并后的真实主机编号，并校验无环/协议合法。
+    for (idx, host) in hosts.iter_mut().enumerate() {
+        let map = if host_from_remote[idx] {
+            &remote_host_map
+        } else {
+            &local_host_map
+        };
+        if let Some(mut opts) = host.ssh.take() {
+            opts.jump_id = opts
+                .jump_id
+                .and_then(|old_jid| map.get(&old_jid).copied())
+                .filter(|&new_jid| new_jid != host.id);
+            host.ssh = opts.normalized();
+        }
+    }
+    crate::store::sanitize_jump_chains(&mut hosts);
 
     // 4. 端口转发按 (host_id, kind, bind_addr, bind_port, target_addr, target_port) 去重合并
     let mut forwards: Vec<ForwardRule> = Vec::new();
@@ -929,6 +984,7 @@ mod tests {
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: true,
                 last: Some(100),
             }],
@@ -1035,8 +1091,29 @@ mod tests {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: false,
             last: Some(200),
+        });
+        remote.hosts.push(Host {
+            id: 78,
+            name: "远端跳板后主机".into(),
+            addr: "10.0.24.15".into(),
+            port: 22,
+            user: "ops".into(),
+            group: "办公桌面".into(),
+            protocol: Protocol::Ssh,
+            proxy_id: None,
+            auth: Auth::Agent,
+            serial: None,
+            rdp: None,
+            ssh: Some(crate::store::SshOptions {
+                jump_id: Some(77),
+                has_totp: true,
+                ..Default::default()
+            }),
+            remember: false,
+            last: Some(210),
         });
         remote.forwards.push(ForwardRule {
             id: 88,
@@ -1056,12 +1133,16 @@ mod tests {
 
         let merged = merge_payloads(&local, &remote, false);
         assert_eq!(merged.groups, vec!["生产环境", "办公桌面"]);
-        assert_eq!(merged.hosts.len(), 2);
+        assert_eq!(merged.hosts.len(), 3);
         assert_eq!(merged.proxies.len(), 2);
         assert_eq!(merged.forwards.len(), 2);
         assert_eq!(merged.shortcuts.len(), 2);
 
         let added_host = merged.hosts.iter().find(|h| h.addr == "10.0.0.2").unwrap();
+        let jumped_host = merged.hosts.iter().find(|h| h.addr == "10.0.24.15").unwrap();
+        assert_eq!(jumped_host.ssh_opts().jump_id, Some(added_host.id));
+        let totp_ref = SecretRef::from_totp(jumped_host);
+        assert_eq!(totp_ref.to_slot(), Slot::of_totp(jumped_host));
         let added_proxy = merged.proxies.iter().find(|p| p.addr == "proxy.example.com").unwrap();
         assert_eq!(added_host.proxy_id, Some(added_proxy.id));
         let added_fwd = merged.forwards.iter().find(|f| f.name == "远端 Redis").unwrap();

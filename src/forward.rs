@@ -599,24 +599,52 @@ fn format_endpoint(addr: &str, port: u16) -> String {
 
 /// 按当前系统 Shell 规则安全转义参数（去掉 `[` `]` `~` 的白名单，防 zsh 通配符报错和命令注入）。
 fn shell_quote(raw: &str) -> String {
-    let safe = !raw.is_empty()
-        && !raw.starts_with('-')
-        && raw
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let safe = !cleaned.is_empty()
+        && !cleaned.starts_with('-')
+        && cleaned
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/' | b':' | b'@'));
     if safe {
-        return raw.to_string();
+        return cleaned;
     }
     if cfg!(windows) {
-        // Windows PowerShell / cmd 通用安全双引号写法。
-        format!("\"{}\"", raw.replace('"', "\\\""))
+        // Windows 双引号安全转义：转义反引号、$、%、双引号及末尾连续反斜杠，防命令注入。
+        let mut out = String::with_capacity(cleaned.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in cleaned.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+                out.push('\\');
+                continue;
+            }
+            match ch {
+                '"' => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    out.push_str("\\\"");
+                }
+                '%' => out.push_str("%%"),
+                '`' => out.push_str("``"),
+                '$' => out.push_str("`$"),
+                other => out.push(other),
+            }
+            backslashes = 0;
+        }
+        for _ in 0..backslashes {
+            out.push('\\');
+        }
+        out.push('"');
+        out
     } else {
-        format!("'{}'", raw.replace('\'', "'\\''"))
+        format!("'{}'", cleaned.replace('\'', "'\\''"))
     }
 }
 
-/// 生成与规则等效的标准 OpenSSH 命令，供用户复制到外部终端执行。
-pub fn ssh_command(rule: &ForwardRule, host: &Host) -> String {
+/// 生成与规则等效的标准 OpenSSH 命令（含多级跳板机 `-J`、Agent 转发 `-A` 与自定义心跳），供复制到外部终端执行。
+pub fn ssh_command(rule: &ForwardRule, host: &Host, jump_chain: &[Host]) -> String {
     let bind = format_endpoint(&rule.bind_addr, rule.bind_port);
     let (flag, spec) = match rule.kind {
         ForwardKind::Local => (
@@ -634,9 +662,38 @@ pub fn ssh_command(rule: &ForwardRule, host: &Host) -> String {
         "-N".to_string(),
         "-o".to_string(),
         "ExitOnForwardFailure=yes".to_string(),
-        flag.to_string(),
-        shell_quote(&spec),
     ];
+    let opts = host.ssh_opts();
+    if let Some(secs) = opts.keepalive_secs {
+        parts.push("-o".into());
+        parts.push(format!("ServerAliveInterval={secs}"));
+    }
+    if opts.forward_agent {
+        parts.push("-A".into());
+    }
+    if !jump_chain.is_empty() {
+        let hops: Vec<String> = jump_chain
+            .iter()
+            .map(|h| {
+                let addr = format_endpoint(&h.addr, h.port);
+                let user: String = h
+                    .user
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && !c.is_whitespace() && *c != ',')
+                    .collect();
+                if user.is_empty() {
+                    addr
+                } else {
+                    format!("{user}@{addr}")
+                }
+            })
+            .collect();
+        parts.push("-J".into());
+        parts.push(shell_quote(&hops.join(",")));
+    }
+    parts.push(flag.to_string());
+    parts.push(shell_quote(&spec));
     if host.port != 22 {
         parts.push("-p".into());
         parts.push(host.port.to_string());
@@ -676,6 +733,7 @@ mod tests {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: false,
             last: None,
         }
@@ -695,7 +753,7 @@ mod tests {
             target_port: 3306,
         };
         assert_eq!(
-            ssh_command(&local, &host),
+            ssh_command(&local, &host, &[]),
             "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:13306:127.0.0.1:3306 -- ops@web.example.com"
         );
 
@@ -713,7 +771,7 @@ mod tests {
             auth: Auth::Key("/Users/a b/id'ed".into()),
             ..host.clone()
         };
-        let cmd = ssh_command(&remote, &key_host);
+        let cmd = ssh_command(&remote, &key_host, &[]);
         if cfg!(windows) {
             assert_eq!(
                 cmd,
@@ -735,9 +793,39 @@ mod tests {
             ..local
         };
         assert_eq!(
-            ssh_command(&dyn_rule, &host),
+            ssh_command(&dyn_rule, &host, &[]),
             "ssh -N -o ExitOnForwardFailure=yes -D 127.0.0.1:10808 -- ops@web.example.com"
         );
+
+        let jump = Host {
+            id: 2,
+            name: "跳板".into(),
+            addr: "bastion.example.com".into(),
+            port: 2222,
+            user: "jump".into(),
+            ..host.clone()
+        };
+        let jumped_host = Host {
+            ssh: Some(crate::store::SshOptions {
+                jump_id: Some(2),
+                forward_agent: true,
+                keepalive_secs: Some(15),
+                ..Default::default()
+            }),
+            ..host
+        };
+        let jcmd = ssh_command(&dyn_rule, &jumped_host, &[jump]);
+        if cfg!(windows) {
+            assert_eq!(
+                jcmd,
+                "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -A -J jump@bastion.example.com:2222 -D 127.0.0.1:10808 -- ops@web.example.com"
+            );
+        } else {
+            assert_eq!(
+                jcmd,
+                "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -A -J jump@bastion.example.com:2222 -D 127.0.0.1:10808 -- ops@web.example.com"
+            );
+        }
     }
 
     #[tokio::test]

@@ -516,6 +516,25 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 断线后保留了历史画面，按裸 Enter 直接原地重连（不打断弹窗或 2FA 验证）。
+        if !self.has_modal()
+            && self.active == Some(source_id)
+            && let UserInput::Key(ks) = input
+            && ks.key == "enter"
+            && !ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && self.session(source_id).is_some_and(|s| {
+                !s.is_local()
+                    && s.ever_connected
+                    && s.pending_key.is_none()
+                    && s.pending_auth.is_none()
+                    && matches!(s.status, Status::Closed | Status::Failed(Failure::Lost(_)))
+            })
+        {
+            self.reconnect_in_place(source_id, window, cx);
+            return;
+        }
         if !self.broadcast.open || !self.broadcast.sync_keys || self.has_modal() {
             return;
         }

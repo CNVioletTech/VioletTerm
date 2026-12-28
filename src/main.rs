@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod ai;
 mod app;
 mod copy;
@@ -21,6 +22,7 @@ mod telnet;
 mod term;
 mod term_view;
 mod theme;
+mod totp;
 mod transfer;
 mod trash;
 mod ui;

@@ -500,6 +500,7 @@ pub async fn check(app: &App_, cx: &mut Cx) -> anyhow::Result<()> {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: false,
             last: Some(200),
         });
@@ -537,6 +538,7 @@ pub async fn check(app: &App_, cx: &mut Cx) -> anyhow::Result<()> {
             auth: Auth::Password,
             serial: None,
             rdp: None,
+            ssh: None,
             remember: false,
             last: Some(150),
         })
@@ -643,6 +645,7 @@ pub async fn check(app: &App_, cx: &mut Cx) -> anyhow::Result<()> {
         auth: Auth::Password,
         serial: None,
         rdp: None,
+        ssh: None,
         remember: true,
         last: Some(180),
     };
@@ -787,6 +790,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -802,6 +806,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -821,6 +826,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     clipboard: true,
                     admin_session: false,
                 }),
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -966,6 +972,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     auth: Auth::Password,
                     serial: None,
                     rdp: None,
+                    ssh: None,
                     remember: false,
                     last: None,
                 });

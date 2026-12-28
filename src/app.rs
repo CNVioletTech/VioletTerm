@@ -27,6 +27,7 @@ mod shortcuts;
 
 use crate::{
     i18n::{self, Lang},
+    secret::Slot,
     ssh::{self, Command, Event, Failure, Link, PendingKey, Target},
     store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Protocol, Settings, ShortcutStore},
     term::{Shared, TermSize},
@@ -37,7 +38,7 @@ use crate::{
 use account::{AccountModal, AccountView, SyncSession};
 use ai::{AiPane, AiSettingsModal};
 use broadcast::BroadcastState;
-use connect::AskSecret;
+use connect::{AskSecret, AuthModalState, ReconnectState};
 use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
 use find::FindBar;
@@ -165,8 +166,12 @@ struct Session {
     status: Status,
     link: Option<Arc<Link>>,
     pending_key: Option<PendingKey>,
-    /// 登录成功后要存进钥匙串的密码。
-    keep: Option<String>,
+    pending_auth: Option<AuthModalState>,
+    /// 至少成功连上过一次（用于断线后保留滚屏历史、底部重连提示条与回车原地重连）。
+    ever_connected: bool,
+    reconnect: Option<ReconnectState>,
+    /// 登录成功后要存进钥匙串的凭据（含跳板链各跳与目标主机）。
+    keep_all: Vec<(Slot, String)>,
     commands: UnboundedSender<Command>,
     view: Entity<TerminalView>,
     find: Option<FindBar>,
@@ -250,6 +255,7 @@ impl Session {
     /// 断开了：文件和监控都放手，连接才真的关掉。
     fn let_go(&mut self, cx: &mut App) {
         self.link = None;
+        self.pending_auth = None;
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.disconnected(cx));
         }
@@ -470,7 +476,14 @@ impl AppView {
     }
 
     pub(super) fn has_modal(&self) -> bool {
-        self.dialog.is_some() || self.quitting.is_some() || self.pending_forward_key().is_some()
+        self.dialog.is_some()
+            || self.quitting.is_some()
+            || self.pending_forward_key().is_some()
+            || self.pending_forward_auth_rule().is_some()
+            || self
+                .active
+                .and_then(|id| self.session(id))
+                .is_some_and(|s| s.pending_key.is_some() || s.pending_auth.is_some())
     }
 
     fn unfinished_all(&self, cx: &App) -> usize {
@@ -510,6 +523,7 @@ impl AppView {
         self.prune_broadcast_targets(cx);
         match id.and_then(|id| self.session(id)) {
             Some(session) => {
+                let term_view = (session.tab == Tab::Terminal).then(|| session.view.clone());
                 let to = match session.tab {
                     Tab::Terminal => session.view.focus_handle(cx),
                     Tab::Files => session
@@ -520,6 +534,10 @@ impl AppView {
                     Tab::Monitor => self.focus.clone(),
                 };
                 window.focus(&to, cx);
+                // 通知 TerminalView 重绘，避免 GPUI reuse_paint 保留旧的失焦 input_handler 槽位。
+                if let Some(view) = term_view {
+                    view.update(cx, |_, cx| cx.notify());
+                }
             }
             None => window.focus(&self.focus, cx),
         }
@@ -587,6 +605,20 @@ impl AppView {
         if let Some((rule_id, _, _)) = self.pending_forward_key() {
             return self.answer_forward_key(rule_id, false, window, cx);
         }
+        if let Some(rule_id) = self.pending_forward_auth_rule() {
+            return self.cancel_forward_auth(rule_id, window, cx);
+        }
+        if self.dialog.is_none()
+            && let Some(id) = self.active
+            && let Some(session) = self.session(id)
+        {
+            if session.pending_auth.is_some() {
+                return self.cancel_session_auth(id, window, cx);
+            }
+            if session.pending_key.is_some() {
+                return self.answer_key(id, false, cx);
+            }
+        }
         if let Some(Dialog::Forwards(mgr)) = &self.dialog
             && mgr.modal.is_some()
         {
@@ -601,6 +633,11 @@ impl AppView {
             && form.proxy_modal.is_some()
         {
             return self.close_proxy_modal(window, cx);
+        }
+        if let Some(Dialog::Form(form)) = &self.dialog
+            && form.test.as_ref().is_some_and(|test| test.pending_auth.is_some())
+        {
+            return self.answer_test_auth(None, cx);
         }
         if let Some(Dialog::Form(form)) = &self.dialog
             && form.test.as_ref().is_some_and(|test| test.pending_key.is_some())
@@ -790,7 +827,9 @@ impl AppView {
             return;
         };
         // 正在传的马上停下，半截文件在后台删掉，不等别处松手。
-        self.sessions.remove(index).let_go(cx);
+        let mut doomed = self.sessions.remove(index);
+        doomed.reconnect = None;
+        doomed.let_go(cx);
         self.broadcast.targets.remove(&id);
         if self.active == Some(id) {
             let next = self.sessions.get(index).or(self.sessions.last()).map(|s| s.id);
@@ -1098,6 +1137,7 @@ impl Render for AppView {
             .children(self.question_dialog(cx))
             .children(self.render_dialog(window, cx))
             .children(self.render_forward_key_dialog(cx))
+            .children(self.render_forward_auth_dialog(cx))
             .children(self.render_quit_dialog(cx))
             .children(self.render_menu())
     }

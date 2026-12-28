@@ -456,6 +456,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -471,6 +472,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -486,6 +488,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: None,
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -505,6 +508,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                 auth: Auth::Password,
                 serial: Some(crate::store::SerialConfig::default()),
                 rdp: None,
+                ssh: None,
                 remember: false,
                 last: None,
             });
@@ -524,6 +528,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     clipboard: true,
                     admin_session: false,
                 }),
+                ssh: None,
                 remember: true,
                 last: None,
             });
@@ -543,6 +548,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     clipboard: true,
                     admin_session: true,
                 }),
+                ssh: None,
                 remember: false,
                 last: None,
             });

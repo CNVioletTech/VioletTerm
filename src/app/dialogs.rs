@@ -69,9 +69,25 @@ impl AppView {
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
-                self.key_dialog(test.server.clone(), pending, cx, |this, trust, cx| {
+                let server = if !pending.server.is_empty() {
+                    pending.server.clone()
+                } else {
+                    test.server.clone()
+                };
+                self.key_dialog(server, pending, cx, |this, trust, cx| {
                     this.answer_test_key(trust, cx)
                 })
+            }),
+            _ => None,
+        };
+        let checking_auth = match self.dialog.as_ref()? {
+            Dialog::Form(Form { test: Some(test), .. }) => test.pending_auth.as_ref().map(|auth| {
+                self.auth_dialog(
+                    auth,
+                    cx,
+                    |this, _, cx| this.submit_test_auth(cx),
+                    |this, _, cx| this.answer_test_auth(None, cx),
+                )
             }),
             _ => None,
         };
@@ -102,6 +118,7 @@ impl AppView {
                 }))
                 .child(overlay(p, content))
                 .children(checking)
+                .children(checking_auth)
                 .children(proxy_overlay)
                 .children(forward_overlay)
                 .into_any_element(),
@@ -167,8 +184,13 @@ impl AppView {
         let is_rdp = form.protocol == Protocol::Rdp;
         let is_sftp = form.protocol == Protocol::Sftp;
         let is_serial = form.protocol == Protocol::Serial;
-        dialog(p, 720.)
-            .h(px(620.))
+        let test_btn_label = if is_serial {
+            i18n::tr("测试串口", "Test Port")
+        } else {
+            i18n::tr("测试连接", "Test Connection")
+        };
+        dialog(p, 748.)
+            .h(px(640.))
             .child(
                 row()
                     .flex_none()
@@ -269,7 +291,26 @@ impl AppView {
                                     .flex_none()
                                     .px(px(28.))
                                     .pb(px(10.))
-                                    .children(problem(p, &form.error)),
+                                    .gap(px(6.))
+                                    .children(problem(p, &form.error))
+                                    .children(form.test.as_ref().and_then(|t| match &t.state {
+                                        TestState::Failed(why) => Some(
+                                            row()
+                                                .items_start()
+                                                .gap(px(7.))
+                                                .px(px(11.))
+                                                .py(px(8.))
+                                                .rounded(px(8.))
+                                                .bg(rgb(p.danger_soft))
+                                                .child(icon("triangle-alert", 15., p.danger).mt(px(1.)))
+                                                .child(
+                                                    text(why.clone(), 12., p.danger_text)
+                                                        .flex_1()
+                                                        .min_w_0(),
+                                                ),
+                                        ),
+                                        _ => None,
+                                    })),
                             )
                             .child(
                                 row()
@@ -279,11 +320,21 @@ impl AppView {
                                     .pb(px(20.))
                                     .border_t_1()
                                     .border_color(rgb(p.line))
-                                    .justify_end()
-                                    .gap(px(12.))
+                                    .gap(px(10.))
+                                    .child(
+                                        button("test", test_btn_label)
+                                            .icon("zap")
+                                            .height(36.)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_test(window, cx)
+                                            }))
+                                            .build(p),
+                                    )
+                                    .children(form.test.as_ref().and_then(|test| test_footer_badge(p, test)))
+                                    .child(div().flex_1())
                                     .child(
                                         button("cancel", i18n::tr("取消", "Cancel"))
-                                            .height(38.)
+                                            .height(36.)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close_dialog(window, cx)
                                             }))
@@ -291,7 +342,7 @@ impl AppView {
                                     )
                                     .child(
                                         button("save", i18n::tr("仅保存", "Save Only"))
-                                            .height(38.)
+                                            .height(36.)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_form(false, window, cx)
                                             }))
@@ -299,7 +350,7 @@ impl AppView {
                                     )
                                     .child(
                                         button("save-connect", i18n::tr("保存并连接", "Save & Connect"))
-                                            .height(38.)
+                                            .height(36.)
                                             .primary()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_form(true, window, cx)
@@ -317,14 +368,18 @@ impl AppView {
         match form.protocol {
             Protocol::Ssh | Protocol::Sftp => {
                 let mut rows = vec![
-                    field(p, i18n::tr("服务器名称", "Server Name"), &form.name, false).flex_none(),
-                    field(p, i18n::tr("服务器地址", "Host Address"), &form.addr, false).flex_none(),
                     row()
                         .flex_none()
-                        .gap(px(18.))
-                        .child(field(p, i18n::tr("端口", "Port"), &form.port, false))
+                        .gap(px(14.))
+                        .child(field(p, i18n::tr("服务器名称", "Server Name"), &form.name, false))
                         .child(choice(p, i18n::tr("所属分组", "Group"), &form.group)),
-                    field(p, i18n::tr("用户名", "Username"), &form.user, false).flex_none(),
+                    row()
+                        .flex_none()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w_0().child(field(p, i18n::tr("服务器地址", "Host Address"), &form.addr, false)))
+                        .child(div().w(px(86.)).flex_none().child(field(p, i18n::tr("端口", "Port"), &form.port, false)))
+                        .child(div().w(px(146.)).flex_none().child(field(p, i18n::tr("用户名", "Username"), &form.user, false))),
+                    choice(p, i18n::tr("认证方式", "Authentication"), &form.auth).flex_none(),
                 ];
                 rows.extend(self.secret_fields(form, cx));
                 rows
@@ -507,59 +562,153 @@ impl AppView {
         }
     }
 
-    /// 密码，或者密钥文件和它的口令；下面跟着“记住”。
+    /// 密码、密钥文件或 SSH Agent 状态与 ForwardAgent 开关。
     fn secret_fields(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Div> {
         let p = theme::current(cx);
         let c = copy::get();
-        let key = form.uses_key(cx);
-        let remember = remember(
-            p,
-            "remember",
-            key,
-            form.remember,
-            cx.listener(|this, on: &bool, _, cx| {
-                let on = *on;
-                this.edit_form(cx, |form| {
-                    form.remember = on;
-                    if on {
-                        form.rdp_clear_saved = false;
-                    }
-                });
-            }),
-        );
-        if !key {
-            return vec![field(p, i18n::tr("密码", "Password"), &form.password, true).flex_none().child(remember)];
-        }
-        vec![
-            col()
-                .flex_none()
-                .gap(px(6.))
-                .child(
-                    row()
-                        .items_end()
-                        .gap(px(10.))
-                        .child(field(p, i18n::tr("密钥文件", "Private Key"), &form.key_file, false))
+        let mut out = if form.uses_agent(cx) {
+            let (bg, dot, msg_color, msg) = match &form.agent_status {
+                crate::agent::AgentStatus::Ready(s) => (p.ok_soft, p.ok, p.ok_text, s.clone()),
+                crate::agent::AgentStatus::Unavailable(s) => {
+                    (p.warn_soft, p.warn, p.warn_text, s.clone())
+                }
+            };
+            vec![
+                row()
+                    .flex_none()
+                    .px(px(11.))
+                    .py(px(7.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(rgb(bg))
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(dot)))
+                    .child(text(msg, 12., msg_color).flex_1().min_w_0()),
+            ]
+        } else {
+            let key = form.uses_key(cx);
+            let remember = remember(
+                p,
+                "remember",
+                key,
+                form.remember,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.edit_form(cx, |form| {
+                        form.remember = on;
+                        if on {
+                            form.rdp_clear_saved = false;
+                        }
+                    });
+                }),
+            );
+            if !key {
+                vec![
+                    field(p, i18n::tr("密码", "Password"), &form.password, true)
+                        .flex_none()
+                        .child(remember),
+                ]
+            } else {
+                vec![
+                    col()
+                        .flex_none()
+                        .gap(px(6.))
                         .child(
-                            button("choose-key", i18n::tr("选择文件", "Browse"))
-                                .icon("folder-open")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_key_file(window, cx)
-                                }))
-                                .build(p),
-                        ),
-                )
-                .child(text(c.key_file_note, 12., p.text_3)),
-            field(p, i18n::tr("密钥口令", "Key Passphrase"), &form.passphrase, true).flex_none().child(remember),
-        ]
+                            row()
+                                .items_end()
+                                .gap(px(10.))
+                                .child(field(p, i18n::tr("密钥文件", "Private Key"), &form.key_file, false))
+                                .child(
+                                    button("choose-key", i18n::tr("选择文件", "Browse"))
+                                        .icon("folder-open")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_key_file(window, cx)
+                                        }))
+                                        .build(p),
+                                ),
+                        )
+                        .child(text(c.key_file_note, 12., p.text_3)),
+                    field(p, i18n::tr("密钥口令", "Key Passphrase"), &form.passphrase, true)
+                        .flex_none()
+                        .child(remember),
+                ]
+            }
+        };
+        if form.protocol == Protocol::Ssh {
+            out.push(
+                row()
+                    .flex_none()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(
+                        Checkbox::new("forward-agent")
+                            .label(i18n::tr(
+                                "允许将 SSH Agent 转发到远端（ForwardAgent）",
+                                "Forward local SSH Agent to remote (ForwardAgent)",
+                            ))
+                            .checked(form.forward_agent)
+                            .small()
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.edit_form(cx, |form| form.forward_agent = on);
+                            })),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .h(px(20.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .bg(rgb(p.warn_soft))
+                            .child(
+                                text(
+                                    i18n::tr("默认关闭 · 仅可信主机", "Off by default · trusted only"),
+                                    11.,
+                                    p.warn_text,
+                                )
+                                .font_weight(FontWeight::MEDIUM),
+                            ),
+                    ),
+            );
+        }
+        out
     }
 
     fn advanced(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let arrow = if form.advanced { "chevron-up" } else { "chevron-down" };
+        let header = if matches!(form.protocol, Protocol::Ssh | Protocol::Sftp) {
+            i18n::tr("高级设置（跳板机、2FA 与重连）", "Advanced (ProxyJump, 2FA & Reconnect)")
+        } else {
+            i18n::tr("高级设置", "Advanced")
+        };
+        let picked_jump = form.selected_jump_id(cx);
+        let jump_chain = if matches!(form.protocol, Protocol::Ssh | Protocol::Sftp) {
+            self.hosts
+                .resolve_jump_chain(picked_jump, form.self_host_id())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let target_chip = {
+            let name = form.name.read(cx).value().trim().to_string();
+            let addr = form.addr.read(cx).value().trim().to_string();
+            if !name.is_empty() && !addr.is_empty() {
+                format!("{name} ({addr})")
+            } else if !name.is_empty() {
+                name
+            } else if !addr.is_empty() {
+                addr
+            } else {
+                i18n::tr("目标主机", "Target").into()
+            }
+        };
+        let totp_saved = form.totp_slot_still_saved(cx);
+        let danger_hover = p.danger_soft;
         col()
             .flex_none()
-            .pt(px(12.))
-            .gap(px(14.))
+            .pt(px(10.))
+            .gap(px(12.))
             .border_t_1()
             .border_color(rgb(p.line))
             .child(
@@ -567,8 +716,11 @@ impl AppView {
                     .id("advanced")
                     .gap(px(6.))
                     .cursor_pointer()
-                    .child(text(i18n::tr("高级设置", "Advanced"), 12.5, p.text_2))
-                    .child(icon(arrow, 15., p.text_2))
+                    .child(icon(arrow, 15., p.primary))
+                    .child(
+                        text(header, 12.5, if form.advanced { p.primary } else { p.text_2 })
+                            .font_weight(FontWeight::MEDIUM),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.edit_form(cx, |form| {
                             form.advanced = !form.advanced;
@@ -582,18 +734,173 @@ impl AppView {
                 let is_ssh_like = matches!(form.protocol, Protocol::Ssh | Protocol::Sftp);
                 let has_proxy_opt = !is_serial && !is_rdp;
                 let picked_proxy = form.selected_proxy_id(cx);
-                let danger_hover = p.danger_soft;
-                let test_label = if is_serial {
-                    i18n::tr("测试串口", "Test Port")
-                } else {
-                    i18n::tr("测试连接", "Test Connection")
-                };
                 this.when(is_ssh_like, |this| {
-                    this.child(
+                    let chip = |label: String, highlight: bool| {
                         row()
-                            .gap(px(18.))
-                            .child(choice(p, i18n::tr("认证方式", "Authentication"), &form.auth))
-                            .child(div().flex_1()),
+                            .flex_none()
+                            .h(px(23.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(if highlight { p.primary } else { p.control_line }))
+                            .bg(rgb(if highlight { p.active } else { p.control }))
+                            .child(
+                                text(label, 11.5, if highlight { p.primary } else { p.text })
+                                    .font_weight(if highlight { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }),
+                            )
+                    };
+                    this.child(
+                        col()
+                            .gap(px(7.))
+                            .p(px(11.))
+                            .rounded(px(9.))
+                            .bg(rgb(p.tile))
+                            .border_1()
+                            .border_color(rgb(p.control_line))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        text(i18n::tr("跳板主机（ProxyJump）", "Jump Host (ProxyJump)"), 12., p.text)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(text(
+                                        i18n::tr("支持多级串联，自动拦截环形跳板", "Multi-hop chain, cycles blocked"),
+                                        11.,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(div().h(px(34.)).child(Select::new(&form.jump).h(px(34.)).text_size(px(12.5))))
+                            .when(!jump_chain.is_empty(), |box_el| {
+                                let mut trail = row().flex_wrap().gap(px(5.)).child(chip(i18n::tr("本机", "Local").into(), false));
+                                for hop in &jump_chain {
+                                    trail = trail
+                                        .child(icon("arrow-right", 12., p.text_3))
+                                        .child(chip(hop.name.clone(), false));
+                                }
+                                trail = trail
+                                    .child(icon("arrow-right", 12., p.text_3))
+                                    .child(chip(target_chip.clone(), true));
+                                box_el.child(trail).child(text(
+                                    i18n::tr(
+                                        "每一跳独立校验服务器指纹；终端、SFTP、监控与端口转发共用此跳板链路。",
+                                        "Every hop verifies its fingerprint independently; shared by terminal, SFTP, monitor & forwards.",
+                                    ),
+                                    11.,
+                                    p.text_3,
+                                ))
+                            }),
+                    )
+                    .child(
+                        col()
+                            .gap(px(6.))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        text(i18n::tr("二次验证（2FA / TOTP 密钥）", "Two-Factor (2FA / TOTP Secret)"), 12., p.text)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(text(
+                                        i18n::tr("可选 · 仅存系统钥匙串", "Optional · OS keychain only"),
+                                        11.,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            gpui::Styled::h(Input::new(&form.totp), px(34.))
+                                                .text_size(px(12.5))
+                                                .mask_toggle(),
+                                        ),
+                                    )
+                                    .when(totp_saved, |r| {
+                                        r.child(
+                                            button("clear-totp", i18n::tr("清除", "Clear"))
+                                                .height(34.)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_totp_secret(window, cx)
+                                                }))
+                                                .build(p),
+                                        )
+                                    }),
+                            )
+                            .when(form.totp_clear_saved, |c| {
+                                c.child(text(
+                                    i18n::tr("保存后将从系统钥匙串清除旧 TOTP 密钥", "Saved TOTP secret will be removed on save"),
+                                    11.,
+                                    p.danger_text,
+                                ))
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(
+                                col()
+                                    .w(px(196.))
+                                    .flex_none()
+                                    .gap(px(5.))
+                                    .child(
+                                        text(i18n::tr("Keepalive 心跳间隔", "Keepalive Interval"), 12., p.text)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(
+                                                div().w(px(74.)).flex_none().child(
+                                                    gpui::Styled::h(Input::new(&form.keepalive), px(32.))
+                                                        .text_size(px(12.5)),
+                                                ),
+                                            )
+                                            .child(text(
+                                                i18n::tr("秒（0 关闭）", "s (0 = off)"),
+                                                11.5,
+                                                p.text_3,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(10.))
+                                    .px(px(11.))
+                                    .py(px(8.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(p.control_line))
+                                    .bg(rgb(p.control))
+                                    .child(
+                                        col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(1.))
+                                            .child(
+                                                text(i18n::tr("闪断自动重连", "Auto-Reconnect"), 12., p.text)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(text(
+                                                i18n::tr("保留滚屏历史并指数退避重试", "Keep scrollback & exponential backoff"),
+                                                11.,
+                                                p.text_3,
+                                            )),
+                                    )
+                                    .child(
+                                        gpui_component::switch::Switch::new("auto-reconnect")
+                                            .checked(form.auto_reconnect)
+                                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                                let on = *on;
+                                                this.edit_form(cx, |form| form.auto_reconnect = on);
+                                            })),
+                                    ),
+                            ),
                     )
                 })
                 .when(has_proxy_opt, |this| {
@@ -703,20 +1010,6 @@ impl AppView {
                             .child(choice(p, i18n::tr("流控", "Flow Control"), &form.serial_flow)),
                     )
                 })
-                .child(
-                    row()
-                        .gap(px(12.))
-                        .child(
-                            button("test", test_label)
-                                .icon("refresh-cw")
-                                .height(34.)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_test(window, cx)
-                                }))
-                                .build(p),
-                        )
-                        .children(form.test.as_ref().map(|test| test_result(p, test))),
-                )
             })
     }
 
@@ -785,20 +1078,20 @@ impl AppView {
         let (sign, head, note, about) = match what {
             Doomed::Host(host) => {
                 let fwd_n = self.hosts.forwards_using_host(host.id);
-                let note = if fwd_n > 0 {
-                    match i18n::live() {
-                        Lang::ZhCn => format!(
-                            "{} 同时会停掉并删除绑定在这台主机上的 {fwd_n} 条端口转发规则。",
-                            c.delete_host
-                        ),
-                        Lang::En => format!(
-                            "{} Also stops and deletes {fwd_n} port forwarding rule(s) bound to this host.",
-                            c.delete_host
-                        ),
-                    }
-                } else {
-                    c.delete_host.into()
-                };
+                let jump_n = self.hosts.hosts_jumping_via(host.id);
+                let mut note = c.delete_host.to_string();
+                if fwd_n > 0 {
+                    note.push_str(&match i18n::live() {
+                        Lang::ZhCn => format!(" 同时会停掉并删除绑定在这台主机上的 {fwd_n} 条端口转发规则。"),
+                        Lang::En => format!(" Also stops and deletes {fwd_n} port forwarding rule(s) bound to this host."),
+                    });
+                }
+                if jump_n > 0 {
+                    note.push_str(&match i18n::live() {
+                        Lang::ZhCn => format!(" 另有 {jump_n} 台主机正将它设为跳板机，删除后将恢复直连。"),
+                        Lang::En => format!(" {jump_n} host(s) use it as a jump host and will revert to direct connection."),
+                    });
+                }
                 let about = match host.protocol {
                     Protocol::Telnet => format!("Telnet · {}:{}", host.addr, host.port),
                     Protocol::Serial => {
@@ -1057,6 +1350,130 @@ impl AppView {
             )
     }
 
+    pub(super) fn auth_dialog(
+        &self,
+        auth: &connect::AuthModalState,
+        cx: &mut Context<Self>,
+        on_submit: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        on_cancel: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
+        let p = theme::current(cx);
+        let cancel_btn = on_cancel.clone();
+        let cancel_esc = on_cancel.clone();
+        let header_sub = match i18n::live() {
+            Lang::ZhCn => format!("{}（用户 {}）要求交互式身份验证：", auth.server, auth.user),
+            Lang::En => format!("{} (user {}) requires interactive verification:", auth.server, auth.user),
+        };
+        let step_label = match i18n::live() {
+            Lang::ZhCn => format!("第 {} 步问答", auth.step.max(1)),
+            Lang::En => format!("Step {}", auth.step.max(1)),
+        };
+        let totp_pill = auth.totp_auto_filled.then(|| {
+            let secs = auth.totp_refresh_in.unwrap_or(30);
+            let msg = match i18n::live() {
+                Lang::ZhCn => format!("已从系统钥匙串自动计算填充（{secs}s 后刷新）"),
+                Lang::En => format!("Auto-filled from OS keychain (refreshes in {secs}s)"),
+            };
+            row()
+                .flex_none()
+                .px(px(10.))
+                .py(px(5.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(rgb(p.ok_soft))
+                .child(icon("circle-check", 13., p.ok))
+                .child(text(msg, 11.5, p.ok_text))
+        });
+
+        div()
+            .key_context("SshDialog")
+            .absolute()
+            .inset_0()
+            .on_action(cx.listener(move |this, _: &CloseDialog, window, cx| {
+                cancel_esc(this, window, cx)
+            }))
+            .child(overlay(
+                p,
+                dialog(p, 448.)
+                .p(px(22.))
+                .gap(px(12.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(px(9.))
+                                .child(icon("shield-alert", 19., p.primary))
+                                .child(title(p, i18n::tr("二次验证 · 动态口令", "Two-Factor Verification"))),
+                        )
+                        .child(clickable(p, icon_button(p, "auth-close", "x", 16.)).on_click(
+                            cx.listener(move |this, _, window, cx| on_cancel(this, window, cx)),
+                        )),
+                )
+                .child(
+                    col()
+                        .gap(px(3.))
+                        .child(text(header_sub, 12.5, p.text_2))
+                        .when(!auth.name.trim().is_empty(), |c| {
+                            c.child(text(auth.name.clone(), 12., p.text).font_weight(FontWeight::MEDIUM))
+                        })
+                        .when(!auth.instructions.trim().is_empty(), |c| {
+                            c.child(text(auth.instructions.clone(), 12., p.text_3))
+                        }),
+                )
+                .children(auth.prompts.iter().zip(auth.inputs.iter()).enumerate().map(|(idx, (item, input))| {
+                    let prompt_label = if item.prompt.trim().is_empty() {
+                        i18n::tr("请输入动态验证码：", "Enter verification code:").to_string()
+                    } else {
+                        item.prompt.clone()
+                    };
+                    let styled = if auth.totp_auto_filled && idx == 0 {
+                        let base = gpui::Styled::h(Input::new(input), px(44.))
+                            .font_family(MONO)
+                            .text_size(px(20.));
+                        if !item.echo { base.mask_toggle() } else { base }
+                    } else if !item.echo {
+                        gpui::Styled::h(Input::new(input), px(38.))
+                            .text_size(px(13.))
+                            .mask_toggle()
+                    } else {
+                        gpui::Styled::h(Input::new(input), px(38.)).text_size(px(13.))
+                    };
+                    col()
+                        .gap(px(5.))
+                        .child(text(prompt_label, 12., p.text_3))
+                        .child(styled)
+                }))
+                .children(totp_pill)
+                .child(
+                    row()
+                        .mt(px(4.))
+                        .justify_between()
+                        .child(text(step_label, 11.5, p.text_3))
+                        .child(
+                            row()
+                                .gap(px(9.))
+                                .child(
+                                    button("auth-cancel", i18n::tr("取消", "Cancel"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cancel_btn(this, window, cx)
+                                        }))
+                                        .build(p),
+                                )
+                                .child(
+                                    button("auth-submit", i18n::tr("验证登录", "Verify & Sign In"))
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            on_submit(this, window, cx)
+                                        }))
+                                        .build(p),
+                                ),
+                        ),
+                ),
+            ))
+            .into_any_element()
+    }
+
     pub(super) fn key_dialog(
         &self,
         server: String,
@@ -1142,29 +1559,35 @@ fn remember(
         .child(text(note, 12., p.text_3).flex_1().min_w_0())
 }
 
-fn test_result(p: &Palette, test: &Test) -> Div {
-    let c = copy::get();
-    let line = |name: &str, content: SharedString, color: u32| {
-        row()
-            .flex_1()
-            .min_w_0()
-            .gap(px(7.))
-            .child(icon(name, 15., color))
-            .child(text(content, 12.5, color).flex_1().min_w_0())
-    };
+fn test_footer_badge(p: &Palette, test: &Test) -> Option<Div> {
     match &test.state {
-        TestState::Running => row()
-            .gap(px(7.))
-            .child(Spinner::new().small())
-            .child(text(i18n::tr("正在测试", "Testing…"), 12.5, p.text_2)),
+        TestState::Running => Some(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .child(Spinner::new().small())
+                .child(text(i18n::tr("正在测试", "Testing…"), 12., p.text_2)),
+        ),
         TestState::Passed(took) => {
             let ms = took.as_millis();
-            let took = match i18n::live() {
-                Lang::ZhCn => format!("{}，耗时 {ms} 毫秒", c.test_passed),
-                Lang::En => format!("{} ({ms} ms)", c.test_passed),
+            let msg = match (i18n::live(), test.via_jump) {
+                (Lang::ZhCn, true) => format!("经跳板机连通 · {ms} ms"),
+                (Lang::En, true) => format!("Connected via jump · {ms} ms"),
+                (Lang::ZhCn, false) => format!("连接成功 · {ms} ms"),
+                (Lang::En, false) => format!("Connected · {ms} ms"),
             };
-            line("circle-check", took.into(), p.ok_text)
+            Some(
+                row()
+                    .flex_none()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .gap(px(5.))
+                    .rounded(px(6.))
+                    .bg(rgb(p.ok_soft))
+                    .child(icon("circle-check", 13.5, p.ok))
+                    .child(text(msg, 12., p.ok_text)),
+            )
         }
-        TestState::Failed(why) => line("triangle-alert", why.clone(), p.danger_text),
+        TestState::Failed(_) => None,
     }
 }
