@@ -2,11 +2,11 @@
 
 > **[中文](README.md) | English**
 
-A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS** and **Windows**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–80 MB** RAM (~22 MB in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
+A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS** and **Windows**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–80 MB** RAM (~22 MB in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, multi-tab command broadcast & live synchronized input, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
 
 [![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.1.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.2.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -22,9 +22,9 @@ A cross-platform, open-source desktop terminal and server manager built natively
 | :---: | :---: |
 | ![Account center and E2EE cloud sync](docs/screenshots/account-sync.png) | ![Windows cloud AI quota and settings](docs/screenshots/windows.png) |
 
-| Agentless Real-Time Linux Monitoring (CPU / Memory / Network / Disk) |
-| :---: |
-| ![Real-time server monitoring](docs/screenshots/monitor.png) |
+| Agentless Real-Time Linux Monitoring (CPU / Memory / Network / Disk) | Multi-Tab Command Broadcast & Live Sync Keys |
+| :---: | :---: |
+| ![Real-time server monitoring](docs/screenshots/monitor.png) | ![Multi-tab broadcast and live sync keys](docs/screenshots/multi-exec.png) |
 
 ---
 
@@ -44,6 +44,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
 ### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring
 - **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, and live font scaling.
 - **Safe Quick Commands**: Store frequent ops snippets—clicking **only inserts into the prompt and never auto-executes**, with automatic protection when fullscreen TUI apps (`vim`, `top`, etc.) are active.
+- **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
 - **Dual-Pane SFTP File Manager**: Side-by-side local/remote browsing, sorting, multi-select, mkdir/rename/delete, recursive directory upload/download, live throughput, and conflict resolution. Prompts before closing active transfers and automatically cleans up remote `.part` temporary files on cancel or disconnect.
 - **Agentless Real-Time Monitoring**: No remote agent required—samples Linux CPU, memory, network I/O, and local disk utilization every 3 seconds with live charts and >80% threshold highlights.
 
@@ -161,7 +162,7 @@ See **[server/README.md](server/README.md)** and **[server/Dockerfile](server/Do
 ```text
 ssh-tool/
 ├── src/                # Desktop client source (Rust + GPUI)
-│   ├── app/            # Main UI, tabs, SFTP, monitor, forwarding, AI & account views
+│   ├── app/            # Main UI, tabs, multi-exec broadcast, SFTP, monitor, forwarding, AI & account views
 │   ├── ssh.rs          # SSH sessions, keys & host-key fingerprint verification
 │   ├── files.rs        # Dual-pane local & SFTP remote file browser
 │   ├── transfer.rs     # Batch & recursive directory transfer engine

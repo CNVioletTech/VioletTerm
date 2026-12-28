@@ -2,11 +2,11 @@
 
 > **中文 | [English](README_EN.md)**
 
-基于 **Rust + GPUI** 打造的跨平台开源桌面终端与服务器管理工具，支持 **macOS** 与 **Windows**。原生 GPU 渲染、启动迅速、空闲内存约 **70–80 MB**，开箱支持 **SSH / SFTP / Telnet / 串口 / RDP** 五种协议、实时主机监控、内置端口转发、AI 运维助手以及可选自建端到端加密云同步。
+基于 **Rust + GPUI** 打造的跨平台开源桌面终端与服务器管理工具，支持 **macOS** 与 **Windows**。原生 GPU 渲染、启动迅速、空闲内存约 **70–80 MB**，开箱支持 **SSH / SFTP / Telnet / 串口 / RDP** 五种协议、多标签群发与同步键盘、实时主机监控、内置端口转发、AI 运维助手以及可选自建端到端加密云同步。
 
 [![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.1.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.2.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -22,9 +22,9 @@
 | :---: | :---: |
 | ![个人中心与云同步](docs/screenshots/account-sync.png) | ![Windows 云端 AI 额度](docs/screenshots/windows.png) |
 
-| 免 Agent 服务器实时监控（CPU / 内存 / 网络 / 磁盘） |
-| :---: |
-| ![服务器实时监控](docs/screenshots/monitor.png) |
+| 免 Agent 服务器实时监控（CPU / 内存 / 网络 / 磁盘） | 多标签群发命令与实时同步键盘 |
+| :---: | :---: |
+| ![服务器实时监控](docs/screenshots/monitor.png) | ![多标签群发命令与同步键盘](docs/screenshots/multi-exec.png) |
 
 ---
 
@@ -38,6 +38,7 @@
 ### 高速终端、SFTP 文件管理与系统监控
 - **GPU 加速终端**：基于 `alacritty_terminal` 与 GPUI 渲染，支持中文输入法候选框跟随光标、大流量输出流畅不卡顿、终端历史查找与字号实时缩放。
 - **快捷命令**：自定义常用运维命令，点击**仅填入终端命令行，绝不自动运行**；检测到 `vim`/`top` 等全屏程序运行中自动拦截防误触。
+- **多标签多执行（群发命令栏 + 实时同步键盘）**：按 `⌘⇧B`（macOS）/ `Ctrl+Shift+B`（Windows）展开底部群发命令栏，覆盖 SSH、本机终端、Telnet 与串口标签页，支持「填入」与「同时执行」、`↑`/`↓` 历史记录、按分组快选及可选实时同步键盘；展开默认仅勾选当前已连接标签页、状态仅存内存不落盘，自动跳过已断开及 `vim`/`top` 等全屏程序标签页并过滤危险控制字符。
 - **双栏 SFTP 文件管理**：本地/远端分栏浏览、排序、多选、新建/重命名/删除、整目录递归上传下载、实时速率与同名冲突策略；关闭标签或退出软件时若有传输未完成会二次确认，取消传输自动清理远端 `.part` 半截文件。
 - **免 Agent 实时监控**：连接 Linux 服务器后无需安装任何服务端 Agent，每 3 秒自动采集并绘制 CPU、内存、网络收发速率与本机磁盘使用率曲线（80% 以上高亮提醒）。
 
@@ -106,7 +107,7 @@ cargo build --release
 ./scripts/package-mac.sh
 ```
 
-生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.1.0-<arch>.dmg`。
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.2.0-<arch>.dmg`。
 
 ### Windows 编译与打包
 
@@ -157,7 +158,7 @@ AI_MODELS=deepseek-chat,deepseek-reasoner \
 ```text
 ssh-tool/
 ├── src/                # 桌面客户端源码（Rust + GPUI）
-│   ├── app/            # 主界面、会话页、SFTP/监控/转发/AI/个人中心交互与视图
+│   ├── app/            # 主界面、会话页、多执行群发/同步键盘、SFTP/监控/转发/AI/个人中心交互与视图
 │   ├── ssh.rs          # SSH 会话与密钥/指纹管理
 │   ├── files.rs        # SFTP 远端与本地文件浏览
 │   ├── transfer.rs     # 批量与目录传输引擎
