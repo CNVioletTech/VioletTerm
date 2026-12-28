@@ -1,0 +1,195 @@
+# SSH Tool
+
+> **[中文](README.md) | English**
+
+A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS** and **Windows**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–80 MB** RAM (~22 MB in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
+
+[![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+![Version](https://img.shields.io/badge/Version-1.0.0-2563eb.svg)
+![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
+
+---
+
+## Screenshots
+
+| Home & Multi-Protocol Hosts (macOS) | Deep Sea Dark Terminal & AI Ops Assistant |
+| :---: | :---: |
+| ![Home and multi-protocol hosts](docs/screenshots/home.png) | ![Dark terminal and AI ops assistant](docs/screenshots/terminal-ai-dark.png) |
+
+| Account Center & E2EE Cloud Sync | Cloud AI Quota & Model Settings (Windows) |
+| :---: | :---: |
+| ![Account center and E2EE cloud sync](docs/screenshots/account-sync.png) | ![Windows cloud AI quota and settings](docs/screenshots/windows.png) |
+
+| Agentless Real-Time Linux Monitoring (CPU / Memory / Network / Disk) |
+| :---: |
+| ![Real-time server monitoring](docs/screenshots/monitor.png) |
+
+---
+
+## Key Features
+
+### Multi-Protocol Connections & Host Management
+- **5 Remote Protocols + Local Terminal**:
+  - **SSH**: Password, Ed25519 / ECDSA / RSA private keys, and passphrase-protected keys.
+  - **Standalone SFTP**: Jump straight into the dual-pane file manager for storage-only nodes.
+  - **Telnet**: Full RFC 854 / 1073 / 1091 / 1143 negotiation for routers, switches, and network gear.
+  - **Serial / Console**: Native macOS `termios` and Windows Overlapped COM support with configurable baud rate, data bits, parity, stop bits, and flow control.
+  - **RDP Remote Desktop**: X.224 reachability probe plus native client launch (Microsoft Windows App on macOS; `mstsc.exe` with Win32 DPAPI credential encryption on Windows).
+  - **Local Terminal**: Built-in macOS PTY and Windows ConPTY tabs.
+- **Host & Config Management**: Nested host groups, inline rename/delete, instant search, recent connections, one-click `~/.ssh/config` import (with `Include` / wildcard inheritance & deduplication), and pre-connect reachability checks.
+- **Proxy Support**: Built-in **SOCKS5** and **HTTP CONNECT** proxy tunneling for SSH, SFTP, and Telnet connections.
+
+### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring
+- **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, and live font scaling.
+- **Safe Quick Commands**: Store frequent ops snippets—clicking **only inserts into the prompt and never auto-executes**, with automatic protection when fullscreen TUI apps (`vim`, `top`, etc.) are active.
+- **Dual-Pane SFTP File Manager**: Side-by-side local/remote browsing, sorting, multi-select, mkdir/rename/delete, recursive directory upload/download, live throughput, and conflict resolution. Prompts before closing active transfers and automatically cleans up remote `.part` temporary files on cancel or disconnect.
+- **Agentless Real-Time Monitoring**: No remote agent required—samples Linux CPU, memory, network I/O, and local disk utilization every 3 seconds with live charts and >80% threshold highlights.
+
+### Built-In Port Forwarding
+- Supports **Local (`-L`)**, **Remote (`-R`)**, and **Dynamic SOCKS5 (`-D`)** forwarding implemented directly over `russh` + `tokio`.
+- Automatically establishes background SSH tunnels without opening a terminal tab, tracks active connections in real time, copies equivalent `ssh` commands in one click, and confirms before closing active tunnels on app exit.
+
+### AI Ops Assistant (3 Modes)
+- **Local Guide (Default, 100% Offline)**: Built-in troubleshooting playbooks across 10 common Linux categories (disk, CPU/memory, ports, logs, Docker, SSH permissions, etc.)—no network or API key required.
+- **Custom Model**: Works with DeepSeek, OpenAI, Qwen, local Ollama, or any OpenAI-compatible SSE endpoint. API keys are stored exclusively in the OS keychain.
+- **Cloud AI Quota**: Sign in to your self-hosted sync server to share model quotas across devices without distributing raw API keys; per-request atomic deduction with automatic refund on upstream errors.
+- **Strict Safety Boundaries**: AI suggestions only offer **Copy** and **Insert into Terminal**—never auto-run. "Attach Host Context" is strictly off by default and never sends passwords, private keys, or keychain entries.
+
+### Account Center & Self-Hosted E2EE Cloud Sync (Optional)
+- **100% Offline Capable**: Every local terminal, file transfer, forwarding, monitoring, and local AI feature works completely offline without signing in.
+- **Zero-Knowledge Encryption**: Sync payloads are encrypted locally with your Sync Master Passphrase via **Argon2id + AES-256-GCM** before upload; the server stores only ciphertext and can never recover your passphrase.
+- **Conflict Resolution & Backups**: Three-way smart merge, keep local, or use remote—with automatic `0600` local snapshots in `sync-backups/` before overwriting. Credential vault sync is opt-in and off by default.
+
+### Themes & Native Polish
+- Four built-in themes (**Cloud White**, **Warm Sand**, **Deep Sea**, **Mint Night**) with system light/dark auto-switching and top-bar quick toggle.
+
+---
+
+## Security Design
+
+- **OS Keychain Isolation**: Host passwords, key passphrases, proxy passwords, AI API keys, and sync tokens live in macOS Keychain or Windows Credential Manager—never written in plaintext to JSON config files.
+- **MITM Protection**: First connections require explicit server host-key fingerprint verification stored in an isolated `known_hosts`; changed fingerprints immediately abort before credentials are sent.
+- **Hardened HTTP Clients**: AI and cloud sync clients disable HTTP redirects (`Policy::none()`) and enforce strict timeouts and response size caps.
+- **Memory Zeroization**: Derived E2EE keys, sync tokens, and secret payloads use `zeroize` to wipe memory on lock or exit.
+
+---
+
+## Download & Install
+
+Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CNVioletTech/ssh-tool/releases/latest)**:
+
+- **macOS (Apple Silicon, macOS 14+)**: Download `SSH-Tool-*-arm64.dmg` and drag **SSH Tool** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
+  ```bash
+  xattr -cr "/Applications/SSH Tool.app"
+  ```
+- **Windows (x64)**: Available as a per-user installer (`-setup.exe`, no admin privileges needed) or portable archive (`-portable.zip`). If Windows SmartScreen appears, click **More info → Run anyway**, or build directly from source.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **Rust**: Latest stable toolchain (Edition 2024)
+- **macOS**: macOS 14+ (Apple Silicon / Intel)
+- **Windows**: Windows 10 / 11 (`x86_64`), GNU toolchain (`x86_64-pc-windows-gnu`) + MinGW-w64 `windres`; [NSIS 3](https://nsis.sourceforge.io/) if building the installer
+
+> Note: `.cargo/config.toml` sets the default build target directory to `../../../Library/Caches/ssh-tool-target` to keep multi-GB build artifacts out of synced folders on macOS. Override with `CARGO_TARGET_DIR=target` as needed.
+
+### macOS Build & `.dmg` Packaging
+
+```bash
+# 1. Run unit tests
+cargo test
+
+# 2. Build release binary and assemble SSH Tool.app
+cargo build --release
+./scripts/bundle-mac.sh release
+
+# 3. Package release .dmg
+./scripts/package-mac.sh
+```
+
+### Windows Build & Packaging
+
+Windows builds use precompiled HLSL shaders with the GNU toolchain (scripts in [`scripts/windows/`](scripts/windows/)):
+
+```powershell
+# 1. Precompile GPUI HLSL shaders using system d3dcompiler_47.dll
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\compile-shaders.ps1 `
+  <path-to-gpui-shaders.hlsl> C:\ssh-tool-build\shaders
+
+# 2. Run unit tests
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -Cargo 'test'
+
+# 3. Build release and package setup.exe + portable.zip
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\package.ps1
+```
+
+---
+
+## Self-Hosted Sync & Cloud AI Server
+
+This repository includes a standalone lightweight server in [`server/`](server/)—a single Rust binary (~5.9 MB) with embedded SQLite WAL, zero external database dependencies, and Docker support:
+
+```bash
+cd server
+cargo test
+cargo build --release
+
+# Start the server (omit AI_UPSTREAM_URL to run cloud sync only)
+LISTEN_ADDR=127.0.0.1:8787 \
+DB_PATH=./data/sync.db \
+AI_UPSTREAM_URL=https://api.deepseek.com/v1 \
+AI_UPSTREAM_KEY=sk-your-key \
+AI_MODELS=deepseek-chat,deepseek-reasoner \
+./target/release/ssh-tool-server
+
+# Inspect and manage per-account Cloud AI quotas via CLI
+./target/release/ssh-tool-server quota list --db ./data/sync.db
+./target/release/ssh-tool-server quota set ops@example.com 500 --db ./data/sync.db
+```
+
+See **[server/README.md](server/README.md)** and **[server/Dockerfile](server/Dockerfile)** for full environment variables, Caddy HTTPS reverse proxy setup, and container deployment.
+
+---
+
+## Repository Structure
+
+```text
+ssh-tool/
+├── src/                # Desktop client source (Rust + GPUI)
+│   ├── app/            # Main UI, tabs, SFTP, monitor, forwarding, AI & account views
+│   ├── ssh.rs          # SSH sessions, keys & host-key fingerprint verification
+│   ├── files.rs        # Dual-pane local & SFTP remote file browser
+│   ├── transfer.rs     # Batch & recursive directory transfer engine
+│   ├── monitor.rs      # Agentless Linux system metrics collector & parser
+│   ├── forward.rs      # Built-in -L / -R / -D port forwarding & SOCKS5
+│   ├── proxy.rs        # SOCKS5 / HTTP CONNECT proxy tunneling
+│   ├── pty.rs          # Local terminal (macOS PTY / Windows ConPTY)
+│   ├── telnet.rs       # Telnet RFC protocol state machine
+│   ├── serial.rs       # Cross-platform Serial / Console I/O
+│   ├── rdp.rs          # RDP X.224 probe & native client launcher
+│   ├── ai.rs           # Local ops guide, OpenAI SSE & Cloud AI quota stream parser
+│   ├── sync_crypto.rs  # Argon2id + AES-256-GCM E2EE & three-way smart merge
+│   ├── sync.rs         # Cloud sync & Cloud AI HTTP client
+│   ├── secret.rs       # Cross-platform OS keychain wrapper (serialized FIFO queue)
+│   └── store.rs        # Host, group, snippet & settings persistence
+├── server/             # Standalone self-hosted E2EE sync & AI relay server (Rust + SQLite)
+├── assets/             # App icons (.icns / .ico), SVG icons & Windows resources
+├── scripts/            # macOS & Windows build, packaging & automated verification scripts
+└── docs/screenshots/   # README preview screenshots
+```
+
+---
+
+## Community & Acknowledgements
+
+Thanks to the **[LINUX DO](https://linux.do)** open-source community for early feedback and testing. Feel free to open an Issue or Pull Request!
+
+---
+
+## License
+
+Released under the **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)**.
