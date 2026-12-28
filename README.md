@@ -64,6 +64,18 @@
 
 ---
 
+## 下载安装
+
+前往 **[GitHub Releases](https://github.com/CNVioletTech/ssh-tool/releases/latest)** 下载对应平台安装包：
+
+- **macOS（Apple Silicon，macOS 14+）**：下载 `.dmg` 打开后拖入「应用程序」。个人开源构建暂未含 Apple 公证，如首次打开提示无法验证，可在「系统设置 → 隐私与安全性」点「仍要打开」，或在终端执行：
+  ```bash
+  xattr -cr "/Applications/SSH Tool.app"
+  ```
+- **Windows（x64）**：提供免管理员安装版（`-setup.exe`）与解压即用便携版（`-portable.zip`）。如遇 SmartScreen 提示，点击「更多信息 → 仍要运行」即可，或拉取源码自行编译。
+
+---
+
 ## 从源码编译与打包
 
 ### 环境要求
@@ -159,6 +171,12 @@ ssh-tool/
 ├── scripts/            # macOS 与 Windows 编译、打包和自动验收脚本
 └── docs/screenshots/   # README 界面预览图
 ```
+
+---
+
+## 社区与致谢
+
+感谢 **[LINUX DO](https://linux.do)** 开源技术社区及各位佬友的关注、测试与建议。欢迎前往社区交流或在本仓库提交 Issue / PR。
 
 ---
 
