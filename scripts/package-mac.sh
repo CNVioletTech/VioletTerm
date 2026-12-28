@@ -32,6 +32,19 @@ ln -s /Applications "$stage/Applications"
 
 mkdir -p "$out"
 rm -f "$dmg"
-hdiutil create -volname "SSH Tool" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+ok=0
+for attempt in 1 2 3; do
+  if hdiutil create -volname "SSH Tool" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null; then
+    ok=1
+    break
+  fi
+  echo "hdiutil 第 ${attempt} 次打包受阻，稍后重试…" >&2
+  rm -f "$dmg"
+  sleep 3
+done
+if [ "$ok" -ne 1 ]; then
+  echo "错误：hdiutil 连续 3 次打包失败" >&2
+  exit 1
+fi
 ls -lh "$dmg"
 echo "$dmg"

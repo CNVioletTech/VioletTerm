@@ -2,6 +2,7 @@
 
 基于 **Rust + GPUI** 打造的跨平台开源桌面终端与服务器管理工具，支持 **macOS** 与 **Windows**。原生 GPU 渲染、启动迅速、空闲内存约 **70–80 MB**，开箱支持 **SSH / SFTP / Telnet / 串口 / RDP** 五种协议、实时主机监控、内置端口转发、AI 运维助手以及可选自建端到端加密云同步。
 
+[![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 ![Version](https://img.shields.io/badge/Version-1.0.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)

@@ -1,0 +1,255 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build and publish (e.g. v1.0.0; defaults to current ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Validate version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve and validate release version
+        id: info
+        shell: bash
+        run: |
+          set -euo pipefail
+          desktop_ver=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          server_ver=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' server/Cargo.toml | head -1)
+          if [ "$desktop_ver" != "$server_ver" ]; then
+            echo "Version mismatch: Cargo.toml=$desktop_ver server/Cargo.toml=$server_ver" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            tag="${{ github.ref_name }}"
+          else
+            tag="v${desktop_ver}"
+          fi
+          if [[ "$tag" == v* ]] && [ "${tag#v}" != "$desktop_ver" ]; then
+            echo "Tag $tag does not match Cargo.toml version $desktop_ver" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$desktop_ver" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Package macOS ARM64 (.dmg)
+    needs: meta
+    runs-on: macos-14
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch dependencies & run macOS tests
+        run: |
+          cargo fetch --locked
+          cargo test --locked
+
+      - name: Build and package macOS DMG (no selftest)
+        run: ./scripts/package-mac.sh "${{ github.workspace }}/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/SSH-Tool-*-arm64.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Package Windows x64 (.exe + .zip)
+    needs: meta
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up MinGW-w64 (gcc + windres)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Expose MinGW-w64 on PATH
+        shell: pwsh
+        run: |
+          $mingwBin = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch crates and compile GPUI HLSL shaders
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $hlsl = Get-ChildItem -Path (Join-Path $cargoHome 'registry\src') -Filter 'shaders.hlsl' -Recurse |
+            Where-Object { $_.FullName -like '*gpui_renderer_d3d11*' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $hlsl) { throw 'gpui_renderer_d3d11 shaders.hlsl not found in cargo registry' }
+          $shaderDir = Join-Path $env:RUNNER_TEMP 'gpui-shaders'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\compile-shaders.ps1 $hlsl $shaderDir
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_SHADERS_DIR=$shaderDir"
+
+      - name: Run Windows tests & build release binary
+        shell: pwsh
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Verify no selftest code and package setup.exe + portable.zip
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ needs.meta.outputs.version }}'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\release\ssh-tool.exe'
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          $raw = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+          if ($raw.Contains('SSH_TOOL_SELFTEST')) {
+            throw 'Release binary unexpectedly contains SSH_TOOL_SELFTEST'
+          }
+
+          # 1. Portable zip
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'target\portable-stage'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item $exe (Join-Path $stage 'ssh-tool.exe')
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'LICENSE') (Join-Path $stage 'LICENSE')
+          $zip = Join-Path $dist "SSH-Tool-$ver-x64-portable.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          Remove-Item $stage -Recurse -Force
+
+          # 2. NSIS setup.exe
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis -and (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress | Out-Host
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          $setup = Join-Path $dist "SSH-Tool-$ver-x64-setup.exe"
+          & $makensis '/INPUTCHARSET' 'UTF8' "/DVERSION=$ver" "/DEXE_PATH=$exe" "/DOUT_FILE=$setup" 'scripts\windows\installer.nsi'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/SSH-Tool-*-x64-setup.exe
+            dist/SSH-Tool-*-x64-portable.zip
+          if-no-files-found: error
+
+  build-server:
+    name: Package Sync & AI Server (Linux x86_64)
+    needs: meta
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - name: Run server tests & build release
+        working-directory: server
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Package server tarball
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          stage="dist/ssh-tool-server-${ver}-linux-x86_64"
+          mkdir -p "$stage"
+          cp server/target/release/ssh-tool-server "$stage/"
+          cp server/README.md server/Dockerfile LICENSE "$stage/"
+          tar -C dist -czf "dist/ssh-tool-server-${ver}-linux-x86_64.tar.gz" "ssh-tool-server-${ver}-linux-x86_64"
+          rm -rf "$stage"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x64
+          path: dist/ssh-tool-server-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, build-macos, build-windows, build-server]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          sha256sum SSH-Tool-* ssh-tool-server-* > "SHA256SUMS-${ver}.txt"
+          cat "SHA256SUMS-${ver}.txt"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.meta.outputs.tag }}"
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$tag" dist/* \
+              --repo "${{ github.repository }}" \
+              --title "SSH Tool ${tag}" \
+              --generate-notes \
+              --latest
+          fi

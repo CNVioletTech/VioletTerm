@@ -643,7 +643,7 @@ mod tests {
             sock.write_all(b"Welcome Switch> ").await.unwrap();
             let mut buf = [0u8; 512];
             let mut got = Vec::new();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
                     .await
                     .unwrap()
@@ -652,7 +652,9 @@ mod tests {
                     break;
                 }
                 got.extend_from_slice(&buf[..n]);
-                if got.windows(7).any(|w| w == b"version") {
+                if got.windows(7).any(|w| w == b"version")
+                    && got.windows(3).any(|w| w == [IAC, SB, OPT_NAWS])
+                {
                     sock.write_all(b"IOS-MOCK 1.0\r\n").await.unwrap();
                     break;
                 }

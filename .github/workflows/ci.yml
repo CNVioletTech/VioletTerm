@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server (Linux + Docker)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - name: Run server integration & unit tests
+        working-directory: server
+        run: cargo test --locked
+
+      - name: Build server release binary
+        working-directory: server
+        run: cargo build --release --locked
+
+      - name: Verify server Docker image builds
+        run: docker build -f server/Dockerfile server
+
+  macos:
+    name: Desktop (macOS ARM64)
+    runs-on: macos-14
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check selftest feature compiles
+        run: cargo check --locked --features selftest
+
+      - name: Run macOS unit tests
+        run: cargo test --locked
+
+  windows:
+    name: Desktop (Windows x64 GNU)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MinGW-w64 (gcc + windres)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Expose MinGW-w64 on PATH
+        shell: pwsh
+        run: |
+          $mingwBin = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'mingw64\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch crates and compile GPUI HLSL shaders
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gcc --version | Select-Object -First 1
+          windres --version | Select-Object -First 1
+          cargo fetch --locked
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $hlsl = Get-ChildItem -Path (Join-Path $cargoHome 'registry\src') -Filter 'shaders.hlsl' -Recurse |
+            Where-Object { $_.FullName -like '*gpui_renderer_d3d11*' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $hlsl) { throw 'gpui_renderer_d3d11 shaders.hlsl not found in cargo registry' }
+          $shaderDir = Join-Path $env:RUNNER_TEMP 'gpui-shaders'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\compile-shaders.ps1 $hlsl $shaderDir
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_SHADERS_DIR=$shaderDir"
+
+      - name: Check selftest feature compiles
+        shell: pwsh
+        run: cargo check --locked --features selftest
+
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: cargo test --locked
