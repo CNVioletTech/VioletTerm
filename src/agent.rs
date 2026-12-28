@@ -3,7 +3,9 @@
 //! - Windows：优先连接 `\\.\pipe\openssh-ssh-agent` 命名管道，未命中时尝试 Pageant；
 //! 兼容系统 `ssh-agent`、1Password SSH Agent 与硬件安全密钥。
 
-use crate::i18n::{self, Lang};
+use crate::i18n;
+#[cfg(any(unix, test, feature = "selftest"))]
+use crate::i18n::Lang;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use std::time::Duration;
 

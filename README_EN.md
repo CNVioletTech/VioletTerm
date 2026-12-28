@@ -4,9 +4,9 @@
 
 A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS** and **Windows**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–80 MB** RAM (~22 MB in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, multi-tab command broadcast & live synchronized input, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
 
-[![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
+[![CI](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.2.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.3.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -81,7 +81,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 ## Download & Install
 
-Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CNVioletTech/ssh-tool/releases/latest)**:
+Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CNVioletTech/VioletTerm/releases/latest)**:
 
 - **macOS (Apple Silicon, macOS 14+)**: Download `VioletTerm-*-arm64.dmg` and drag **VioletTerm** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
   ```bash

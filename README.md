@@ -4,9 +4,9 @@
 
 基于 **Rust + GPUI** 打造的跨平台开源桌面终端与服务器管理工具，支持 **macOS** 与 **Windows**。原生 GPU 渲染、启动迅速、空闲内存约 **70–80 MB**，开箱支持 **SSH / SFTP / Telnet / 串口 / RDP** 五种协议、多标签群发与同步键盘、实时主机监控、内置端口转发、AI 运维助手以及可选自建端到端加密云同步。
 
-[![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
+[![CI](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.2.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.3.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -75,7 +75,7 @@
 
 ## 下载安装
 
-前往 **[GitHub Releases](https://github.com/CNVioletTech/ssh-tool/releases/latest)** 下载对应平台安装包：
+前往 **[GitHub Releases](https://github.com/CNVioletTech/VioletTerm/releases/latest)** 下载对应平台安装包：
 
 - **macOS（Apple Silicon，macOS 14+）**：下载 `.dmg` 打开后拖入「应用程序」。个人开源构建暂未含 Apple 公证，如首次打开提示无法验证，可在「系统设置 → 隐私与安全性」点「仍要打开」，或在终端执行：
   ```bash
@@ -108,7 +108,7 @@ cargo build --release
 ./scripts/package-mac.sh
 ```
 
-生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/VioletTerm-1.2.0-<arch>.dmg`。
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/VioletTerm-1.3.0-<arch>.dmg`。
 
 ### Windows 编译与打包
 

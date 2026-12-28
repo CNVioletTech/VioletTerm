@@ -342,8 +342,8 @@ pub async fn pose(
                 app.settings.theme = ThemeId::Cloud;
                 apply_theme(ThemeId::Cloud, cx);
                 app.update_state = UpdateState::Available {
-                    version: "1.3.0".into(),
-                    url: "https://github.com/CNVioletTech/VioletTerm/releases/tag/v1.3.0".into(),
+                    version: "1.4.0".into(),
+                    url: "https://github.com/CNVioletTech/VioletTerm/releases/tag/v1.4.0".into(),
                 };
                 app.show(None, window, cx);
                 app.open_settings_tab(SettingsTab::TerminalSecurity, window, cx);
