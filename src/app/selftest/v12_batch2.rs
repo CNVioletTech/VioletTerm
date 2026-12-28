@@ -122,7 +122,7 @@ async fn start_mock_agent(
             let stream = futures::stream::unfold(Some(first), move |pending| {
                 let name = serve_name.clone();
                 async move {
-                    let mut server = pending?;
+                    let server = pending?;
                     if server.connect().await.is_err() {
                         return None;
                     }

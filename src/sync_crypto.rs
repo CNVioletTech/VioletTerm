@@ -148,6 +148,12 @@ pub struct DerivedKey {
     pub kdf: KdfParams,
 }
 
+impl DerivedKey {
+    pub(crate) fn key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
 impl std::fmt::Debug for DerivedKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DerivedKey")

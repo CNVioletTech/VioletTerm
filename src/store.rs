@@ -814,6 +814,89 @@ fn sanitize_saved(saved: &mut Saved) {
     }
 }
 
+fn sanitize_single_host(host: &mut Host, valid_proxies: &std::collections::HashSet<u64>) {
+    host.group = host.group.trim().to_string();
+    if host.group.is_empty() {
+        host.group = DEFAULT_GROUP.into();
+    }
+    if let Some(pid) = host.proxy_id
+        && !valid_proxies.contains(&pid)
+    {
+        host.proxy_id = None;
+    }
+    match host.protocol {
+        Protocol::Serial => {
+            host.addr = host
+                .addr
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            host.port = 0;
+            host.user.clear();
+            host.proxy_id = None;
+            host.auth = Auth::Password;
+            host.remember = false;
+            let mut cfg = host.serial.take().unwrap_or_default();
+            cfg.sanitize();
+            host.serial = Some(cfg);
+            host.rdp = None;
+            host.ssh = None;
+        }
+        Protocol::Telnet => {
+            host.addr = normalize_addr(&host.addr);
+            if host.port == 0 {
+                host.port = Protocol::Telnet.default_port();
+            }
+            host.user.clear();
+            host.auth = Auth::Password;
+            host.remember = false;
+            host.serial = None;
+            host.rdp = None;
+            host.ssh = None;
+        }
+        Protocol::Rdp => {
+            host.addr = normalize_addr(&host.addr);
+            if host.port == 0 {
+                host.port = Protocol::Rdp.default_port();
+            }
+            let cleaned: String = host
+                .user
+                .trim()
+                .chars()
+                .filter(|&c| !is_bad_rdp_user_char(c))
+                .collect();
+            let mut end = cleaned.len().min(256);
+            while !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            host.user = cleaned[..end].to_string();
+            host.proxy_id = None;
+            host.auth = Auth::Password;
+            host.serial = None;
+            host.rdp = Some(host.rdp.take().unwrap_or_default());
+            host.ssh = None;
+        }
+        Protocol::Ssh | Protocol::Sftp => {
+            host.addr = normalize_addr(&host.addr);
+            if host.port == 0 {
+                host.port = host.protocol.default_port();
+            }
+            if host.auth == Auth::Agent {
+                host.remember = false;
+            }
+            host.serial = None;
+            host.rdp = None;
+            if let Some(mut opts) = host.ssh.take() {
+                if host.protocol == Protocol::Sftp {
+                    opts.forward_agent = false;
+                }
+                host.ssh = opts.normalized();
+            }
+        }
+    }
+}
+
 /// 校验并清理所有无效的跳板机引用（目标不存在、非 SSH、成环或超出级数上限）。
 pub(crate) fn sanitize_jump_chains(hosts: &mut [Host]) {
     let bad_jump_ids: Vec<u64> = hosts
@@ -1004,23 +1087,72 @@ impl HostStore {
         })
     }
 
-    /// 批量新增主机（导入配置用），只原子写盘一次。
+    /// 批量新增主机（导入配置用），逐台清洗校验且只原子写盘一次。
     pub fn put_many(&mut self, hosts: Vec<Host>) -> Result<Vec<Host>> {
         if hosts.is_empty() {
             return Ok(Vec::new());
         }
         self.change(|saved| {
-            let mut added = Vec::with_capacity(hosts.len());
+            let valid_proxies: std::collections::HashSet<u64> =
+                saved.proxies.iter().map(|p| p.id).collect();
+            let mut added_ids = Vec::with_capacity(hosts.len());
             for mut host in hosts {
+                let addr_ok = match host.protocol {
+                    Protocol::Serial => {
+                        let trimmed = host.addr.trim();
+                        !trimmed.is_empty()
+                            && trimmed.len() <= 128
+                            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+                    }
+                    _ => is_valid_host_addr(&normalize_addr(&host.addr)),
+                };
+                if !addr_ok {
+                    continue;
+                }
+                sanitize_single_host(&mut host, &valid_proxies);
                 if host.group != DEFAULT_GROUP && !saved.groups.contains(&host.group) {
                     saved.groups.push(host.group.clone());
                 }
                 saved.next_id += 1;
                 host.id = saved.next_id;
-                saved.hosts.push(host.clone());
-                added.push(host);
+                added_ids.push(host.id);
+                saved.hosts.push(host);
             }
-            added
+            sanitize_jump_chains(&mut saved.hosts);
+            added_ids
+                .into_iter()
+                .filter_map(|id| saved.hosts.iter().find(|h| h.id == id).cloned())
+                .collect()
+        })
+    }
+
+    /// 批量绑定导入主机的跳板关系（(目标主机编号, 跳板主机编号)），统一校验协议、环与跳数上限。
+    pub fn bind_imported_jumps(&mut self, links: &[(u64, u64)]) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
+        self.change(|saved| {
+            for &(host_id, jump_id) in links {
+                if host_id == jump_id {
+                    continue;
+                }
+                let valid_jump = saved
+                    .hosts
+                    .iter()
+                    .any(|h| h.id == jump_id && matches!(h.protocol, Protocol::Ssh));
+                if !valid_jump {
+                    continue;
+                }
+                if let Some(host) = saved.hosts.iter_mut().find(|h| h.id == host_id) {
+                    if !matches!(host.protocol, Protocol::Ssh | Protocol::Sftp) {
+                        continue;
+                    }
+                    let mut opts = host.ssh.take().unwrap_or_default();
+                    opts.jump_id = Some(jump_id);
+                    host.ssh = opts.normalized();
+                }
+            }
+            sanitize_jump_chains(&mut saved.hosts);
         })
     }
 

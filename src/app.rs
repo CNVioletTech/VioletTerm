@@ -667,6 +667,9 @@ impl AppView {
         if matches!(self.dialog, Some(Dialog::Settings(_))) {
             self.revert_settings(window, cx);
         }
+        if let Some(Dialog::Import(state)) = &mut self.dialog {
+            state.clear_sensitive(window, cx);
+        }
         self.dialog = None;
         self.show(self.active, window, cx);
     }

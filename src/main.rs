@@ -3,10 +3,12 @@
 mod agent;
 mod ai;
 mod app;
+mod backup;
 mod copy;
 mod files;
 mod forward;
 mod i18n;
+mod migrate;
 mod monitor;
 mod proxy;
 mod pty;

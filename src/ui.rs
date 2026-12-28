@@ -25,7 +25,8 @@ gpui_kit_assets::icon_assets!(
         Globe, Cloud, CloudUpload, CloudDownload, LogOut, GitMerge, SlidersHorizontal,
         CornerDownLeft, ArrowUpRight, Square, Play, Radio, SendHorizontal, ListChecks, Pause,
         ClipboardPaste, ExternalLink, FingerprintPattern, Archive,
-        GitFork, ArrowRight, Eye, EyeOff, ShieldAlert, RotateCcw, Unplug, Route
+        GitFork, ArrowRight, Eye, EyeOff, ShieldAlert, RotateCcw, Unplug, Route,
+        FileLock, ArchiveRestore, Table
     ]
 );
 

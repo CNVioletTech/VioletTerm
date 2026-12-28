@@ -963,10 +963,17 @@ impl AppView {
 
     /// 组装当前本机的同步载荷（若勾选同步密钥库，再经 FIFO 钥匙串队列读出主机/代理/AI 凭据）。
     fn snapshot_local_base(&self) -> (SyncPayload, Vec<SecretRef>) {
+        self.snapshot_local_for_export(self.settings.sync.sync_secrets)
+    }
+
+    pub(super) fn snapshot_local_for_export(
+        &self,
+        include_secrets: bool,
+    ) -> (SyncPayload, Vec<SecretRef>) {
         let (groups, hosts, proxies, forwards) = self.hosts.export_sync();
         let shortcuts = self.shortcuts.list().to_vec();
         let mut refs = Vec::new();
-        if self.settings.sync.sync_secrets {
+        if include_secrets {
             for h in &hosts {
                 if h.remember && h.auth != crate::store::Auth::Agent {
                     refs.push(SecretRef::from_host(h));
@@ -1018,6 +1025,16 @@ impl AppView {
     fn apply_synced_payload(
         &mut self,
         payload: &SyncPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.apply_payload_with_secrets(payload, self.settings.sync.sync_secrets, window, cx)
+    }
+
+    pub(super) fn apply_payload_with_secrets(
+        &mut self,
+        payload: &SyncPayload,
+        write_secrets: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1086,6 +1103,10 @@ impl AppView {
         {
             self.settings.ai.mode = crate::store::AiMode::Local;
         }
+        self.settings.save(&dir).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("保存恢复的偏好设置失败：{err}"),
+            Lang::En => format!("Failed to save restored settings: {err}"),
+        })?;
         self.refresh_ai_placeholders(window, cx);
         let active_theme = self.settings.resolved_theme(self.system_dark);
         apply_theme(active_theme, cx);
@@ -1106,9 +1127,9 @@ impl AppView {
         {
             self.filter = Filter::All;
         }
-        // 只有本机明确开启「同时加密同步密码与密钥库」才把云端密文里的凭据写进本机钥匙串，
+        // 只有明确允许恢复密钥库时才把密文里的凭据写进本机钥匙串，
         // 且仅允许写回清洗后配置里真实存在且勾选记住密码的槽位（限制数量与长度防滥用）。
-        if self.settings.sync.sync_secrets
+        if write_secrets
             && let Some(secrets) = &payload.secrets
         {
             let mut allowed: HashSet<SecretRef> = HashSet::new();
@@ -1133,17 +1154,18 @@ impl AppView {
             }
             let items: Vec<(Slot, Zeroizing<String>)> = secrets
                 .iter()
-                .filter(|s| {
+                .filter_map(|s| {
                     if s.value.is_empty() || s.value.len() > 2048 || !allowed.contains(&s.target) {
-                        return false;
+                        return None;
                     }
-                    if matches!(s.target, SecretRef::Totp { .. }) {
-                        return crate::totp::validate_and_normalize(&s.value).is_ok();
-                    }
-                    true
+                    let val = if matches!(s.target, SecretRef::Totp { .. }) {
+                        crate::totp::validate_and_normalize(&s.value).ok()?
+                    } else {
+                        s.value.clone()
+                    };
+                    Some((s.target.to_slot(), Zeroizing::new(val)))
                 })
-                .take(200)
-                .map(|s| (s.target.to_slot(), Zeroizing::new(s.value.clone())))
+                .take(500)
                 .collect();
             if !items.is_empty() {
                 let _ = secret::enqueue(move || {

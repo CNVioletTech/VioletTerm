@@ -38,7 +38,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
   - **Serial / Console**: Native macOS `termios` and Windows Overlapped COM support with configurable baud rate, data bits, parity, stop bits, and flow control.
   - **RDP Remote Desktop**: X.224 reachability probe plus native client launch (Microsoft Windows App on macOS; `mstsc.exe` with Win32 DPAPI credential encryption on Windows).
   - **Local Terminal**: Built-in macOS PTY and Windows ConPTY tabs.
-- **Host & Config Management**: Nested host groups, inline rename/delete, instant search, recent connections, one-click `~/.ssh/config` import (with `Include` / wildcard inheritance & deduplication), and pre-connect reachability checks.
+- **Host Management, Migration & Backup**: Nested host groups, inline rename/delete, instant search, recent connections, and pre-connect reachability checks; one-click migration from **OpenSSH (safe `Include` & `ProxyJump` expansion), FinalShell, Xshell (`.xsh`), MobaXterm (`.mxtsessions`), and standard CSV** with deduplication and OS keychain storage for imported secrets; plus local end-to-end encrypted backup and restore (`.vtbak`).
 - **Proxy Support**: Built-in **SOCKS5** and **HTTP CONNECT** proxy tunneling for SSH, SFTP, and Telnet connections.
 
 ### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring

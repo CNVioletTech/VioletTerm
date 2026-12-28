@@ -32,7 +32,7 @@
 
 ### 多协议连接与主机管理
 - **五种远程协议 + 本机终端**：支持 **SSH**（密码与 Ed25519 / ECDSA / RSA 私钥及带口令密钥）、**SFTP 独立连接**、**Telnet**（RFC 854 / 1073 / 1091 / 1143）、**串口 / Console**（macOS `termios` 与 Windows Overlapped COM，可配波特率、数据位、校验位、停止位与流控）、**RDP 远程桌面**（X.224 探活并联动系统原生客户端）以及 **本机终端**（macOS PTY / Windows ConPTY）。
-- **连接管理**：主机分组、原地改名/删除分组、关键词搜索、最近连接、一键导入 `~/.ssh/config`（自动去重与 `Include` / 通配符继承）、连接前测试连通性。
+- **连接管理与一键搬家**：主机分组、原地改名/删除分组、关键词搜索、最近连接、连接前测试连通性；支持从 **OpenSSH（安全 `Include` 与 `ProxyJump` 展开） / FinalShell / Xshell（`.xsh`） / MobaXterm（`.mxtsessions`） / 标准 CSV** 一键导入并自动去重，导入密码仅写入系统钥匙串；同时支持本地端到端加密备份与恢复（`.vtbak`）。
 - **代理支持**：内置 **SOCKS5** 与 **HTTP CONNECT** 代理隧道，可直接用于 SSH、SFTP 与 Telnet 连接。
 
 ### 高速终端、SFTP 文件管理与系统监控
