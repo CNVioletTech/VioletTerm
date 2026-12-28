@@ -11,7 +11,7 @@ use crate::{
 };
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use futures::channel::mpsc as ui_mpsc;
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpStream, tcp::OwnedWriteHalf},
@@ -403,10 +403,12 @@ enum WriteOutcome {
 }
 
 /// 带超时且可被 Command::Close 中断的写入，防止半开连接或恶意发包把会话永远卡死。
+/// 写入期间到达的输入或缩放命令会暂存进 `pending`，写完后按序继续处理，绝不静默丢弃。
 async fn write_bounded(
     writer: &mut OwnedWriteHalf,
     data: &[u8],
     commands_rx: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &mut VecDeque<Command>,
 ) -> WriteOutcome {
     if data.is_empty() {
         return WriteOutcome::Ok;
@@ -420,7 +422,7 @@ async fn write_bounded(
                     .into(),
             ),
         },
-        _ = wait_close(commands_rx) => WriteOutcome::Closed,
+        _ = wait_close(commands_rx, pending) => WriteOutcome::Closed,
     }
 }
 
@@ -432,6 +434,7 @@ pub fn connect(
     ui: ui_mpsc::UnboundedSender<Event>,
 ) {
     runtime().spawn(async move {
+        let mut pending: VecDeque<Command> = VecDeque::new();
         let stream = tokio::select! {
             res = dial_tcp(&target) => match res {
                 Ok(stream) => stream,
@@ -440,7 +443,7 @@ pub fn connect(
                     return;
                 }
             },
-            _ = wait_close(&mut commands_rx) => {
+            _ = wait_close(&mut commands_rx, &mut pending) => {
                 let _ = ui.unbounded_send(Event::Closed);
                 return;
             }
@@ -452,7 +455,7 @@ pub fn connect(
         let (mut reader, mut writer) = stream.into_split();
 
         let init = parser.init_negotiation();
-        match write_bounded(&mut writer, &init, &mut commands_rx).await {
+        match write_bounded(&mut writer, &init, &mut commands_rx, &mut pending).await {
             WriteOutcome::Ok => {}
             WriteOutcome::Closed => {
                 let _ = tokio::time::timeout(Duration::from_millis(300), writer.shutdown()).await;
@@ -479,7 +482,7 @@ pub fn connect(
                         Ok(n) => {
                             let (display, reply) = parser.feed(&buf[..n]);
                             if !reply.is_empty() {
-                                match write_bounded(&mut writer, &reply, &mut commands_rx).await {
+                                match write_bounded(&mut writer, &reply, &mut commands_rx, &mut pending).await {
                                     WriteOutcome::Ok => {}
                                     WriteOutcome::Closed => {
                                         let _ = tokio::time::timeout(Duration::from_millis(300), writer.shutdown()).await;
@@ -506,11 +509,11 @@ pub fn connect(
                         }
                     }
                 }
-                cmd = commands_rx.recv() => {
+                cmd = next_command(&mut pending, &mut commands_rx) => {
                     match cmd {
                         Some(Command::Input(bytes)) => {
                             let out = escape_telnet_input(&bytes, parser.binary_tx(), parser.remote_sga());
-                            match write_bounded(&mut writer, &out, &mut commands_rx).await {
+                            match write_bounded(&mut writer, &out, &mut commands_rx, &mut pending).await {
                                 WriteOutcome::Ok => {}
                                 WriteOutcome::Closed => {
                                     let _ = tokio::time::timeout(Duration::from_millis(300), writer.shutdown()).await;
@@ -525,7 +528,7 @@ pub fn connect(
                         }
                         Some(Command::Resize(size)) => {
                             if let Some(frame) = parser.set_size(size) {
-                                match write_bounded(&mut writer, &frame, &mut commands_rx).await {
+                                match write_bounded(&mut writer, &frame, &mut commands_rx, &mut pending).await {
                                     WriteOutcome::Ok => {}
                                     WriteOutcome::Closed => {
                                         let _ = tokio::time::timeout(Duration::from_millis(300), writer.shutdown()).await;
@@ -551,10 +554,32 @@ pub fn connect(
     });
 }
 
-async fn wait_close(rx: &mut mpsc::UnboundedReceiver<Command>) {
+const MAX_PENDING_COMMANDS: usize = 4096;
+
+async fn next_command(
+    pending: &mut VecDeque<Command>,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+) -> Option<Command> {
+    if let Some(cmd) = pending.pop_front() {
+        return Some(cmd);
+    }
+    rx.recv().await
+}
+
+async fn wait_close(
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &mut VecDeque<Command>,
+) {
     while let Some(cmd) = rx.recv().await {
         if matches!(cmd, Command::Close) {
             return;
+        }
+        if matches!(cmd, Command::Resize(_)) && matches!(pending.back(), Some(Command::Resize(_))) {
+            *pending.back_mut().unwrap() = cmd;
+            continue;
+        }
+        if pending.len() < MAX_PENDING_COMMANDS {
+            pending.push_back(cmd);
         }
     }
 }
@@ -666,6 +691,16 @@ mod tests {
                     && got.windows(3).any(|w| w == [IAC, SB, OPT_NAWS])
                 {
                     sock.write_all(b"IOS-MOCK 1.0\r\n").await.unwrap();
+                    let _ = sock.shutdown().await;
+                    // 等客户端读完回显并关闭连接，避免内核因残留未读数据发 RST 冲掉输出。
+                    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
                     break;
                 }
             }
@@ -723,5 +758,26 @@ mod tests {
         assert!(ok, "Telnet 终端没有收到服务器回显");
         let _ = cmd_tx.send(Command::Close);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_close_preserves_input_and_coalesces_resizes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Command::Input(b"first".to_vec())).unwrap();
+        tx.send(Command::Resize(TermSize { cols: 90, rows: 30 })).unwrap();
+        tx.send(Command::Resize(TermSize { cols: 120, rows: 40 })).unwrap();
+        tx.send(Command::Input(b"second".to_vec())).unwrap();
+        tx.send(Command::Close).unwrap();
+
+        let mut pending = VecDeque::new();
+        wait_close(&mut rx, &mut pending).await;
+
+        assert_eq!(pending.len(), 3);
+        assert!(matches!(next_command(&mut pending, &mut rx).await, Some(Command::Input(b)) if b == b"first"));
+        assert!(matches!(
+            next_command(&mut pending, &mut rx).await,
+            Some(Command::Resize(TermSize { cols: 120, rows: 40 }))
+        ));
+        assert!(matches!(next_command(&mut pending, &mut rx).await, Some(Command::Input(b)) if b == b"second"));
     }
 }
