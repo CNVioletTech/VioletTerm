@@ -450,7 +450,7 @@ pub async fn check(app: &App_, cx: &mut Cx, id: usize, host: &Host, password: &s
     anyhow::ensure!(desk.answer_name(cx, "收件").await?.is_none(), "新建文件夹没成");
     anyhow::ensure!(desk.chosen(cx, Side::Remote) == ["收件"], "新建以后没有选中它");
     desk.right_click(cx, Side::Remote, None, "down enter").await?;
-    for (bad, why) in [("", "名称没填"), ("a/b", copy::NAME_BAD), ("收件", copy::NAME_TAKEN)] {
+    for (bad, why) in [("", "名称没填"), ("a/b", copy::get().name_bad), ("收件", copy::get().name_taken)] {
         let said = desk.answer_name(cx, bad).await?;
         anyhow::ensure!(said.as_deref() == Some(why), "名字“{bad}”应该说“{why}”，说的是 {said:?}");
     }

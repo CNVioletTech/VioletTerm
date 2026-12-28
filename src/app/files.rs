@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     copy,
     files::{self, Entry, Kind, Lane, Leftover, Place, Side, Trouble},
+    i18n::{self, Lang},
     ssh::Link,
     theme::{self, Palette},
     transfer::{self, Answer, Claimed, Job, Meter, Question, Report, Stage},
@@ -179,35 +180,37 @@ impl EventEmitter<Wish> for Files {}
 
 /// 有东西留在服务器上时，跟用户怎么说。
 fn left_note(left: &[Leftover]) -> Option<String> {
+    let c = copy::get();
     let old = left.iter().find_map(|left| match left {
         Leftover::Old { aside, .. } => {
             let name = Place::Remote(aside.clone()).shown();
             let name = name.rsplit('/').next().unwrap_or_default().to_string();
-            Some(copy::TRANSFER_ASIDE.replace("{name}", &name))
+            Some(c.transfer_aside.replace("{name}", &name))
         }
         Leftover::Part(_) => None,
     });
-    old.or_else(|| (!left.is_empty()).then(|| copy::TRANSFER_LEFT.into()))
+    old.or_else(|| (!left.is_empty()).then(|| c.transfer_left.into()))
 }
 
 /// 出错原因换成人话。reading 表示是在读那边的东西，不是写。
 pub(super) fn explain(why: &Trouble, reading: bool) -> String {
+    let c = copy::get();
     match why {
-        Trouble::Denied(Side::Remote) if reading => copy::REMOTE_UNREADABLE.into(),
-        Trouble::Denied(Side::Remote) => copy::REMOTE_UNWRITABLE.into(),
-        Trouble::Denied(Side::Local) => copy::LOCAL_DENIED.into(),
-        Trouble::Missing(Side::Remote) => copy::REMOTE_MISSING.into(),
-        Trouble::Missing(Side::Local) => copy::LOCAL_MISSING.into(),
-        Trouble::Taken => copy::NAME_TAKEN.into(),
-        Trouble::Clash => copy::NAME_CLASH.into(),
-        Trouble::Full => copy::LOCAL_FULL.into(),
-        Trouble::Odd => copy::FILE_ODD.into(),
-        Trouble::NoSftp => copy::NO_SFTP.into(),
-        Trouble::Refused => copy::REMOTE_REFUSED.into(),
-        Trouble::Short => copy::FILE_SHORT.into(),
-        Trouble::Huge => copy::FOLDER_HUGE.into(),
-        Trouble::Lost => copy::TRANSFER_LOST.into(),
-        Trouble::Stopped => "已取消".into(),
+        Trouble::Denied(Side::Remote) if reading => c.remote_unreadable.into(),
+        Trouble::Denied(Side::Remote) => c.remote_unwritable.into(),
+        Trouble::Denied(Side::Local) => c.local_denied.into(),
+        Trouble::Missing(Side::Remote) => c.remote_missing.into(),
+        Trouble::Missing(Side::Local) => c.local_missing.into(),
+        Trouble::Taken => c.name_taken.into(),
+        Trouble::Clash => c.name_clash.into(),
+        Trouble::Full => c.local_full.into(),
+        Trouble::Odd => c.file_odd.into(),
+        Trouble::NoSftp => c.no_sftp.into(),
+        Trouble::Refused => c.remote_refused.into(),
+        Trouble::Short => c.file_short.into(),
+        Trouble::Huge => c.folder_huge.into(),
+        Trouble::Lost => c.transfer_lost.into(),
+        Trouble::Stopped => i18n::tr("已取消", "Cancelled").into(),
         Trouble::Other(why) => why.clone(),
     }
 }
@@ -610,8 +613,12 @@ impl Files {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pane_mut(side).deleting = None;
                 if let Err(why) = end {
+                    let detail = explain(&why, false);
                     let note = Notification::new()
-                        .message(format!("没删掉：{}", explain(&why, false)))
+                        .message(match i18n::live() {
+                            Lang::ZhCn => format!("没删掉：{detail}"),
+                            Lang::En => format!("Delete failed: {detail}"),
+                        })
                         .with_type(NotificationType::Warning);
                     window.push_notification(note, cx);
                 }
@@ -867,7 +874,7 @@ impl Files {
         let pane = self.pane(side);
         let chosen = pane.picked.len();
         let (sign, tone, title) = match side {
-            Side::Local => ("monitor", p.text_2, "本地文件".into()),
+            Side::Local => ("monitor", p.text_2, i18n::tr("本地文件", "Local Files").into()),
             Side::Remote => ("server", p.primary, self.title.clone()),
         };
         let idle = pane.is_usable();
@@ -964,9 +971,9 @@ impl Files {
         let p = theme::current(cx);
         let (by, down) = self.pane(side).sort;
         let hover_text = p.text;
-        let head = |column: Column, label: &'static str| {
+        let head = |key: &'static str, column: Column, label: &'static str| {
             row()
-                .id((label, side as usize))
+                .id((key, side as usize))
                 .gap(px(3.))
                 .cursor_pointer()
                 .hover(move |style| style.text_color(rgb(hover_text)))
@@ -977,9 +984,9 @@ impl Files {
                 .on_click(cx.listener(move |this, _, _, cx| this.sort_by(side, column, cx)))
         };
         columns(
-            head(Column::Name, "名称"),
-            head(Column::Size, "大小").justify_end(),
-            head(Column::Modified, "修改时间").justify_end(),
+            head("col-name", Column::Name, i18n::tr("名称", "Name")),
+            head("col-size", Column::Size, i18n::tr("大小", "Size")).justify_end(),
+            head("col-mod", Column::Modified, i18n::tr("修改时间", "Modified")).justify_end(),
         )
         .flex_none()
         .h(px(26.))
@@ -1007,18 +1014,18 @@ impl Files {
         }
         if !pane.loaded {
             if side == Side::Remote && self.browse.is_none() {
-                return say("wifi-off", p.text_3, "未连接到服务器".into());
+                return say("wifi-off", p.text_3, i18n::tr("未连接到服务器", "Not connected to server").into());
             }
             return row()
                 .size_full()
                 .justify_center()
                 .gap(px(8.))
                 .child(Spinner::new().small())
-                .child(text("正在打开", 12.5, p.text_2))
+                .child(text(i18n::tr("正在打开", "Loading…"), 12.5, p.text_2))
                 .into_any_element();
         }
         if pane.entries.is_empty() {
-            return say("folder-open", p.text_3, copy::FOLDER_EMPTY.into());
+            return say("folder-open", p.text_3, copy::get().folder_empty.into());
         }
         let list = uniform_list(
             ("list", side as usize),
@@ -1105,18 +1112,36 @@ impl Files {
             }
         }
         let (count, tone) = match pane.picked.len() {
-            _ if pane.deleting.is_some() => ("正在删除".into(), p.text_2),
+            _ if pane.deleting.is_some() => (i18n::tr("正在删除", "Deleting…").into(), p.text_2),
             _ if pane.trouble.is_some() || !pane.loaded => (String::new(), p.text_3),
-            0 => (format!("共 {} 项", pane.entries.len()), p.text_3),
+            0 => (
+                match i18n::live() {
+                    Lang::ZhCn => format!("共 {} 项", pane.entries.len()),
+                    Lang::En => i18n::count_files_word(pane.entries.len()),
+                },
+                p.text_3,
+            ),
             // 只选了文件夹时不知道多大，不写。
-            some if files == 0 => (format!("选中 {some} 项"), p.text_2),
-            some => (format!("选中 {some} 项，共 {}", size(bytes)), p.text_2),
+            some if files == 0 => (
+                match i18n::live() {
+                    Lang::ZhCn => format!("选中 {some} 项"),
+                    Lang::En => format!("{some} selected"),
+                },
+                p.text_2,
+            ),
+            some => (
+                match i18n::live() {
+                    Lang::ZhCn => format!("选中 {some} 项，共 {}", size(bytes)),
+                    Lang::En => format!("{some} selected, {}", size(bytes)),
+                },
+                p.text_2,
+            ),
         };
-        let (label, sign) = match side {
-            Side::Local => ("上传", "upload"),
-            Side::Remote => ("下载", "download"),
+        let (btn_id, label, sign) = match side {
+            Side::Local => ("send-local", i18n::tr("上传", "Upload"), "upload"),
+            Side::Remote => ("send-remote", i18n::tr("下载", "Download"), "download"),
         };
-        let send = button((label, side as usize), label).icon(sign).primary().small();
+        let send = button(btn_id, label).icon(sign).primary().small();
         let send = match self.can_send(side) {
             true => send.on_click(cx.listener(move |this, _, window, cx| this.send(side, window, cx))),
             false => send,
@@ -1161,13 +1186,13 @@ impl Files {
                     .pr(px(12.))
                     .gap(px(8.))
                     .child(icon("arrow-up-down", 16., p.primary))
-                    .child(text("传输列表", 13.5, p.text).font_weight(FontWeight::SEMIBOLD))
+                    .child(text(i18n::tr("传输列表", "Transfers"), 13.5, p.text).font_weight(FontWeight::SEMIBOLD))
                     .child(badge(p, self.rows.len().to_string(), false))
                     .child(div().flex_1())
                     .when(done, |this| {
                         this.child(
                             clickable(p, row().id("tidy").h(px(26.)).px(px(8.)).rounded(px(6.)))
-                                .child(text("清除已完成", 12., p.text_2))
+                                .child(text(i18n::tr("清除已完成", "Clear Completed"), 12., p.text_2))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.rows.retain(|row| !row.is_done());
                                     cx.notify();
@@ -1188,7 +1213,11 @@ impl Files {
     fn render_row(&self, line: usize, item: &Row, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let id = item.id;
-        let (sign, way) = if item.is_up() { ("arrow-up", "上传") } else { ("arrow-down", "下载") };
+        let (sign, way) = if item.is_up() {
+            ("arrow-up", i18n::tr("上传", "Upload"))
+        } else {
+            ("arrow-down", i18n::tr("下载", "Download"))
+        };
         let wide = |sign: Option<&'static str>, tone: u32, what: String| {
             row()
                 .flex_1()
@@ -1197,34 +1226,53 @@ impl Files {
                 .children(sign.map(|sign| icon(sign, 15., tone)))
                 .child(text(what, 12., tone).flex_1().min_w_0().truncate())
         };
-        let failed = |why: String| wide(Some("triangle-alert"), p.danger_text, format!("失败：{why}"));
+        let failed = |why: String| {
+            wide(
+                Some("triangle-alert"),
+                p.danger_text,
+                match i18n::live() {
+                    Lang::ZhCn => format!("失败：{why}"),
+                    Lang::En => format!("Failed: {why}"),
+                },
+            )
+        };
         // 失败原因可能比较长，鼠标停上去看全。
         let mut full = None;
         let waiting = self.questions.iter().any(|asked| asked.row == id);
         let body = match &item.state {
-            State::Active if waiting => wide(None, p.text_2, "有同名文件，等你选".into()),
+            State::Active if waiting => wide(
+                None,
+                p.text_2,
+                i18n::tr("有同名文件，等你选", "Name conflict — awaiting choice").into(),
+            ),
             State::Active => match item.meter.stage() {
-                Stage::Waiting => wide(None, p.text_3, "排队中".into()),
-                Stage::Counting => wide(None, p.text_3, "正在清点".into()),
+                Stage::Waiting => wide(None, p.text_3, i18n::tr("排队中", "Queued").into()),
+                Stage::Counting => wide(None, p.text_3, i18n::tr("正在清点", "Scanning…").into()),
                 Stage::Moving => self.render_progress(p, item),
             },
             State::Done(report) => match &report.first {
                 Some((name, why)) => {
                     let why = explain(why, !item.is_up());
-                    let why = format!("{} 个没传成，{name}：{why}", report.failed);
+                    let why = match i18n::live() {
+                        Lang::ZhCn => format!("{} 个没传成，{name}：{why}", report.failed),
+                        Lang::En => format!("{} failed, {name}: {why}", report.failed),
+                    };
                     full = Some(why.clone());
                     failed(why)
                 }
                 None if report.sent == 0 && report.skipped > 0 => {
-                    wide(None, p.text_3, "已跳过".into())
+                    wide(None, p.text_3, i18n::tr("已跳过", "Skipped").into())
                 }
                 None => {
                     let mut what = match report.odd {
-                        0 => String::from("已完成"),
-                        odd => copy::FILES_ODD.replace("{n}", &odd.to_string()),
+                        0 => i18n::tr("已完成", "Completed").to_string(),
+                        odd => copy::get().files_odd.replace("{n}", &odd.to_string()),
                     };
                     if report.skipped > 0 {
-                        what += &format!("，跳过 {} 个同名的", report.skipped);
+                        what += &match i18n::live() {
+                            Lang::ZhCn => format!("，跳过 {} 个同名的", report.skipped),
+                            Lang::En => format!(", skipped {} existing", report.skipped),
+                        };
                     }
                     wide(Some("circle-check"), p.ok_text, what)
                 }
@@ -1256,7 +1304,7 @@ impl Files {
             .child(
                 row()
                     .flex_none()
-                    .w(px(58.))
+                    .w(px(92.))
                     .gap(px(5.))
                     .child(icon(sign, 14., p.primary))
                     .child(text(way, 12., p.text_2)),

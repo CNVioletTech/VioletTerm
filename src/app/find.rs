@@ -3,7 +3,7 @@
 use super::*;
 use gpui::Div;
 use gpui_component::input::Input;
-use crate::{copy, term::MAX_MATCHES, theme};
+use crate::{copy, i18n, term::MAX_MATCHES, theme};
 
 pub(super) struct FindBar {
     pub input: Entity<InputState>,
@@ -27,7 +27,7 @@ impl AppView {
             });
         }
         let view = session.view.clone();
-        let input = Self::input("查找", "", false, window, cx);
+        let input = Self::input(i18n::tr("查找", "Find"), "", false, window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         let mut last = SharedString::default();
         let _events = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
@@ -73,7 +73,7 @@ impl AppView {
         let (current, count) = session.view.read(cx).found();
         let result = match count {
             _ if find.input.read(cx).value().is_empty() => String::new(),
-            0 => copy::NOT_FOUND.into(),
+            0 => copy::get().not_found.into(),
             MAX_MATCHES => format!("{current} / {MAX_MATCHES}+"),
             _ => format!("{current} / {count}"),
         };

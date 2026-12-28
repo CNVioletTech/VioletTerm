@@ -198,14 +198,17 @@ fn format_tokens_compact(n: u64) -> String {
 
 fn format_usage_time(ts: i64) -> String {
     if ts <= 0 {
-        return "刚刚".into();
+        return i18n::tr("刚刚", "Just now").into();
     }
     if let Ok(t) = jiff::Timestamp::from_second(ts) {
         let zone = jiff::tz::TimeZone::system();
         let local = t.to_zoned_datetime(zone.clone());
         let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
         if local.date() == today {
-            return format!("今天 {:02}:{:02}", local.hour(), local.minute());
+            return match i18n::live() {
+                Lang::ZhCn => format!("今天 {:02}:{:02}", local.hour(), local.minute()),
+                Lang::En => format!("Today {:02}:{:02}", local.hour(), local.minute()),
+            };
         }
         return format!(
             "{:02}-{:02} {:02}:{:02}",
@@ -215,7 +218,21 @@ fn format_usage_time(ts: i64) -> String {
             local.minute()
         );
     }
-    "近期".into()
+    i18n::tr("近期", "Recent").into()
+}
+
+fn display_ai_model(cfg: &AiConfig) -> String {
+    let model = cfg.model.trim();
+    let provider = ai::localize_provider_name(&cfg.provider);
+    if !provider.is_empty() && !model.is_empty() {
+        format!("{provider} · {model}")
+    } else if !model.is_empty() {
+        model.to_string()
+    } else if !provider.is_empty() {
+        provider.to_string()
+    } else {
+        i18n::tr("自定义模型", "Custom Model").to_string()
+    }
 }
 
 impl AiSettingsModal {
@@ -229,11 +246,20 @@ impl AiSettingsModal {
 
     fn key_placeholder(&self, cx: &App) -> &'static str {
         if self.clear_saved_key {
-            "已标记清除（保存后生效）"
+            i18n::tr(
+                "已标记清除（保存后生效）",
+                "Marked for removal (applies on save)",
+            )
         } else if self.key_still_saved(cx) {
-            "已存进系统钥匙串（留空保持不变）"
+            i18n::tr(
+                "已存进系统钥匙串（留空保持不变）",
+                "Saved in OS keychain (leave blank to keep)",
+            )
         } else {
-            "sk-…（本机 Ollama 可留空）"
+            i18n::tr(
+                "sk-…（本机 Ollama 可留空）",
+                "sk-… (optional for local Ollama)",
+            )
         }
     }
 }
@@ -267,7 +293,8 @@ impl AppView {
         };
         if will_open {
             // 窗口较窄时自动收起左栏，避免顶栏按钮和终端区域挤出画面。
-            if self.sidebar && window.viewport_size().width < px(1120.) {
+            let hide_below = if i18n::is_en() { px(1180.) } else { px(1120.) };
+            if self.sidebar && window.viewport_size().width < hide_below {
                 self.sidebar = false;
             }
             self.ensure_ai_input(session_id, window, cx);
@@ -316,17 +343,33 @@ impl AppView {
                 .and_then(|s| s.ai_quota.as_ref())
                 .filter(|q| q.enabled)
             {
-                return format!("云端 · 剩 {} 次", q.quota_remaining);
+                return match i18n::live() {
+                    Lang::ZhCn => format!("云端 · 剩 {} 次", q.quota_remaining),
+                    Lang::En => format!("Cloud · {} left", q.quota_remaining),
+                };
             }
-            return "云端 AI".to_string();
+            return i18n::tr("云端 AI", "Cloud AI").to_string();
+        }
+        if self.settings.ai.mode == AiMode::Custom && self.settings.ai.is_custom_ready() {
+            let provider = ai::localize_provider_name(&self.settings.ai.provider);
+            if !provider.is_empty() {
+                return provider.to_string();
+            }
+            return self.settings.ai.model.trim().to_string();
         }
         self.settings.ai.home_label()
     }
 
-    fn ai_input_placeholder(&self) -> &'static str {
+    pub(super) fn ai_input_placeholder(&self) -> &'static str {
         match self.settings.ai.mode {
-            AiMode::Local => "输入关键词查常用命令，如：磁盘、端口、日志…",
-            AiMode::Custom | AiMode::Cloud => "输入问题或粘贴一段报错信息，回车发送…",
+            AiMode::Local => i18n::tr(
+                "输入关键词查常用命令，如：磁盘、端口、日志…",
+                "Search commands (e.g. disk, port, logs)…",
+            ),
+            AiMode::Custom | AiMode::Cloud => i18n::tr(
+                "输入问题或粘贴一段报错信息，回车发送…",
+                "Ask a question or paste an error (Enter to send)…",
+            ),
         }
     }
 
@@ -368,7 +411,14 @@ impl AppView {
         self.settings.ai.mode = mode;
         if let Err(err) = self.settings.save(&store::data_dir()) {
             self.settings.ai.mode = prev;
-            self.warn(format!("设置没存下来：{err}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("设置没存下来：{err}"),
+                    Lang::En => format!("Failed to save settings: {err}"),
+                },
+                window,
+                cx,
+            );
             return;
         }
         self.refresh_ai_placeholders(window, cx);
@@ -435,7 +485,7 @@ impl AppView {
         let Some(topic) = ai::topic_by_id(topic_id) else {
             return;
         };
-        self.send_ai_prompt(session_id, topic.title.to_string(), Some(topic), window, cx);
+        self.send_ai_prompt(session_id, topic.title().to_string(), Some(topic), window, cx);
     }
 
     pub(super) fn send_ai_prompt(
@@ -477,7 +527,10 @@ impl AppView {
                 });
                 session.ai.messages.push(AiMessage {
                     role: ChatRole::Assistant,
-                    header: format!("{} · 离线结果", reply.subtitle),
+                    header: match i18n::live() {
+                        Lang::ZhCn => format!("{} · 离线结果", reply.subtitle),
+                        Lang::En => format!("{} · Offline", reply.subtitle),
+                    },
                     content: String::new(),
                     blocks: reply.blocks,
                     streaming: false,
@@ -497,21 +550,35 @@ impl AppView {
                 SessionKind::Local { shell } => {
                     let os = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
                     if shell.is_empty() {
-                        format!("本机终端（{os}）")
+                        match i18n::live() {
+                            Lang::ZhCn => format!("本机终端（{os}）"),
+                            Lang::En => format!("Local Terminal ({os})"),
+                        }
                     } else {
-                        format!("本机终端（{os} · {shell}）")
+                        match i18n::live() {
+                            Lang::ZhCn => format!("本机终端（{os} · {shell}）"),
+                            Lang::En => format!("Local Terminal ({os} · {shell})"),
+                        }
                     }
                 }
                 SessionKind::Ssh(host) if host.protocol == Protocol::Sftp => {
-                    "SFTP 文件会话（无终端）".to_string()
+                    i18n::tr("SFTP 文件会话（无终端）", "SFTP session (no terminal)").to_string()
                 }
-                SessionKind::Ssh(host) if host.protocol == Protocol::Telnet => {
-                    "Telnet 终端会话（网络设备 / 远程终端）".to_string()
-                }
-                SessionKind::Ssh(host) if host.protocol == Protocol::Serial => {
-                    "串口 Console 会话（交换机 / 嵌入式设备）".to_string()
-                }
-                SessionKind::Ssh(_) => "SSH 远程服务器（Linux / Unix 终端）".to_string(),
+                SessionKind::Ssh(host) if host.protocol == Protocol::Telnet => i18n::tr(
+                    "Telnet 终端会话（网络设备 / 远程终端）",
+                    "Telnet session (network device / remote terminal)",
+                )
+                .to_string(),
+                SessionKind::Ssh(host) if host.protocol == Protocol::Serial => i18n::tr(
+                    "串口 Console 会话（交换机 / 嵌入式设备）",
+                    "Serial Console session (switch / embedded device)",
+                )
+                .to_string(),
+                SessionKind::Ssh(_) => i18n::tr(
+                    "SSH 远程服务器（Linux / Unix 终端）",
+                    "SSH remote server (Linux / Unix terminal)",
+                )
+                .to_string(),
             };
             let selected_terminal = if !session.is_sftp() {
                 session.view.read(cx).selected_text()
@@ -527,9 +594,11 @@ impl AppView {
         };
 
         let ctx_note = match &host_context {
-            None => "仅发送了提问文本".to_string(),
-            Some(ctx) if ctx.selected_terminal.is_some() => "已附带系统类型与选中片段".to_string(),
-            Some(_) => "已附带系统类型".to_string(),
+            None => i18n::tr("仅发送了提问文本", "Prompt only"),
+            Some(ctx) if ctx.selected_terminal.is_some() => {
+                i18n::tr("已附带系统类型与选中片段", "With OS type & selection")
+            }
+            Some(_) => i18n::tr("已附带系统类型", "With OS type"),
         };
 
         let ai_cfg = self.settings.ai.clone();
@@ -540,13 +609,20 @@ impl AppView {
                 .map(|q| q.active_model(&ai_cfg.cloud_model))
                 .unwrap_or_else(|| {
                     let m = ai_cfg.cloud_model.trim();
-                    if m.is_empty() { "默认模型".into() } else { m.to_string() }
+                    if m.is_empty() {
+                        i18n::tr("默认模型", "Default model").into()
+                    } else {
+                        m.to_string()
+                    }
                 })
         } else {
             String::new()
         };
         let header = if use_cloud {
-            format!("云端 AI · {cloud_model_label} · {ctx_note}")
+            match i18n::live() {
+                Lang::ZhCn => format!("云端 AI · {cloud_model_label} · {ctx_note}"),
+                Lang::En => format!("Cloud AI · {cloud_model_label} · {ctx_note}"),
+            }
         } else {
             format!("{} · {ctx_note}", ai_cfg.model)
         };
@@ -658,7 +734,11 @@ impl AppView {
                             }
                             _ => {
                                 let _ = tx.unbounded_send(StreamEvent::Unauthorized(
-                                    "登录已失效，请前往「个人中心」重新登录。".into(),
+                                    i18n::tr(
+                                        "登录已失效，请前往「个人中心」重新登录。",
+                                        "Session expired. Please sign in again in Account.",
+                                    )
+                                    .into(),
                                 ));
                                 return;
                             }
@@ -682,18 +762,25 @@ impl AppView {
                     Ok(Ok(Some(secret))) if !secret.trim().is_empty() => Some(secret),
                     Ok(Ok(_)) => {
                         let _ = tx.unbounded_send(StreamEvent::Error(
-                            "钥匙串里找不到这个接口的 API Key，请打开模型设置重新填写。".into(),
+                            i18n::tr(
+                                "钥匙串里找不到这个接口的 API Key，请打开模型设置重新填写。",
+                                "API key for this endpoint was not found in the OS keychain. Re-enter it in Model Settings.",
+                            )
+                            .into(),
                         ));
                         return;
                     }
                     Ok(Err(err)) => {
-                        let _ = tx.unbounded_send(StreamEvent::Error(format!(
-                            "没能从系统钥匙串读出 API Key：{err}"
-                        )));
+                        let _ = tx.unbounded_send(StreamEvent::Error(match i18n::live() {
+                            Lang::ZhCn => format!("没能从系统钥匙串读出 API Key：{err}"),
+                            Lang::En => format!("Failed to read API key from OS keychain: {err}"),
+                        }));
                         return;
                     }
                     Err(_) => {
-                        let _ = tx.unbounded_send(StreamEvent::Error("读取系统钥匙串失败。".into()));
+                        let _ = tx.unbounded_send(StreamEvent::Error(
+                            i18n::tr("读取系统钥匙串失败。", "Failed to access OS keychain.").into(),
+                        ));
                         return;
                     }
                 }
@@ -776,14 +863,20 @@ impl AppView {
                                 && let Some(last) = session.ai.messages.last_mut()
                             {
                                 let shown_model = if q.model.is_empty() {
-                                    "云端模型".to_string()
+                                    i18n::tr("云端模型", "Cloud model").to_string()
                                 } else {
                                     q.model
                                 };
-                                last.header = format!(
-                                    "云端 AI · {shown_model} · 本次消耗 {} tokens",
-                                    format_tokens(q.request_tokens)
-                                );
+                                last.header = match i18n::live() {
+                                    Lang::ZhCn => format!(
+                                        "云端 AI · {shown_model} · 本次消耗 {} tokens",
+                                        format_tokens(q.request_tokens)
+                                    ),
+                                    Lang::En => format!(
+                                        "Cloud AI · {shown_model} · {} tokens used",
+                                        format_tokens(q.request_tokens)
+                                    ),
+                                };
                             }
                         }
                         let Some(session) = this.session_mut(session_id) else {
@@ -805,7 +898,10 @@ impl AppView {
                                     if let Some(last) = session.ai.messages.last_mut() {
                                         last.streaming = false;
                                         if truncated {
-                                            last.content.push_str("\n\n（回复较长，已截断显示）");
+                                            last.content.push_str(i18n::tr(
+                                                "\n\n（回复较长，已截断显示）",
+                                                "\n\n(Response was long and has been truncated)",
+                                            ));
                                         }
                                         last.blocks = ai::parse_reply_blocks(&last.content);
                                     }
@@ -919,11 +1015,18 @@ impl AppView {
             return;
         };
         if session.is_sftp() {
-            self.warn(copy::AI_SFTP_NO_FILL, window, cx);
+            self.warn(copy::get().ai_sftp_no_fill, window, cx);
             return;
         }
         if !matches!(session.status, Status::Connected) {
-            self.warn("会话还没连上或已断开，没法填入命令，请先复制或重连", window, cx);
+            self.warn(
+                i18n::tr(
+                    "会话还没连上或已断开，没法填入命令，请先复制或重连",
+                    "Session is not connected. Copy the command or reconnect first.",
+                ),
+                window,
+                cx,
+            );
             return;
         }
         let view = session.view.clone();
@@ -933,7 +1036,7 @@ impl AppView {
         let filled = view.update(cx, |view, cx| view.fill_shortcut(&cmd, cx));
         window.focus(&view.focus_handle(cx), cx);
         if !filled {
-            self.warn(copy::SHORTCUT_BUSY, window, cx);
+            self.warn(copy::get().shortcut_busy, window, cx);
             return;
         }
         if let Some(session) = self.session_mut(session_id) {
@@ -994,9 +1097,15 @@ impl AppView {
         );
         let model = Self::input("deepseek-chat", &cur.model, false, window, cx);
         let key_hint = if cur.has_api_key && !cur.base_url.is_empty() {
-            "已存进系统钥匙串（留空保持不变）"
+            i18n::tr(
+                "已存进系统钥匙串（留空保持不变）",
+                "Saved in OS keychain (leave blank to keep)",
+            )
         } else {
-            "sk-…（本机 Ollama 可留空）"
+            i18n::tr(
+                "sk-…（本机 Ollama 可留空）",
+                "sk-… (optional for local Ollama)",
+            )
         };
         let api_key = Self::input(key_hint, "", true, window, cx);
 
@@ -1141,21 +1250,21 @@ impl AppView {
                         Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
                         _ => {
                             let _ = this.update_in(cx, |this, window, cx| {
+                                let msg = i18n::tr(
+                                    "未找到登录令牌，请前往个人中心重新登录",
+                                    "Sign-in token not found. Please sign in again in Account.",
+                                );
                                 if this.sync_session_gen == sync_gen
                                     && this.settings.sync.server_url == url
                                     && this.settings.sync.email == email
                                 {
-                                    this.handle_sync_unauthorized(
-                                        "未找到登录令牌，请前往个人中心重新登录",
-                                        window,
-                                        cx,
-                                    );
+                                    this.handle_sync_unauthorized(msg, window, cx);
                                 }
                                 if let Some(Dialog::AiSettings(modal)) = &mut this.dialog
                                     && modal.cloud_gen == gen_id
                                 {
                                     modal.cloud_loading = false;
-                                    modal.cloud_error = Some("未找到登录令牌，请前往个人中心重新登录".into());
+                                    modal.cloud_error = Some(msg.into());
                                     cx.notify();
                                 }
                             });
@@ -1275,7 +1384,7 @@ impl AppView {
         if modal.saving {
             return;
         }
-        modal.provider = preset.name.to_string();
+        modal.provider = preset.display_name().to_string();
         modal.clear_saved_key = false;
         modal.base_url.update(cx, |s, cx| s.set_value(preset.base_url, window, cx));
         modal.model.update(cx, |s, cx| s.set_value(preset.model, window, cx));
@@ -1432,17 +1541,26 @@ impl AppView {
                 match tokio::task::spawn_blocking(move || slot.read()).await {
                     Ok(Ok(Some(secret))) if !secret.trim().is_empty() => Some(secret),
                     Ok(Ok(_)) => {
-                        let _ = tx.send(Err(
-                            "钥匙串里找不到已保存的 API Key，请重新输入后再测试。".into(),
-                        ));
+                        let _ = tx.send(Err(i18n::tr(
+                            "钥匙串里找不到已保存的 API Key，请重新输入后再测试。",
+                            "Saved API key not found in OS keychain. Re-enter it before testing.",
+                        )
+                        .into()));
                         return;
                     }
                     Ok(Err(err)) => {
-                        let _ = tx.send(Err(format!("读不出系统钥匙串里的 API Key：{err}")));
+                        let _ = tx.send(Err(match i18n::live() {
+                            Lang::ZhCn => format!("读不出系统钥匙串里的 API Key：{err}"),
+                            Lang::En => format!("Failed to read API key from OS keychain: {err}"),
+                        }));
                         return;
                     }
                     Err(_) => {
-                        let _ = tx.send(Err("读取系统钥匙串失败".into()));
+                        let _ = tx.send(Err(i18n::tr(
+                            "读取系统钥匙串失败",
+                            "Failed to access OS keychain",
+                        )
+                        .into()));
                         return;
                     }
                 }
@@ -1486,13 +1604,25 @@ impl AppView {
         match modal.tab {
             AiSettingsTab::Cloud => {
                 if !self.settings.sync.is_logged_in() {
-                    modal.error = Some("请先前往个人中心登录账号".into());
+                    modal.error = Some(
+                        i18n::tr(
+                            "请先前往个人中心登录账号",
+                            "Please sign in via Account first",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                     return;
                 }
                 let quota = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
                 if quota.is_some_and(|q| !q.enabled) {
-                    modal.error = Some("当前同步服务器未开启云端 AI 中转".into());
+                    modal.error = Some(
+                        i18n::tr(
+                            "当前同步服务器未开启云端 AI 中转",
+                            "Cloud AI relay is not enabled on this sync server",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -1507,7 +1637,13 @@ impl AppView {
                 if let Err(err) = self.settings.save(&store::data_dir()) {
                     self.settings.ai = prev;
                     if let Some(Dialog::AiSettings(modal)) = &mut self.dialog {
-                        modal.error = Some(format!("设置没存下来：{err}").into());
+                        modal.error = Some(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("设置没存下来：{err}"),
+                                Lang::En => format!("Failed to save settings: {err}"),
+                            }
+                            .into(),
+                        );
                     }
                     cx.notify();
                     return;
@@ -1523,7 +1659,13 @@ impl AppView {
                 if let Err(err) = self.settings.save(&store::data_dir()) {
                     self.settings.ai.mode = prev_mode;
                     if let Some(Dialog::AiSettings(modal)) = &mut self.dialog {
-                        modal.error = Some(format!("设置没存下来：{err}").into());
+                        modal.error = Some(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("设置没存下来：{err}"),
+                                Lang::En => format!("Failed to save settings: {err}"),
+                            }
+                            .into(),
+                        );
                     }
                     cx.notify();
                     return;
@@ -1576,14 +1718,16 @@ impl AppView {
         let kc_job = cx.background_executor().spawn(async move {
             let new_slot = Slot::of_ai(&url_for_kc);
             let final_has_key = if !typed_key.is_empty() {
-                new_slot
-                    .write(&typed_key)
-                    .map_err(|e| format!("API Key 没能存进系统钥匙串：{e}"))?;
+                new_slot.write(&typed_key).map_err(|e| match i18n::live() {
+                    Lang::ZhCn => format!("API Key 没能存进系统钥匙串：{e}"),
+                    Lang::En => format!("Failed to save API key to OS keychain: {e}"),
+                })?;
                 true
             } else if clear_saved {
-                new_slot
-                    .delete()
-                    .map_err(|e| format!("没能从系统钥匙串清除旧密钥：{e}"))?;
+                new_slot.delete().map_err(|e| match i18n::live() {
+                    Lang::ZhCn => format!("没能从系统钥匙串清除旧密钥：{e}"),
+                    Lang::En => format!("Failed to remove saved API key from OS keychain: {e}"),
+                })?;
                 false
             } else {
                 reuse_saved
@@ -1631,7 +1775,13 @@ impl AppView {
                     if let Some(Dialog::AiSettings(modal)) = &mut this.dialog {
                         modal.saving = false;
                         modal.save_task = None;
-                        modal.error = Some(format!("设置没存下来：{err}").into());
+                        modal.error = Some(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("设置没存下来：{err}"),
+                                Lang::En => format!("Failed to save settings: {err}"),
+                            }
+                            .into(),
+                        );
                         cx.notify();
                     }
                     return;
@@ -1682,29 +1832,39 @@ impl AppView {
                 .and_then(|s| s.ai_quota.as_ref())
                 .filter(|q| q.enabled)
             {
-                Some(q) if q.quota_remaining == 0 => {
-                    ("云端 · 剩 0 次".into(), p.danger_soft, p.danger_text)
-                }
+                Some(q) if q.quota_remaining == 0 => (
+                    i18n::tr("云端 · 剩 0 次", "Cloud · 0 left").into(),
+                    p.danger_soft,
+                    p.danger_text,
+                ),
                 Some(q) if q.quota_limit > 0
                     && u128::from(q.quota_remaining) * 100 <= u128::from(q.quota_limit) * 15 =>
                 {
                     (
-                        format!("云端 · 剩 {} 次", q.quota_remaining).into(),
+                        match i18n::live() {
+                            Lang::ZhCn => format!("云端 · 剩 {} 次", q.quota_remaining),
+                            Lang::En => format!("Cloud · {} left", q.quota_remaining),
+                        }
+                        .into(),
                         p.warn_soft,
                         p.warn_text,
                     )
                 }
                 Some(q) => (
-                    format!("云端 · 剩 {} 次", q.quota_remaining).into(),
+                    match i18n::live() {
+                        Lang::ZhCn => format!("云端 · 剩 {} 次", q.quota_remaining),
+                        Lang::En => format!("Cloud · {} left", q.quota_remaining),
+                    }
+                    .into(),
                     p.active,
                     p.primary,
                 ),
-                None => ("云端 AI".into(), p.active, p.primary),
+                None => (i18n::tr("云端 AI", "Cloud AI").into(), p.active, p.primary),
             }
         } else if is_custom {
-            ("自定义模型".into(), p.active, p.primary)
+            (i18n::tr("自定义模型", "Custom").into(), p.active, p.primary)
         } else {
-            ("本地指南".into(), p.badge, p.text_2)
+            (i18n::tr("本地指南", "Local Guide").into(), p.badge, p.text_2)
         };
 
         let header = row()
@@ -1712,36 +1872,54 @@ impl AppView {
             .h(px(48.))
             .pl(px(14.))
             .pr(px(10.))
+            .gap(px(6.))
             .justify_between()
             .border_b_1()
             .border_color(rgb(p.line))
             .child(
                 row()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(7.))
                     .child(icon("sparkles", 16., p.primary))
-                    .child(text("AI 助手", 13.5, p.text).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        text(i18n::tr("AI 助手", "AI Assistant"), 13.5, p.text)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_none(),
+                    )
                     .child(
                         row()
+                            .min_w_0()
                             .h(px(20.))
                             .px(px(7.))
                             .rounded(px(99.))
                             .bg(rgb(pill_bg))
-                            .child(text(pill_label, 11., pill_fg).font_weight(FontWeight::MEDIUM)),
+                            .child(
+                                text(pill_label, 11., pill_fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .min_w_0()
+                                    .truncate(),
+                            ),
                     ),
             )
             .child(
                 row()
+                    .flex_none()
                     .gap(px(2.))
                     .child(
                         clickable(p, icon_button(p, ("ai-settings", id), "sliders-horizontal", 15.))
-                            .tooltip(|w, cx| Tooltip::new("模型设置").build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(i18n::tr("模型设置", "Model Settings")).build(w, cx)
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_ai_settings(None, window, cx)
                             })),
                     )
                     .child(if has_messages {
                         clickable(p, icon_button(p, ("ai-clear", id), "trash", 15.))
-                            .tooltip(|w, cx| Tooltip::new("清空对话").build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(i18n::tr("清空对话", "Clear chat")).build(w, cx)
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.clear_ai_chat(id, cx)
                             }))
@@ -1752,7 +1930,10 @@ impl AppView {
                     })
                     .child(
                         clickable(p, icon_button(p, ("ai-close", id), "x", 16.))
-                            .tooltip(|w, cx| Tooltip::new("收起 AI 助手").build(w, cx))
+                            .tooltip(|w, cx| {
+                                Tooltip::new(i18n::tr("收起 AI 助手", "Close AI Assistant"))
+                                    .build(w, cx)
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_ai(id, window, cx)
                             })),
@@ -1832,11 +2013,11 @@ impl AppView {
                         .min_w_0()
                         .gap(px(1.))
                         .child(
-                            text(topic.title, 12.5, p.text)
+                            text(topic.title(), 12.5, p.text)
                                 .font_weight(FontWeight::MEDIUM)
                                 .truncate(),
                         )
-                        .child(text(topic.subtitle, 11., p.text_3).truncate()),
+                        .child(text(topic.subtitle(), 11., p.text_3).truncate()),
                 )
                 .child(icon("arrow-up-right", 14., p.text_3))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1850,15 +2031,29 @@ impl AppView {
                 .as_ref()
                 .and_then(|s| s.ai_quota.as_ref())
                 .map(|q| q.active_model(&self.settings.ai.cloud_model))
-                .unwrap_or_else(|| "云端模型".into());
-            format!("当前已接入云端 AI（{model}），免配 Key 即可提问排障。")
+                .unwrap_or_else(|| i18n::tr("云端模型", "Cloud model").into());
+            match i18n::live() {
+                Lang::ZhCn => format!("当前已接入云端 AI（{model}），免配 Key 即可提问排障。"),
+                Lang::En => format!(
+                    "Connected to Cloud AI ({model}). Ask troubleshooting questions without an API key."
+                ),
+            }
         } else if is_custom {
-            format!(
-                "当前已接入 {}，可以直接提问排查报错，或点下面常用问题开始。",
-                self.settings.ai.display_model()
-            )
+            let model = display_ai_model(&self.settings.ai);
+            match i18n::live() {
+                Lang::ZhCn => format!(
+                    "当前已接入 {model}，可以直接提问排查报错，或点下面常用问题开始。"
+                ),
+                Lang::En => format!(
+                    "Connected to {model}. Ask about any error or pick a topic below."
+                ),
+            }
         } else {
-            "离线查阅常见 Linux 排障命令；如需自由对话，可在设置里接入自定义模型或云端 AI。".to_string()
+            i18n::tr(
+                "离线查阅常见 Linux 排障命令；如需自由对话，可在设置里接入自定义模型或云端 AI。",
+                "Browse common Linux troubleshooting commands offline, or connect a Custom Model or Cloud AI in Settings for free-form chat.",
+            )
+            .to_string()
         };
 
         col()
@@ -1888,7 +2083,7 @@ impl AppView {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                text("有什么可以帮你？", 15., p.text)
+                                text(i18n::tr("有什么可以帮你？", "How can I help?"), 15., p.text)
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
@@ -1904,6 +2099,7 @@ impl AppView {
                                 p,
                                 row()
                                     .id(("ai-setup-link", session_id))
+                                    .max_w_full()
                                     .px(px(10.))
                                     .py(px(5.))
                                     .gap(px(5.))
@@ -1912,11 +2108,16 @@ impl AppView {
                             .child(icon("sliders-horizontal", 13., p.primary))
                             .child(
                                 text(
-                                    "配置自定义模型（DeepSeek / OpenAI / Ollama）",
+                                    i18n::tr(
+                                        "配置自定义模型（DeepSeek / OpenAI / Ollama）",
+                                        "Set up Model (DeepSeek / OpenAI / Ollama)",
+                                    ),
                                     12.,
                                     p.primary,
                                 )
-                                .font_weight(FontWeight::MEDIUM),
+                                .font_weight(FontWeight::MEDIUM)
+                                .min_w_0()
+                                .truncate(),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_ai_settings(Some(AiSettingsTab::Custom), window, cx)
@@ -1935,7 +2136,7 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(p.tile_line))
                     .child(icon("shield-check", 14., p.ok))
-                    .child(text(copy::AI_SAFETY_NOTE, 11.5, p.text_2).flex_1().min_w_0()),
+                    .child(text(copy::get().ai_safety_note, 11.5, p.text_2).flex_1().min_w_0()),
             )
     }
 
@@ -1980,7 +2181,7 @@ impl AppView {
             );
 
         if msg.blocks.is_empty() && msg.streaming {
-            container = container.child(text("正在思考…", 12.5, p.text_3));
+            container = container.child(text(i18n::tr("正在思考…", "Thinking…"), 12.5, p.text_3));
         } else {
             for (bidx, block) in msg.blocks.iter().enumerate() {
                 let tag = format!("{session_id}-{msg_idx}-{bidx}");
@@ -2079,7 +2280,11 @@ impl AppView {
             ))
             .child(
                 text(
-                    if copied { "已复制" } else { "复制" },
+                    if copied {
+                        i18n::tr("已复制", "Copied")
+                    } else {
+                        i18n::tr("复制", "Copy")
+                    },
                     11.5,
                     if copied { p.ok_text } else { p.text_2 },
                 )
@@ -2091,9 +2296,12 @@ impl AppView {
 
         let fill_btn: Stateful<Div> = if sftp || !connected {
             let tip = if sftp {
-                copy::AI_SFTP_NO_FILL
+                copy::get().ai_sftp_no_fill
             } else {
-                "会话未连接，请先复制或重连"
+                i18n::tr(
+                    "会话未连接，请先复制或重连",
+                    "Not connected. Copy or reconnect first.",
+                )
             };
             row()
                 .id(fill_id)
@@ -2106,7 +2314,7 @@ impl AppView {
                 .cursor_not_allowed()
                 .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
                 .child(icon("corner-down-left", 12., p.text_3))
-                .child(text("填入终端", 11.5, p.text_3))
+                .child(text(i18n::tr("填入终端", "Insert"), 11.5, p.text_3))
         } else {
             row()
                 .id(fill_id)
@@ -2124,7 +2332,11 @@ impl AppView {
                 ))
                 .child(
                     text(
-                        if filled { "已填入终端" } else { "填入终端" },
+                        if filled {
+                            i18n::tr("已填入终端", "Inserted")
+                        } else {
+                            i18n::tr("填入终端", "Insert")
+                        },
                         11.5,
                         if filled { p.ok_text } else { p.primary },
                     )
@@ -2169,7 +2381,7 @@ impl AppView {
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .bg(rgb(p.card))
-                    .child(text(copy::AI_CMD_NOTE, 11., p.text_3).truncate())
+                    .child(text(copy::get().ai_cmd_note, 11., p.text_3).flex_1().min_w_0().truncate())
                     .child(row().flex_none().gap(px(5.)).child(copy_btn).child(fill_btn)),
             )
     }
@@ -2189,7 +2401,7 @@ impl AppView {
         let body_copy = body.to_string();
         let hover = p.active;
         let label = if lang.trim().is_empty() {
-            "代码片段".to_string()
+            i18n::tr("代码片段", "Code snippet").to_string()
         } else {
             lang.to_string()
         };
@@ -2236,7 +2448,11 @@ impl AppView {
                                 if copied { p.ok_text } else { p.text_2 },
                             ))
                             .child(text(
-                                if copied { "已复制" } else { "复制" },
+                                if copied {
+                                    i18n::tr("已复制", "Copied")
+                                } else {
+                                    i18n::tr("复制", "Copy")
+                                },
                                 11.,
                                 if copied { p.ok_text } else { p.text_2 },
                             ))
@@ -2284,19 +2500,34 @@ impl AppView {
 
         let ctx_row = if is_online {
             let note = if !session.ai.include_context {
-                "已关闭 · 不发密码和私钥".to_string()
+                i18n::tr("已关闭 · 不发密码和私钥", "Off · No keys or passwords").to_string()
             } else if selected_len > ai::MAX_SELECTED_CHARS {
-                format!("已开启 · 选中片段 ({}/{} 字)", ai::MAX_SELECTED_CHARS, selected_len)
+                match i18n::live() {
+                    Lang::ZhCn => format!(
+                        "已开启 · 选中片段 ({}/{} 字)",
+                        ai::MAX_SELECTED_CHARS,
+                        selected_len
+                    ),
+                    Lang::En => format!(
+                        "On · Selection ({}/{} chars)",
+                        ai::MAX_SELECTED_CHARS,
+                        selected_len
+                    ),
+                }
             } else if selected_len > 0 {
-                format!("已开启 · 含选中片段 ({selected_len} 字)")
+                match i18n::live() {
+                    Lang::ZhCn => format!("已开启 · 含选中片段 ({selected_len} 字)"),
+                    Lang::En => format!("On · Selection ({selected_len} chars)"),
+                }
             } else {
-                "已开启 · 仅附带系统类型".to_string()
+                i18n::tr("已开启 · 仅附带系统类型", "On · OS type only").to_string()
             };
             row()
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     row()
+                        .flex_none()
                         .gap(px(7.))
                         .child(
                             Switch::new(("ai-ctx", id))
@@ -2306,7 +2537,7 @@ impl AppView {
                                     this.toggle_ai_context(id, *on, cx)
                                 })),
                         )
-                        .child(text("附带主机概况", 12., p.text_2)),
+                        .child(text(i18n::tr("附带主机概况", "Host context"), 12., p.text_2)),
                 )
                 .child(
                     text(
@@ -2314,13 +2545,19 @@ impl AppView {
                         11.,
                         if session.ai.include_context { p.primary } else { p.text_3 },
                     )
+                    .min_w_0()
                     .truncate(),
                 )
         } else {
             row()
                 .gap(px(5.))
                 .child(icon("lock", 12., p.ok))
-                .child(text(copy::AI_OFFLINE_NOTE, 11.5, p.text_3).truncate())
+                .child(
+                    text(copy::get().ai_offline_note, 11.5, p.text_3)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
         };
 
         let has_text = session
@@ -2337,20 +2574,30 @@ impl AppView {
                 .map(|q| q.active_model(&self.settings.ai.cloud_model))
                 .unwrap_or_else(|| {
                     let m = self.settings.ai.cloud_model.trim();
-                    if m.is_empty() { "云端 AI".into() } else { m.to_string() }
+                    if m.is_empty() {
+                        i18n::tr("云端 AI", "Cloud AI").into()
+                    } else {
+                        m.to_string()
+                    }
                 });
-            ("cloud", format!("云端 AI · {model}"))
+            (
+                "cloud",
+                match i18n::live() {
+                    Lang::ZhCn => format!("云端 AI · {model}"),
+                    Lang::En => format!("Cloud AI · {model}"),
+                },
+            )
         } else if is_custom {
-            ("globe", self.settings.ai.display_model())
+            ("globe", display_ai_model(&self.settings.ai))
         } else {
-            ("book-open", "本地指南".to_string())
+            ("book-open", i18n::tr("本地指南", "Local Guide").to_string())
         };
 
         let hover = p.active;
         let mode_btn = row()
             .id(("ai-mode", id))
             .h(px(26.))
-            .max_w(px(225.))
+            .max_w(px(235.))
             .px(px(9.))
             .gap(px(5.))
             .rounded(px(7.))
@@ -2380,7 +2627,9 @@ impl AppView {
                 .bg(rgb(p.danger_soft))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.85))
-                .tooltip(|w, cx| Tooltip::new("停止生成").build(w, cx))
+                .tooltip(|w, cx| {
+                    Tooltip::new(i18n::tr("停止生成", "Stop generating")).build(w, cx)
+                })
                 .child(icon("square", 12., p.danger_text))
                 .on_click(cx.listener(move |this, _, _, cx| this.stop_ai_stream(id, cx)))
         } else if has_text {
@@ -2493,7 +2742,7 @@ impl AppView {
                 row()
                     .gap(px(9.))
                     .child(tint_box(p, "sparkles", 28., "blue"))
-                    .child(title(p, "AI 模型设置")),
+                    .child(title(p, i18n::tr("AI 模型设置", "AI Model Settings"))),
             )
             .child(
                 clickable(p, icon_button(p, "close-ai-settings", "x", 17.)).on_click(cx.listener(
@@ -2518,11 +2767,21 @@ impl AppView {
             .child(seg_item(
                 "ai-tab-local",
                 "book-open",
-                "本地指南（离线）",
+                i18n::tr("本地指南（离线）", "Local (Offline)"),
                 AiSettingsTab::Local,
             ))
-            .child(seg_item("ai-tab-custom", "globe", "自定义模型", AiSettingsTab::Custom))
-            .child(seg_item("ai-tab-cloud", "cloud", "云端额度", AiSettingsTab::Cloud));
+            .child(seg_item(
+                "ai-tab-custom",
+                "globe",
+                i18n::tr("自定义模型", "Custom Model"),
+                AiSettingsTab::Custom,
+            ))
+            .child(seg_item(
+                "ai-tab-cloud",
+                "cloud",
+                i18n::tr("云端额度", "Cloud Quota"),
+                AiSettingsTab::Cloud,
+            ));
 
         let body: AnyElement = match modal.tab {
             AiSettingsTab::Local => self.ai_settings_local_tab(modal, p, cx).into_any_element(),
@@ -2556,7 +2815,7 @@ impl AppView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let save_btn = button("ai-save-local", "保存并启用")
+        let save_btn = button("ai-save-local", i18n::tr("保存并启用", "Save & Enable"))
             .primary()
             .height(34.)
             .on_click(cx.listener(|this, _, window, cx| this.save_ai_settings(window, cx)));
@@ -2578,14 +2837,31 @@ impl AppView {
                                 col()
                                     .gap(px(1.))
                                     .child(
-                                        text("离线本地指南（默认）", 14., p.text)
-                                            .font_weight(FontWeight::SEMIBOLD),
+                                        text(
+                                            i18n::tr(
+                                                "离线本地指南（默认）",
+                                                "Offline Local Guide (Default)",
+                                            ),
+                                            14.,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
                                     )
-                                    .child(text("不联网、不需要 API Key、不花钱", 12., p.text_3)),
+                                    .child(text(
+                                        i18n::tr(
+                                            "不联网、不需要 API Key、不花钱",
+                                            "Works offline · No API key · Free",
+                                        ),
+                                        12.,
+                                        p.text_3,
+                                    )),
                             ),
                     )
                     .child(text(
-                        "内置 10 类常见 Linux 排障命令（磁盘空间、CPU/内存、端口占用、服务日志、Docker、SSH 权限、文件查找、定时任务、系统信息等），输入关键词就能直接查。",
+                        i18n::tr(
+                            "内置 10 类常见 Linux 排障命令（磁盘空间、CPU/内存、端口占用、服务日志、Docker、SSH 权限、文件查找、定时任务、系统信息等），输入关键词就能直接查。",
+                            "Includes 10 built-in Linux troubleshooting topics (disk space, CPU/memory, ports, service logs, Docker, SSH permissions, file search, cron jobs, system info, and users). Search directly by keyword.",
+                        ),
                         12.5,
                         p.text_2,
                     ))
@@ -2593,19 +2869,32 @@ impl AppView {
                         row()
                             .gap(px(6.))
                             .child(icon("shield-check", 14., p.ok))
-                            .child(text(copy::AI_SAFETY_NOTE, 12., p.text_2)),
+                            .child(text(copy::get().ai_safety_note, 12., p.text_2)),
                     ),
             )
             .children(problem(p, &modal.error))
             .child(
                 row()
                     .justify_between()
-                    .child(text("随时可以切到「自定义模型」接入自己的接口", 12., p.text_3))
+                    .gap(px(10.))
+                    .child(
+                        text(
+                            i18n::tr(
+                                "随时可以切到「自定义模型」接入自己的接口",
+                                "Switch to Custom Model anytime to use your own API",
+                            ),
+                            12.,
+                            p.text_3,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(10.))
                             .child(
-                                button("ai-cancel", "取消")
+                                button("ai-cancel", i18n::tr("取消", "Cancel"))
                                     .height(34.)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_dialog(window, cx)
@@ -2630,37 +2919,41 @@ impl AppView {
         let testing = matches!(modal.test, Some(AiTestState::Running { .. }));
         let hover = p.active;
 
-        let presets = row().gap(px(8.)).children(PRESETS.iter().enumerate().map(|(i, preset)| {
-            let on = cur_url == normalize_ai_url(preset.base_url);
-            row()
-                .id(("ai-preset", i))
-                .h(px(28.))
-                .px(px(11.))
-                .rounded(px(7.))
-                .border_1()
-                .cursor_pointer()
-                .map(|this| {
-                    if on {
-                        this.bg(rgb(p.active)).border_color(rgb(p.primary))
-                    } else {
-                        this.bg(rgb(p.control))
-                            .border_color(rgb(p.control_line))
-                            .hover(move |s| s.bg(rgb(hover)))
-                    }
-                })
-                .child(
-                    text(preset.name, 12., if on { p.primary } else { p.text_2 })
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_ai_preset(i, window, cx)
-                }))
-        }));
+        let presets = row()
+            .flex_wrap()
+            .gap(px(8.))
+            .children(PRESETS.iter().enumerate().map(|(i, preset)| {
+                let on = cur_url == normalize_ai_url(preset.base_url);
+                row()
+                    .id(("ai-preset", i))
+                    .h(px(28.))
+                    .px(px(11.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .cursor_pointer()
+                    .map(|this| {
+                        if on {
+                            this.bg(rgb(p.active)).border_color(rgb(p.primary))
+                        } else {
+                            this.bg(rgb(p.control))
+                                .border_color(rgb(p.control_line))
+                                .hover(move |s| s.bg(rgb(hover)))
+                        }
+                    })
+                    .child(
+                        text(preset.display_name(), 12., if on { p.primary } else { p.text_2 })
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_ai_preset(i, window, cx)
+                    }))
+            }));
 
+        let test_label = i18n::tr("测试连接", "Test Connection");
         let test_btn = if modal.saving || testing {
-            button("ai-test", "测试连接").icon("refresh-cw").height(32.)
+            button("ai-test", test_label).icon("refresh-cw").height(32.)
         } else {
-            button("ai-test", "测试连接")
+            button("ai-test", test_label)
                 .icon("refresh-cw")
                 .height(32.)
                 .on_click(cx.listener(|this, _, window, cx| this.run_ai_test(window, cx)))
@@ -2671,7 +2964,7 @@ impl AppView {
                 row()
                     .gap(px(6.))
                     .child(Spinner::new().small())
-                    .child(text("正在测试…", 12., p.text_2))
+                    .child(text(i18n::tr("正在测试…", "Testing…"), 12., p.text_2))
                     .into_any_element(),
             ),
             Some(AiTestState::Passed(took)) => Some(
@@ -2683,8 +2976,15 @@ impl AppView {
                     .bg(rgb(p.ok_soft))
                     .child(icon("check", 13., p.ok_text))
                     .child(
-                        text(format!("连接成功 · {} ms", took.as_millis()), 12., p.ok_text)
-                            .font_weight(FontWeight::MEDIUM),
+                        text(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("连接成功 · {} ms", took.as_millis()),
+                                Lang::En => format!("Connected · {} ms", took.as_millis()),
+                            },
+                            12.,
+                            p.ok_text,
+                        )
+                        .font_weight(FontWeight::MEDIUM),
                     )
                     .into_any_element(),
             ),
@@ -2692,9 +2992,11 @@ impl AppView {
         };
 
         let save_btn = if modal.saving {
-            button("ai-save", "正在保存…").primary().height(34.)
+            button("ai-save", i18n::tr("正在保存…", "Saving…"))
+                .primary()
+                .height(34.)
         } else {
-            button("ai-save", "保存并启用")
+            button("ai-save", i18n::tr("保存并启用", "Save & Enable"))
                 .primary()
                 .height(34.)
                 .on_click(cx.listener(|this, _, window, cx| this.save_ai_settings(window, cx)))
@@ -2705,15 +3007,43 @@ impl AppView {
             .child(
                 col()
                     .gap(px(6.))
-                    .child(text("常用 OpenAI 兼容接口（点一下自动填地址和模型名）", 12., p.text_3))
+                    .child(text(
+                        i18n::tr(
+                            "常用 OpenAI 兼容接口（点一下自动填地址和模型名）",
+                            "Popular OpenAI-compatible presets (click to autofill)",
+                        ),
+                        12.,
+                        p.text_3,
+                    ))
                     .child(presets),
             )
-            .child(field(p, "接口地址（Base URL）", &modal.base_url, false).flex_none())
+            .child(
+                field(
+                    p,
+                    i18n::tr("接口地址（Base URL）", "Base URL"),
+                    &modal.base_url,
+                    false,
+                )
+                .flex_none(),
+            )
             .child(
                 row()
                     .gap(px(12.))
-                    .child(field(p, "模型名称", &modal.model, false))
-                    .child(field(p, "API Key（本机 Ollama 可留空）", &modal.api_key, true)),
+                    .child(field(
+                        p,
+                        i18n::tr("模型名称", "Model Name"),
+                        &modal.model,
+                        false,
+                    ))
+                    .child(field(
+                        p,
+                        i18n::tr(
+                            "API Key（本机 Ollama 可留空）",
+                            "API Key (optional for Ollama)",
+                        ),
+                        &modal.api_key,
+                        true,
+                    )),
             )
             .child(
                 row()
@@ -2721,9 +3051,15 @@ impl AppView {
                     .gap(px(8.))
                     .child(
                         row()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(6.))
                             .child(icon("shield-check", 14., p.ok))
-                            .child(text(copy::AI_KEY_NOTE, 12., p.text_2)),
+                            .child(
+                                text(copy::get().ai_key_note, 12., p.text_2)
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
                     )
                     .when(key_saved && !modal.saving, |this| {
                         this.child(
@@ -2731,11 +3067,16 @@ impl AppView {
                                 p,
                                 row()
                                     .id("ai-clear-key")
+                                    .flex_none()
                                     .px(px(7.))
                                     .py(px(2.))
                                     .rounded(px(5.)),
                             )
-                            .child(text("清除已存密钥", 11.5, p.danger_text))
+                            .child(text(
+                                i18n::tr("清除已存密钥", "Remove saved key"),
+                                11.5,
+                                p.danger_text,
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clear_ai_saved_key(window, cx)
                             })),
@@ -2751,7 +3092,7 @@ impl AppView {
                         .rounded(px(8.))
                         .bg(rgb(p.warn_soft))
                         .child(icon("triangle-alert", 14., p.warn_text))
-                        .child(text(copy::AI_HTTP_WARN, 12., p.warn_text).flex_1().min_w_0()),
+                        .child(text(copy::get().ai_http_warn, 12., p.warn_text).flex_1().min_w_0()),
                 )
             })
             .child(
@@ -2770,10 +3111,14 @@ impl AppView {
                             .min_w_0()
                             .gap(px(2.))
                             .child(
-                                text("默认附带主机概况", 13., p.text)
-                                    .font_weight(FontWeight::MEDIUM),
+                                text(
+                                    i18n::tr("默认附带主机概况", "Attach host context by default"),
+                                    13.,
+                                    p.text,
+                                )
+                                .font_weight(FontWeight::MEDIUM),
                             )
-                            .child(text(copy::AI_CTX_DESC, 11.5, p.text_3)),
+                            .child(text(copy::get().ai_ctx_desc, 11.5, p.text_3)),
                     )
                     .child(
                         Switch::new("ai-default-ctx")
@@ -2807,27 +3152,26 @@ impl AppView {
                     )
                 },
             )
+            .children(test_badge)
             .child(
                 row()
                     .justify_between()
                     .gap(px(10.))
                     .pt(px(2.))
+                    .child(test_btn.build(p))
                     .child(
                         row()
-                            .gap(px(10.))
-                            .child(test_btn.build(p))
-                            .children(test_badge),
-                    )
-                    .child(
-                        row()
+                            .flex_none()
                             .gap(px(10.))
                             .child(
                                 if modal.saving {
-                                    button("ai-cancel", "取消").height(34.)
+                                    button("ai-cancel", i18n::tr("取消", "Cancel")).height(34.)
                                 } else {
-                                    button("ai-cancel", "取消").height(34.).on_click(cx.listener(
-                                        |this, _, window, cx| this.close_dialog(window, cx),
-                                    ))
+                                    button("ai-cancel", i18n::tr("取消", "Cancel"))
+                                        .height(34.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_dialog(window, cx)
+                                        }))
                                 }
                                 .build(p),
                             )
@@ -2858,11 +3202,18 @@ impl AppView {
                         .border_color(rgb(p.tile_line))
                         .child(tint_box(p, "cloud", 44., "purple"))
                         .child(
-                            text("登录后免配 Key 直接用云端 AI", 15., p.text)
-                                .font_weight(FontWeight::SEMIBOLD),
+                            text(
+                                i18n::tr(
+                                    "登录后免配 Key 直接用云端 AI",
+                                    "Sign in to use Cloud AI without an API key",
+                                ),
+                                15.,
+                                p.text,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
-                            text(copy::AI_V3_DESC, 12.5, p.text_2)
+                            text(copy::get().ai_v3_desc, 12.5, p.text_2)
                                 .max_w(px(360.))
                                 .text_center(),
                         )
@@ -2871,37 +3222,55 @@ impl AppView {
                                 .gap(px(10.))
                                 .mt(px(6.))
                                 .child(
-                                    button("ai-cloud-login", "前往个人中心登录")
-                                        .icon("user")
-                                        .primary()
-                                        .height(34.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.dialog = None;
-                                            this.open_account(window, cx);
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-cloud-login",
+                                        i18n::tr("前往个人中心登录", "Sign In in Account"),
+                                    )
+                                    .icon("user")
+                                    .primary()
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dialog = None;
+                                        this.open_account(window, cx);
+                                    }))
+                                    .build(p),
                                 )
                                 .child(
-                                    button("ai-go-custom", "改配自定义模型")
-                                        .icon("globe")
-                                        .height(34.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_ai_settings_tab(
-                                                AiSettingsTab::Custom,
-                                                window,
-                                                cx,
-                                            )
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-go-custom",
+                                        i18n::tr("改配自定义模型", "Use Custom Model"),
+                                    )
+                                    .icon("globe")
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_ai_settings_tab(
+                                            AiSettingsTab::Custom,
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .build(p),
                                 ),
                         ),
                 )
                 .child(
                     row()
                         .justify_between()
-                        .child(text("不登录也可免费用离线「本地指南」", 12., p.text_3))
+                        .gap(px(10.))
                         .child(
-                            button("ai-cloud-close", "关闭")
+                            text(
+                                i18n::tr(
+                                    "不登录也可免费用离线「本地指南」",
+                                    "Offline Local Guide is always free without signing in",
+                                ),
+                                12.,
+                                p.text_3,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(
+                            button("ai-cloud-close", i18n::tr("关闭", "Close"))
                                 .height(34.)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_dialog(window, cx)
@@ -2933,14 +3302,26 @@ impl AppView {
                         .border_color(rgb(p.tile_line))
                         .child(tint_box(p, "cloud", 42., "blue"))
                         .child(
-                            text("当前同步服务器未开启云端 AI 中转", 14.5, p.text)
-                                .font_weight(FontWeight::SEMIBOLD),
+                            text(
+                                i18n::tr(
+                                    "当前同步服务器未开启云端 AI 中转",
+                                    "Cloud AI relay is not enabled on this server",
+                                ),
+                                14.5,
+                                p.text,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
                             text(
-                                format!(
-                                    "服务器 {server_url} 当前只启用了加密云同步。管理员可在服务端配置 AI_UPSTREAM_URL 与 AI_UPSTREAM_KEY 环境变量开启云端 AI。"
-                                ),
+                                match i18n::live() {
+                                    Lang::ZhCn => format!(
+                                        "服务器 {server_url} 当前只启用了加密云同步。管理员可在服务端配置 AI_UPSTREAM_URL 与 AI_UPSTREAM_KEY 环境变量开启云端 AI。"
+                                    ),
+                                    Lang::En => format!(
+                                        "Server {server_url} currently only has encrypted cloud sync enabled. Ask your admin to set AI_UPSTREAM_URL and AI_UPSTREAM_KEY to enable Cloud AI."
+                                    ),
+                                },
                                 12.,
                                 p.text_2,
                             )
@@ -2952,27 +3333,33 @@ impl AppView {
                                 .gap(px(10.))
                                 .mt(px(4.))
                                 .child(
-                                    button("ai-cloud-refresh-off", "重新检测")
-                                        .icon("refresh-cw")
-                                        .height(32.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.refresh_cloud_ai_quota(window, cx)
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-cloud-refresh-off",
+                                        i18n::tr("重新检测", "Check Again"),
+                                    )
+                                    .icon("refresh-cw")
+                                    .height(32.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_cloud_ai_quota(window, cx)
+                                    }))
+                                    .build(p),
                                 )
                                 .child(
-                                    button("ai-go-custom-off", "改配自定义模型")
-                                        .icon("globe")
-                                        .primary()
-                                        .height(32.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_ai_settings_tab(
-                                                AiSettingsTab::Custom,
-                                                window,
-                                                cx,
-                                            )
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-go-custom-off",
+                                        i18n::tr("改配自定义模型", "Use Custom Model"),
+                                    )
+                                    .icon("globe")
+                                    .primary()
+                                    .height(32.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_ai_settings_tab(
+                                            AiSettingsTab::Custom,
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .build(p),
                                 ),
                         ),
                 )
@@ -2980,9 +3367,21 @@ impl AppView {
                 .child(
                     row()
                         .justify_between()
-                        .child(text("也可以免费使用离线「本地指南」", 12., p.text_3))
+                        .gap(px(10.))
                         .child(
-                            button("ai-cloud-close", "关闭")
+                            text(
+                                i18n::tr(
+                                    "也可以免费使用离线「本地指南」",
+                                    "You can also use the free offline Local Guide",
+                                ),
+                                12.,
+                                p.text_3,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(
+                            button("ai-cloud-close", i18n::tr("关闭", "Close"))
                                 .height(34.)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_dialog(window, cx)
@@ -3007,34 +3406,56 @@ impl AppView {
                         .border_1()
                         .border_color(rgb(p.tile_line))
                         .when(modal.cloud_loading, |this| {
-                            this.child(Spinner::new())
-                                .child(text("正在向同步服务器查询云端 AI 额度…", 13., p.text_2))
+                            this.child(Spinner::new()).child(text(
+                                i18n::tr(
+                                    "正在向同步服务器查询云端 AI 额度…",
+                                    "Fetching Cloud AI quota from sync server…",
+                                ),
+                                13.,
+                                p.text_2,
+                            ))
                         })
                         .when(!modal.cloud_loading, |this| {
                             this.child(icon("triangle-alert", 28., p.warn_text))
-                                .child(text("暂时没读到云端 AI 额度", 14., p.text).font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    text(
+                                        i18n::tr(
+                                            "暂时没读到云端 AI 额度",
+                                            "Could not load Cloud AI quota",
+                                        ),
+                                        14.,
+                                        p.text,
+                                    )
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
                                 .child(
                                     row()
                                         .gap(px(8.))
                                         .child(
-                                            button("ai-cloud-retry", "重试查询")
-                                                .icon("refresh-cw")
-                                                .primary()
-                                                .height(32.)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.refresh_cloud_ai_quota(window, cx)
-                                                }))
-                                                .build(p),
+                                            button(
+                                                "ai-cloud-retry",
+                                                i18n::tr("重试查询", "Retry"),
+                                            )
+                                            .icon("refresh-cw")
+                                            .primary()
+                                            .height(32.)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_cloud_ai_quota(window, cx)
+                                            }))
+                                            .build(p),
                                         )
                                         .child(
-                                            button("ai-cloud-relogin", "去个人中心")
-                                                .icon("user")
-                                                .height(32.)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.dialog = None;
-                                                    this.open_account(window, cx);
-                                                }))
-                                                .build(p),
+                                            button(
+                                                "ai-cloud-relogin",
+                                                i18n::tr("去个人中心", "Open Account"),
+                                            )
+                                            .icon("user")
+                                            .height(32.)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.dialog = None;
+                                                this.open_account(window, cx);
+                                            }))
+                                            .build(p),
                                         ),
                                 )
                         }),
@@ -3043,9 +3464,22 @@ impl AppView {
                 .child(
                     row()
                         .justify_between()
-                        .child(text(format!("当前账号：{email}"), 12., p.text_3))
+                        .gap(px(10.))
                         .child(
-                            button("ai-cloud-close", "关闭")
+                            text(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("当前账号：{email}"),
+                                    Lang::En => format!("Account: {email}"),
+                                },
+                                12.,
+                                p.text_3,
+                            )
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                        )
+                        .child(
+                            button("ai-cloud-close", i18n::tr("关闭", "Close"))
                                 .height(34.)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_dialog(window, cx)
@@ -3073,6 +3507,7 @@ impl AppView {
 
         let refresh_btn = if modal.cloud_loading {
             row()
+                .flex_none()
                 .h(px(28.))
                 .px(px(10.))
                 .gap(px(5.))
@@ -3081,10 +3516,10 @@ impl AppView {
                 .border_1()
                 .border_color(rgb(p.control_line))
                 .child(Spinner::new().small())
-                .child(text("刷新中", 12., p.text_2))
+                .child(text(i18n::tr("刷新中", "Refreshing"), 12., p.text_2))
                 .into_any_element()
         } else {
-            button("ai-cloud-refresh", "刷新")
+            button("ai-cloud-refresh", i18n::tr("刷新", "Refresh"))
                 .icon("refresh-cw")
                 .height(28.)
                 .on_click(cx.listener(|this, _, window, cx| this.refresh_cloud_ai_quota(window, cx)))
@@ -3118,13 +3553,18 @@ impl AppView {
                                 )
                                 .child(
                                     row()
+                                        .flex_none()
                                         .h(px(21.))
                                         .px(px(8.))
                                         .rounded_full()
                                         .bg(rgb(p.danger_soft))
                                         .child(
-                                            text("额度已用完", 11., p.danger_text)
-                                                .font_weight(FontWeight::MEDIUM),
+                                            text(
+                                                i18n::tr("额度已用完", "Quota exhausted"),
+                                                11.,
+                                                p.danger_text,
+                                            )
+                                            .font_weight(FontWeight::MEDIUM),
                                         ),
                                 ),
                         )
@@ -3141,13 +3581,25 @@ impl AppView {
                                                 .font_weight(FontWeight::BOLD),
                                         )
                                         .child(text(
-                                            format!("/ {} 次剩余", q.quota_limit),
+                                            match i18n::live() {
+                                                Lang::ZhCn => format!("/ {} 次剩余", q.quota_limit),
+                                                Lang::En => format!("/ {} remaining", q.quota_limit),
+                                            },
                                             12.5,
                                             p.text_3,
                                         )),
                                 )
                                 .child(text(
-                                    format!("累计消耗 {} tokens", format_tokens_compact(q.tokens_used)),
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!(
+                                            "累计消耗 {} tokens",
+                                            format_tokens_compact(q.tokens_used)
+                                        ),
+                                        Lang::En => format!(
+                                            "{} tokens used total",
+                                            format_tokens_compact(q.tokens_used)
+                                        ),
+                                    },
                                     12.,
                                     p.text_3,
                                 )),
@@ -3170,7 +3622,10 @@ impl AppView {
                                 .child(icon("triangle-alert", 14., p.danger).mt(px(1.)))
                                 .child(
                                     text(
-                                        "云端 AI 额度已用完。管理员可在服务端执行 ssh-tool-server quota set 增加额度，或立即切换免费本地指南 / 自带 API Key。",
+                                        i18n::tr(
+                                            "云端 AI 额度已用完。管理员可在服务端执行 ssh-tool-server quota set 增加额度，或立即切换免费本地指南 / 自带 API Key。",
+                                            "Cloud AI quota exhausted. Your admin can run `ssh-tool-server quota set` on the server to raise the limit, or switch to the free Local Guide or a Custom Model.",
+                                        ),
                                         12.,
                                         p.danger_text,
                                     )
@@ -3189,27 +3644,33 @@ impl AppView {
                             row()
                                 .gap(px(8.))
                                 .child(
-                                    button("ai-exhausted-local", "切回本地指南")
-                                        .icon("book-open")
-                                        .height(34.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.switch_ai_mode(AiMode::Local, window, cx);
-                                            this.close_dialog(window, cx);
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-exhausted-local",
+                                        i18n::tr("切回本地指南", "Switch to Local Guide"),
+                                    )
+                                    .icon("book-open")
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_ai_mode(AiMode::Local, window, cx);
+                                        this.close_dialog(window, cx);
+                                    }))
+                                    .build(p),
                                 )
                                 .child(
-                                    button("ai-exhausted-custom", "配自定义模型")
-                                        .icon("globe")
-                                        .height(34.)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.pick_ai_settings_tab(
-                                                AiSettingsTab::Custom,
-                                                window,
-                                                cx,
-                                            )
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "ai-exhausted-custom",
+                                        i18n::tr("配自定义模型", "Use Custom Model"),
+                                    )
+                                    .icon("globe")
+                                    .height(34.)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_ai_settings_tab(
+                                            AiSettingsTab::Custom,
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                                    .build(p),
                                 ),
                         )
                         .child(refresh_btn),
@@ -3224,7 +3685,10 @@ impl AppView {
                 let on = *m == selected_model;
                 let m_pick = m.clone();
                 let label = if i == 0 {
-                    format!("{m}（推荐）")
+                    match i18n::live() {
+                        Lang::ZhCn => format!("{m}（推荐）"),
+                        Lang::En => format!("{m} (Recommended)"),
+                    }
                 } else {
                     m.clone()
                 };
@@ -3263,7 +3727,14 @@ impl AppView {
                 .bg(rgb(p.card))
                 .border_1()
                 .border_color(rgb(p.line))
-                .child(text("暂无云端 AI 使用记录，启用后发起提问会实时显示明细。", 12., p.text_3))
+                .child(text(
+                    i18n::tr(
+                        "暂无云端 AI 使用记录，启用后发起提问会实时显示明细。",
+                        "No Cloud AI usage yet. Requests will appear here in real time once enabled.",
+                    ),
+                    12.,
+                    p.text_3,
+                ))
                 .into_any_element()
         } else {
             let shown = q.recent.iter().take(4);
@@ -3279,7 +3750,11 @@ impl AppView {
                         .py(px(7.))
                         .gap(px(10.))
                         .when(i > 0, |this| this.border_t_1().border_color(rgb(p.line)))
-                        .child(text(format_usage_time(item.created_at), 11.5, p.text_3).w(px(82.)).flex_none())
+                        .child(
+                            text(format_usage_time(item.created_at), 11.5, p.text_3)
+                                .w(px(88.))
+                                .flex_none(),
+                        )
                         .child(
                             text(item.model.clone(), 11.5, p.text)
                                 .font_family(MONO)
@@ -3292,9 +3767,16 @@ impl AppView {
                                 .flex_none(),
                         )
                         .child(
-                            text(format!("-{} 次", item.quota_cost.max(1)), 12., p.text_2)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex_none(),
+                            text(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("-{} 次", item.quota_cost.max(1)),
+                                    Lang::En => format!("-{} req", item.quota_cost.max(1)),
+                                },
+                                12.,
+                                p.text_2,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_none(),
                         )
                 }))
                 .into_any_element()
@@ -3335,8 +3817,12 @@ impl AppView {
                                             .bg(rgb(p.ok_soft))
                                             .child(icon("circle-check", 11., p.ok_text))
                                             .child(
-                                                text("免配 API Key", 11., p.ok_text)
-                                                    .font_weight(FontWeight::MEDIUM),
+                                                text(
+                                                    i18n::tr("免配 API Key", "No API key needed"),
+                                                    11.,
+                                                    p.ok_text,
+                                                )
+                                                .font_weight(FontWeight::MEDIUM),
                                             ),
                                     ),
                             )
@@ -3355,17 +3841,27 @@ impl AppView {
                                             .font_weight(FontWeight::BOLD),
                                     )
                                     .child(text(
-                                        format!("/ {} 次剩余", q.quota_limit),
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("/ {} 次剩余", q.quota_limit),
+                                            Lang::En => format!("/ {} remaining", q.quota_limit),
+                                        },
                                         12.5,
                                         p.text_3,
                                     )),
                             )
                             .child(text(
-                                format!(
-                                    "已用 {} 次 · 累计 {} tokens",
-                                    q.quota_used,
-                                    format_tokens_compact(q.tokens_used)
-                                ),
+                                match i18n::live() {
+                                    Lang::ZhCn => format!(
+                                        "已用 {} 次 · 累计 {} tokens",
+                                        q.quota_used,
+                                        format_tokens_compact(q.tokens_used)
+                                    ),
+                                    Lang::En => format!(
+                                        "{} used · {} tokens total",
+                                        q.quota_used,
+                                        format_tokens_compact(q.tokens_used)
+                                    ),
+                                },
                                 12.,
                                 p.text_3,
                             )),
@@ -3390,7 +3886,11 @@ impl AppView {
                             col()
                                 .gap(px(6.))
                                 .pt(px(2.))
-                                .child(text("选择服务端提供的模型", 11.5, p.text_3))
+                                .child(text(
+                                    i18n::tr("选择服务端提供的模型", "Choose a server-provided model"),
+                                    11.5,
+                                    p.text_3,
+                                ))
                                 .child(model_pills),
                         )
                     })
@@ -3406,9 +3906,14 @@ impl AppView {
                             .child(icon("shield-check", 14., p.ok))
                             .child(
                                 text(
-                                    format!(
-                                        "经你自建同步服务器中转（{server_url}），无需在本机填 API Key。"
-                                    ),
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!(
+                                            "经你自建同步服务器中转（{server_url}），无需在本机填 API Key。"
+                                        ),
+                                        Lang::En => format!(
+                                            "Relayed through your sync server ({server_url}) — no local API key required."
+                                        ),
+                                    },
                                     11.5,
                                     p.text_2,
                                 )
@@ -3423,8 +3928,19 @@ impl AppView {
                     .child(
                         row()
                             .justify_between()
-                            .child(text("最近消耗明细", 12.5, p.text).font_weight(FontWeight::SEMIBOLD))
-                            .child(text("管理员可通过 server CLI 随时调整额度", 11.5, p.text_3)),
+                            .gap(px(8.))
+                            .child(
+                                text(i18n::tr("最近消耗明细", "Recent Usage"), 12.5, p.text)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(text(
+                                i18n::tr(
+                                    "管理员可通过 server CLI 随时调整额度",
+                                    "Admins can adjust quota via server CLI",
+                                ),
+                                11.5,
+                                p.text_3,
+                            )),
                     )
                     .child(usage_box),
             )
@@ -3444,10 +3960,14 @@ impl AppView {
                             .min_w_0()
                             .gap(px(2.))
                             .child(
-                                text("默认附带主机概况", 13., p.text)
-                                    .font_weight(FontWeight::MEDIUM),
+                                text(
+                                    i18n::tr("默认附带主机概况", "Attach host context by default"),
+                                    13.,
+                                    p.text,
+                                )
+                                .font_weight(FontWeight::MEDIUM),
                             )
-                            .child(text(copy::AI_CTX_DESC, 11.5, p.text_3)),
+                            .child(text(copy::get().ai_ctx_desc, 11.5, p.text_3)),
                     )
                     .child(
                         Switch::new("ai-cloud-default-ctx")
@@ -3481,8 +4001,12 @@ impl AppView {
                                 move |s| s.bg(rgb(hover))
                             })
                             .child(
-                                text("去个人中心管理账号", 12.5, p.primary)
-                                    .font_weight(FontWeight::MEDIUM),
+                                text(
+                                    i18n::tr("去个人中心管理账号", "Manage Account"),
+                                    12.5,
+                                    p.primary,
+                                )
+                                .font_weight(FontWeight::MEDIUM),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dialog = None;
@@ -3491,9 +4015,10 @@ impl AppView {
                     )
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(10.))
                             .child(
-                                button("ai-cancel", "取消")
+                                button("ai-cancel", i18n::tr("取消", "Cancel"))
                                     .height(34.)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_dialog(window, cx)
@@ -3501,14 +4026,17 @@ impl AppView {
                                     .build(p),
                             )
                             .child(
-                                button("ai-save-cloud", "保存并启用云端 AI")
-                                    .icon("cloud")
-                                    .primary()
-                                    .height(34.)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_ai_settings(window, cx)
-                                    }))
-                                    .build(p),
+                                button(
+                                    "ai-save-cloud",
+                                    i18n::tr("保存并启用云端 AI", "Save & Enable Cloud AI"),
+                                )
+                                .icon("cloud")
+                                .primary()
+                                .height(34.)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_ai_settings(window, cx)
+                                }))
+                                .build(p),
                             ),
                     ),
             )
@@ -3520,15 +4048,18 @@ fn infer_provider_name(current: &str, norm_url: &str) -> String {
         .iter()
         .find(|p| normalize_ai_url(p.base_url) == norm_url)
     {
-        return preset.name.to_string();
+        return preset.display_name().to_string();
     }
     let cur = current.trim();
-    if !cur.is_empty() && !PRESETS.iter().any(|p| p.name == cur) {
+    if !cur.is_empty()
+        && !PRESETS.iter().any(|p| p.matches_name(cur))
+        && !ai::is_default_provider_name(cur)
+    {
         return cur.to_string();
     }
     if ai::is_loopback_url(norm_url) {
-        "本机模型".to_string()
+        i18n::tr("本机模型", "Local Model").to_string()
     } else {
-        "自定义模型".to_string()
+        i18n::tr("自定义模型", "Custom Model").to_string()
     }
 }

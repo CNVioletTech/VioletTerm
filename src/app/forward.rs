@@ -10,6 +10,7 @@ use super::{
 use crate::{
     copy,
     forward::{self, ForwardEvent, TunnelHandle},
+    i18n::{self, Lang},
     secret::Slot,
     ssh::{self, Link, Login, PendingKey},
     store::{
@@ -119,9 +120,18 @@ fn kind_colors(p: &Palette, kind: ForwardKind) -> (u32, u32) {
 
 fn kind_desc(kind: ForwardKind) -> &'static str {
     match kind {
-        ForwardKind::Local => "把服务器（或服务器内网）上的端口映射到本机，比如用本机客户端连远程数据库。",
-        ForwardKind::Remote => "把本机（或本机能访问的）服务暴露到服务器端口，适合本地 Webhook 回调调试。",
-        ForwardKind::Dynamic => "在本机开启一个 SOCKS5 代理端口，所有流量通过这台 SSH 服务器转发出去。",
+        ForwardKind::Local => i18n::tr(
+            "把服务器（或服务器内网）上的端口映射到本机，比如用本机客户端连远程数据库。",
+            "Map a remote server (or internal network) port to your machine, e.g. to reach a remote database locally.",
+        ),
+        ForwardKind::Remote => i18n::tr(
+            "把本机（或本机能访问的）服务暴露到服务器端口，适合本地 Webhook 回调调试。",
+            "Expose a local service on a server port, ideal for testing webhooks or local callbacks.",
+        ),
+        ForwardKind::Dynamic => i18n::tr(
+            "在本机开启一个 SOCKS5 代理端口，所有流量通过这台 SSH 服务器转发出去。",
+            "Open a local SOCKS5 proxy port and route all traffic through this SSH server.",
+        ),
     }
 }
 
@@ -133,14 +143,26 @@ fn format_route(rule: &ForwardRule, host_name: &str) -> (String, String) {
     let bind = if rule.bind_addr.is_empty() { "127.0.0.1" } else { rule.bind_addr.as_str() };
     let target = if rule.target_addr.is_empty() { "127.0.0.1" } else { rule.target_addr.as_str() };
     match rule.kind {
-        ForwardKind::Local => (format!("{bind}:{}", rule.bind_port), format!("{target}:{}", rule.target_port)),
-        ForwardKind::Remote => (
-            format!("服务器 {bind}:{}", rule.bind_port),
-            format!("本机 {target}:{}", rule.target_port),
+        ForwardKind::Local => (
+            format!("{bind}:{}", rule.bind_port),
+            format!("{target}:{}", rule.target_port),
         ),
+        ForwardKind::Remote => match i18n::live() {
+            Lang::ZhCn => (
+                format!("服务器 {bind}:{}", rule.bind_port),
+                format!("本机 {target}:{}", rule.target_port),
+            ),
+            Lang::En => (
+                format!("Server {bind}:{}", rule.bind_port),
+                format!("Local {target}:{}", rule.target_port),
+            ),
+        },
         ForwardKind::Dynamic => (
             format!("SOCKS5 {bind}:{}", rule.bind_port),
-            format!("经 {host_name} 动态转发"),
+            match i18n::live() {
+                Lang::ZhCn => format!("经 {host_name} 动态转发"),
+                Lang::En => format!("Dynamic via {host_name}"),
+            },
         ),
     }
 }
@@ -305,9 +327,20 @@ impl AppView {
             let via = host
                 .proxy_id
                 .and_then(|pid| self.hosts.proxy(pid))
-                .map(|p| format!(" · 经 {}", p.name))
+                .map(|p| match i18n::live() {
+                    Lang::ZhCn => format!(" · 经 {}", p.name),
+                    Lang::En => format!(" · via {}", p.name),
+                })
                 .unwrap_or_default();
-            labels.push(format!("{}（{}@{}:{}{}）", host.name, host.user, host.addr, host.port, via).into());
+            let label = match i18n::live() {
+                Lang::ZhCn => {
+                    format!("{}（{}@{}:{}{}）", host.name, host.user, host.addr, host.port, via)
+                }
+                Lang::En => {
+                    format!("{} ({}@{}:{}{})", host.name, host.user, host.addr, host.port, via)
+                }
+            };
+            labels.push(label.into());
             ids.push(host.id);
         }
         (labels, ids)
@@ -321,7 +354,14 @@ impl AppView {
     ) {
         let (labels, host_ids) = self.ssh_host_options();
         if host_ids.is_empty() {
-            self.warn("请先新建一台 SSH 主机，再配置端口转发。", window, cx);
+            self.warn(
+                i18n::tr(
+                    "请先新建一台 SSH 主机，再配置端口转发。",
+                    "Add an SSH host first before creating a port forward.",
+                ),
+                window,
+                cx,
+            );
             return;
         }
         let preferred_host = old
@@ -354,7 +394,7 @@ impl AppView {
         let allow_lan = is_wildcard_addr(bind_addr_val);
 
         let name = Self::input(
-            "比如：生产 MySQL（留空自动命名）",
+            i18n::tr("比如：生产 MySQL（留空自动命名）", "e.g. Prod MySQL (auto-named if blank)"),
             old.as_ref().map_or("", |r| r.name.as_str()),
             false,
             window,
@@ -362,9 +402,9 @@ impl AppView {
         );
         let host = Self::choice(labels, selected_idx, window, cx);
         let bind_addr = Self::input("127.0.0.1", bind_addr_val, false, window, cx);
-        let bind_port = Self::input("例如 13306", &bind_port_val, false, window, cx);
+        let bind_port = Self::input(i18n::tr("例如 13306", "e.g. 13306"), &bind_port_val, false, window, cx);
         let target_addr = Self::input("127.0.0.1", target_addr_val, false, window, cx);
-        let target_port = Self::input("例如 3306", &target_port_val, false, window, cx);
+        let target_port = Self::input(i18n::tr("例如 3306", "e.g. 3306"), &target_port_val, false, window, cx);
 
         let mut _events = Vec::new();
         for input in [&name, &bind_addr, &bind_port, &target_addr, &target_port] {
@@ -463,7 +503,10 @@ impl AppView {
                 let kind = ff.kind;
                 let id = ff.old.as_ref().map_or(0, |r| r.id);
                 if !is_valid_host_addr(&bind_addr) {
-                    Err("监听地址格式不对（填 IP 如 127.0.0.1、0.0.0.0 或干净主机名）")
+                    Err(i18n::tr(
+                        "监听地址格式不对（填 IP 如 127.0.0.1、0.0.0.0 或干净主机名）",
+                        "Invalid bind address (use an IP like 127.0.0.1, 0.0.0.0, or a hostname)",
+                    ))
                 } else if let Some(bind_port) = bind_port {
                     match kind {
                         ForwardKind::Dynamic => {
@@ -488,7 +531,10 @@ impl AppView {
                             let target_port =
                                 read(&ff.target_port).parse::<u16>().ok().filter(|p| *p > 0);
                             if !is_valid_host_addr(&target_addr) {
-                                Err("目标地址格式不对（填 IP 或干净域名，不要带端口号）")
+                                Err(i18n::tr(
+                                    "目标地址格式不对（填 IP 或干净域名，不要带端口号）",
+                                    "Invalid target address (use an IP or hostname without a port)",
+                                ))
                             } else if let Some(target_port) = target_port {
                                 let label = if name.is_empty() {
                                     format!(":{bind_port} → :{target_port}")
@@ -506,12 +552,18 @@ impl AppView {
                                     target_port,
                                 })
                             } else {
-                                Err("目标端口要填 1 到 65535 的数字")
+                                Err(i18n::tr(
+                                    "目标端口要填 1 到 65535 的数字",
+                                    "Target port must be a number between 1 and 65535",
+                                ))
                             }
                         }
                     }
                 } else {
-                    Err("监听端口要填 1 到 65535 的数字")
+                    Err(i18n::tr(
+                        "监听端口要填 1 到 65535 的数字",
+                        "Listen port must be a number between 1 and 65535",
+                    ))
                 }
             }
             _ => return,
@@ -530,7 +582,10 @@ impl AppView {
         };
 
         if let Some(why) = &self.broken {
-            let msg = format!("现在不能保存：{why}");
+            let msg = match i18n::live() {
+                Lang::ZhCn => format!("现在不能保存：{why}"),
+                Lang::En => format!("Cannot save right now: {why}"),
+            };
             self.edit_forward_manager(cx, |mgr| {
                 if let Some(ForwardModal::Edit(ff)) = &mut mgr.modal {
                     ff.error = Some(msg.into());
@@ -542,7 +597,10 @@ impl AppView {
         let saved = match self.hosts.put_forward(rule) {
             Ok(saved) => saved,
             Err(err) => {
-                let msg = format!("没存下来：{err}");
+                let msg = match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err}"),
+                    Lang::En => format!("Failed to save: {err}"),
+                };
                 self.edit_forward_manager(cx, |mgr| {
                     if let Some(ForwardModal::Edit(ff)) = &mut mgr.modal {
                         ff.error = Some(msg.into());
@@ -583,12 +641,26 @@ impl AppView {
             _ => return,
         };
         if let Some(why) = &self.broken {
-            self.warn(format!("现在不能删除：{why}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("现在不能删除：{why}"),
+                    Lang::En => format!("Cannot delete right now: {why}"),
+                },
+                window,
+                cx,
+            );
             return;
         }
         self.stop_forward(rule_id, cx);
         if let Err(err) = self.hosts.remove_forward(rule_id) {
-            self.warn(format!("转发规则没删掉：{err}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("转发规则没删掉：{err}"),
+                    Lang::En => format!("Failed to delete forward rule: {err}"),
+                },
+                window,
+                cx,
+            );
             return;
         }
         self.edit_forward_manager(cx, |mgr| mgr.modal = None);
@@ -602,12 +674,28 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.hosts.get(rule.host_id) else {
-            self.warn("这条规则绑定的主机已经不存在。", window, cx);
+            self.warn(
+                i18n::tr(
+                    "这条规则绑定的主机已经不存在。",
+                    "The host linked to this rule no longer exists.",
+                ),
+                window,
+                cx,
+            );
             return;
         };
         if host.protocol != Protocol::Ssh {
             self.warn(
-                format!("{} 连接不支持 SSH 端口转发命令，请改用 SSH 主机。", host.protocol.label()),
+                match i18n::live() {
+                    Lang::ZhCn => format!(
+                        "{} 连接不支持 SSH 端口转发命令，请改用 SSH 主机。",
+                        host.protocol.label()
+                    ),
+                    Lang::En => format!(
+                        "{} connections do not support SSH port forwarding. Use an SSH host instead.",
+                        host.protocol.label()
+                    ),
+                },
                 window,
                 cx,
             );
@@ -616,9 +704,12 @@ impl AppView {
         let cmd = forward::ssh_command(rule, host);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         let msg = if host.proxy_id.is_some() {
-            "已复制 ssh 命令（该主机配置了代理，外部终端需另配代理）"
+            i18n::tr(
+                "已复制 ssh 命令（该主机配置了代理，外部终端需另配代理）",
+                "Copied ssh command (this host uses a proxy; configure proxy separately in external terminals)",
+            )
         } else {
-            "已复制 ssh 端口转发命令"
+            i18n::tr("已复制 ssh 端口转发命令", "Copied ssh port forwarding command")
         };
         let note = Notification::new().message(msg).with_type(NotificationType::Success);
         window.push_notification(note, cx);
@@ -667,7 +758,13 @@ impl AppView {
             return;
         };
         let Some(host) = self.hosts.get(rule.host_id).cloned() else {
-            self.forwards.insert(rule_id, ForwardState::Failed("原 SSH 主机已不存在。".into()));
+            self.forwards.insert(
+                rule_id,
+                ForwardState::Failed(
+                    i18n::tr("原 SSH 主机已不存在。", "The original SSH host no longer exists.")
+                        .into(),
+                ),
+            );
             cx.notify();
             return;
         };
@@ -675,8 +772,17 @@ impl AppView {
             self.forwards.insert(
                 rule_id,
                 ForwardState::Failed(
-                    format!("{} 连接不支持端口转发，请改用 SSH 主机。", host.protocol.label())
-                        .into(),
+                    match i18n::live() {
+                        Lang::ZhCn => format!(
+                            "{} 连接不支持端口转发，请改用 SSH 主机。",
+                            host.protocol.label()
+                        ),
+                        Lang::En => format!(
+                            "{} connections do not support port forwarding. Use an SSH host instead.",
+                            host.protocol.label()
+                        ),
+                    }
+                    .into(),
                 ),
             );
             cx.notify();
@@ -775,8 +881,13 @@ impl AppView {
             Some(_) => false,
         };
         if !can_show {
-            let msg: SharedString = error
-                .unwrap_or_else(|| "需要输入登录密码或密钥口令，请回到「端口转发」里点击重试。".into());
+            let msg: SharedString = error.unwrap_or_else(|| {
+                i18n::tr(
+                    "需要输入登录密码或密钥口令，请回到「端口转发」里点击重试。",
+                    "Password or key passphrase required. Reopen Port Forwarding and click Retry.",
+                )
+                .into()
+            });
             self.forwards.insert(rule_id, ForwardState::Failed(msg.clone()));
             self.fail_waiters(host.id, &msg);
             cx.notify();
@@ -784,8 +895,8 @@ impl AppView {
         }
 
         let hint = match host.auth {
-            Auth::Password => "登录密码",
-            Auth::Key(_) => "密钥口令",
+            Auth::Password => i18n::tr("登录密码", "Password"),
+            Auth::Key(_) => i18n::tr("密钥口令", "Key passphrase"),
         };
         let secret = Self::input(hint, "", true, window, cx);
         secret.update(cx, |input, cx| input.focus(window, cx));
@@ -821,7 +932,7 @@ impl AppView {
             })) => {
                 let secret = ask.secret.read(cx).value().to_string();
                 if secret.is_empty() {
-                    ask.error = Some("还没填".into());
+                    ask.error = Some(i18n::tr("还没填", "Required").into());
                     cx.notify();
                     return;
                 }
@@ -840,7 +951,14 @@ impl AppView {
         window.focus(&self.dialog_focus, cx);
         if changed && self.broken.is_none() {
             if let Err(err) = self.hosts.put(host.clone()) {
-                self.warn(format!("没存下来：{err}"), window, cx);
+                self.warn(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("没存下来：{err}"),
+                        Lang::En => format!("Failed to save: {err}"),
+                    },
+                    window,
+                    cx,
+                );
             } else if !host.remember {
                 self.forget(Slot::of(&host), window, cx);
             }
@@ -873,7 +991,11 @@ impl AppView {
                 Ok(proxy) => proxy,
                 Err(why) => {
                     let (t, d) = explain(&why);
-                    let msg: SharedString = format!("{t}：{d}").into();
+                    let msg: SharedString = match i18n::live() {
+                        Lang::ZhCn => format!("{t}：{d}"),
+                        Lang::En => format!("{t}: {d}"),
+                    }
+                    .into();
                     let _ = this.update(cx, |this, cx| {
                         this.forwards.insert(rule_id, ForwardState::Failed(msg.clone()));
                         this.fail_waiters(host_id, &msg);
@@ -919,11 +1041,15 @@ impl AppView {
                         let _ = this.update_in(cx, |this, window, cx| {
                             if let Failure::Passphrase { wrong } = why {
                                 this.forwards.remove(&rule_id);
-                                let err = wrong.then(|| copy::PASSPHRASE_WRONG.into());
+                                let err = wrong.then(|| copy::get().passphrase_wrong.into());
                                 this.ask_forward_secret(rule_id, host.clone(), err, window, cx);
                             } else {
                                 let (t, d) = explain(&why);
-                                let msg: SharedString = format!("{t}：{d}").into();
+                                let msg: SharedString = match i18n::live() {
+                                    Lang::ZhCn => format!("{t}：{d}"),
+                                    Lang::En => format!("{t}: {d}"),
+                                }
+                                .into();
                                 this.forwards.insert(rule_id, ForwardState::Failed(msg.clone()));
                                 this.fail_waiters(host_id, &msg);
                                 cx.notify();
@@ -1047,11 +1173,12 @@ impl AppView {
         let (rule_id, server, pending) = self.pending_forward_key()?;
         let server = server.to_string();
         let p = theme::current(cx);
+        let label_w = if i18n::is_en() { 84. } else { 64. };
         let line = |label: &'static str, value: String| {
             row()
                 .items_start()
                 .gap(px(12.))
-                .child(text(label, 12.5, p.text_3).w(px(64.)).flex_none())
+                .child(text(label, 12.5, p.text_3).w(px(label_w)).flex_none())
                 .child(text(value, 12.5, p.text).flex_1().min_w_0())
         };
         Some(
@@ -1072,37 +1199,46 @@ impl AppView {
                             row()
                                 .gap(px(10.))
                                 .child(icon("key-round", 20., p.primary))
-                                .child(title(p, copy::KEY_NEW_TITLE)),
+                                .child(title(p, copy::get().key_new_title).flex_1().min_w_0()),
                         )
-                        .child(text(copy::KEY_NEW_BODY, 13., p.text_2))
+                        .child(text(copy::get().key_new_body, 13., p.text_2))
                         .child(
                             col()
                                 .gap(px(6.))
                                 .p(px(14.))
                                 .rounded(px(9.))
                                 .bg(rgb(p.tile))
-                                .child(line("服务器", server))
-                                .child(line("算法", pending.algorithm.clone()))
-                                .child(line("指纹", pending.fingerprint.clone())),
+                                .child(line(i18n::tr("服务器", "Server"), server))
+                                .child(line(
+                                    i18n::tr("算法", "Algorithm"),
+                                    pending.algorithm.clone(),
+                                ))
+                                .child(line(
+                                    i18n::tr("指纹", "Fingerprint"),
+                                    pending.fingerprint.clone(),
+                                )),
                         )
                         .child(
                             row()
                                 .justify_end()
                                 .gap(px(10.))
                                 .child(
-                                    button("fwd-key-no", "取消连接")
+                                    button("fwd-key-no", i18n::tr("取消连接", "Cancel"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.answer_forward_key(rule_id, false, window, cx)
                                         }))
                                         .build(p),
                                 )
                                 .child(
-                                    button("fwd-key-yes", "指纹一致，继续")
-                                        .primary()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.answer_forward_key(rule_id, true, window, cx)
-                                        }))
-                                        .build(p),
+                                    button(
+                                        "fwd-key-yes",
+                                        i18n::tr("指纹一致，继续", "Trust & Continue"),
+                                    )
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.answer_forward_key(rule_id, true, window, cx)
+                                    }))
+                                    .build(p),
                                 ),
                         ),
                 ))
@@ -1161,10 +1297,11 @@ impl AppView {
                     .bg(rgb(p.tint_purple.0))
                     .child(icon("waypoints", 16., p.tint_purple.1)),
             )
-            .child(title(p, "端口转发"));
+            .child(title(p, i18n::tr("端口转发", "Port Forwarding")));
         if active > 0 {
             head_left = head_left.child(
                 row()
+                    .flex_none()
                     .h(px(20.))
                     .px(px(8.))
                     .gap(px(5.))
@@ -1172,8 +1309,15 @@ impl AppView {
                     .bg(rgb(p.ok_soft))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(p.ok)))
                     .child(
-                        text(format!("{active} 条运行中"), 11., p.ok_text)
-                            .font_weight(FontWeight::MEDIUM),
+                        text(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("{active} 条运行中"),
+                                Lang::En => format!("{active} active"),
+                            },
+                            11.,
+                            p.ok_text,
+                        )
+                        .font_weight(FontWeight::MEDIUM),
                     ),
             );
         }
@@ -1194,10 +1338,20 @@ impl AppView {
                         .bg(rgb(p.tint_purple.0))
                         .child(icon("waypoints", 22., p.tint_purple.1)),
                 )
-                .child(text("还没有端口转发规则", 15., p.text).font_weight(FontWeight::SEMIBOLD))
                 .child(
                     text(
-                        "支持本地转发（-L）、远程转发（-R）和动态 SOCKS5（-D），一键启停，也能复制标准 ssh 命令。",
+                        i18n::tr("还没有端口转发规则", "No port forwarding rules yet"),
+                        15.,
+                        p.text,
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    text(
+                        i18n::tr(
+                            "支持本地转发（-L）、远程转发（-R）和动态 SOCKS5（-D），一键启停，也能复制标准 ssh 命令。",
+                            "Supports Local (-L), Remote (-R), and Dynamic SOCKS5 (-D) tunnels. Toggle with one click or copy the equivalent ssh command.",
+                        ),
                         12.5,
                         p.text_3,
                     )
@@ -1205,7 +1359,7 @@ impl AppView {
                 )
                 .child(
                     div().mt(px(6.)).child(
-                        button("fwd-first", "新建第一条规则")
+                        button("fwd-first", i18n::tr("新建第一条规则", "Create First Rule"))
                             .icon("plus")
                             .primary()
                             .height(34.)
@@ -1230,7 +1384,7 @@ impl AppView {
                         .border_1()
                         .border_color(rgb(p.tile_line))
                         .child(icon("shield-check", 15., p.ok))
-                        .child(text(copy::FORWARD_BG_NOTE, 12., p.text_2).flex_1().min_w_0()),
+                        .child(text(copy::get().forward_bg_note, 12., p.text_2).flex_1().min_w_0()),
                 )
                 .child(
                     col()
@@ -1247,11 +1401,29 @@ impl AppView {
                 )
         };
 
-        let stop_all = button("fwd-stop-all", "全部停止").icon("square").height(34.);
+        let stop_all = button("fwd-stop-all", i18n::tr("全部停止", "Stop All"))
+            .icon("square")
+            .height(34.);
         let stop_all = if active > 0 {
             stop_all.on_click(cx.listener(|this, _, _, cx| this.stop_all_forwards(cx)))
         } else {
             stop_all
+        };
+
+        let footer_text = match i18n::live() {
+            Lang::ZhCn => format!(
+                "共 {} 条规则 · 默认仅本机 127.0.0.1 可访问 · 点每条右侧图标可复制 ssh 命令",
+                rules.len()
+            ),
+            Lang::En => {
+                let n = rules.len();
+                let count = if n == 1 {
+                    "1 rule".to_string()
+                } else {
+                    format!("{n} rules")
+                };
+                format!("{count} · Local 127.0.0.1 by default · Copy ssh command on each row")
+            }
         };
 
         dialog(p, 764.)
@@ -1268,7 +1440,7 @@ impl AppView {
                         row()
                             .gap(px(10.))
                             .child(
-                                button("fwd-new", "新建规则")
+                                button("fwd-new", i18n::tr("新建规则", "New Rule"))
                                     .icon("plus")
                                     .primary()
                                     .height(32.)
@@ -1291,23 +1463,18 @@ impl AppView {
                     .flex_none()
                     .px(px(20.))
                     .py(px(12.))
+                    .gap(px(12.))
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .justify_between()
-                    .child(text(
-                        format!(
-                            "共 {} 条规则 · 默认仅本机 127.0.0.1 可访问 · 点每条右侧图标可复制 ssh 命令",
-                            rules.len()
-                        ),
-                        12.,
-                        p.text_3,
-                    ))
+                    .child(text(footer_text, 12., p.text_3).flex_1().min_w_0())
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(10.))
                             .when(!rules.is_empty(), |this| this.child(stop_all.build(p)))
                             .child(
-                                button("fwd-close", "关闭")
+                                button("fwd-close", i18n::tr("关闭", "Close"))
                                     .height(34.)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_dialog(window, cx)
@@ -1322,13 +1489,17 @@ impl AppView {
         let p = theme::current(cx);
         let rule_id = rule.id;
         let host = self.hosts.get(rule.host_id);
-        let host_name = host.map_or("未知主机", |h| h.name.as_str());
+        let host_name = host.map_or_else(
+            || i18n::tr("未知主机", "Unknown Host"),
+            |h| h.name.as_str(),
+        );
         let host_label = match host {
-            Some(h) if h.protocol != Protocol::Ssh => {
-                format!("· {}（已改为 {}）", h.name, h.protocol.label())
-            }
+            Some(h) if h.protocol != Protocol::Ssh => match i18n::live() {
+                Lang::ZhCn => format!("· {}（已改为 {}）", h.name, h.protocol.label()),
+                Lang::En => format!("· {} (changed to {})", h.name, h.protocol.label()),
+            },
             Some(h) => format!("· {} ({})", h.name, h.addr),
-            None => "· 原主机已删除".into(),
+            None => i18n::tr("· 原主机已删除", "· Host deleted").into(),
         };
         let (route_l, route_r) = format_route(rule, host_name);
         let (kind_bg, kind_fg) = kind_colors(p, rule.kind);
@@ -1341,29 +1512,51 @@ impl AppView {
 
         let status_pill = match state {
             Some(ForwardState::Starting { .. }) => row()
+                .flex_none()
                 .h(px(20.))
                 .px(px(8.))
                 .gap(px(5.))
                 .rounded(px(10.))
                 .bg(rgb(p.warn_soft))
                 .child(Spinner::new().xsmall())
-                .child(text("连接中…", 11., p.warn_text).font_weight(FontWeight::MEDIUM)),
+                .child(
+                    text(i18n::tr("连接中…", "Connecting…"), 11., p.warn_text)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
             Some(ForwardState::Running { started: false, .. }) => row()
+                .flex_none()
                 .h(px(20.))
                 .px(px(8.))
                 .gap(px(5.))
                 .rounded(px(10.))
                 .bg(rgb(p.warn_soft))
                 .child(Spinner::new().xsmall())
-                .child(text("启动中…", 11., p.warn_text).font_weight(FontWeight::MEDIUM)),
+                .child(
+                    text(i18n::tr("启动中…", "Starting…"), 11., p.warn_text)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
             Some(ForwardState::Running { started: true, handle, .. }) => {
                 let conns = handle.connections();
-                let label = if conns > 0 {
-                    format!("运行中 · {conns} 连接")
-                } else {
-                    "运行中".into()
+                let label = match i18n::live() {
+                    Lang::ZhCn => {
+                        if conns > 0 {
+                            format!("运行中 · {conns} 连接")
+                        } else {
+                            "运行中".into()
+                        }
+                    }
+                    Lang::En => {
+                        if conns == 1 {
+                            "Running · 1 conn".into()
+                        } else if conns > 1 {
+                            format!("Running · {conns} conns")
+                        } else {
+                            "Running".into()
+                        }
+                    }
                 };
                 row()
+                    .flex_none()
                     .h(px(20.))
                     .px(px(8.))
                     .gap(px(5.))
@@ -1373,19 +1566,24 @@ impl AppView {
                     .child(text(label, 11., p.ok_text).font_weight(FontWeight::MEDIUM))
             }
             Some(ForwardState::Failed(_)) => row()
+                .flex_none()
                 .h(px(20.))
                 .px(px(8.))
                 .gap(px(4.))
                 .rounded(px(10.))
                 .bg(rgb(p.danger_soft))
                 .child(icon("circle-alert", 12., p.danger_text))
-                .child(text("启动失败", 11., p.danger_text).font_weight(FontWeight::MEDIUM)),
+                .child(
+                    text(i18n::tr("启动失败", "Failed"), 11., p.danger_text)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
             None => row()
+                .flex_none()
                 .h(px(20.))
                 .px(px(8.))
                 .rounded(px(10.))
                 .bg(rgb(p.badge))
-                .child(text("未启动", 11., p.text_3)),
+                .child(text(i18n::tr("未启动", "Stopped"), 11., p.text_3)),
         };
 
         let active_hover = p.active_hover;
@@ -1401,10 +1599,17 @@ impl AppView {
                 .bg(rgb(danger_soft))
                 .cursor_pointer()
                 .child(icon("square", 12., p.danger_text))
-                .child(text("停止", 12.5, p.danger_text).font_weight(FontWeight::MEDIUM))
+                .child(
+                    text(i18n::tr("停止", "Stop"), 12.5, p.danger_text)
+                        .font_weight(FontWeight::MEDIUM),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| this.stop_forward(rule_id, cx)))
         } else {
-            let (lbl, ic_name) = if err_msg.is_some() { ("重试", "refresh-cw") } else { ("启动", "play") };
+            let (lbl, ic_name) = if err_msg.is_some() {
+                (i18n::tr("重试", "Retry"), "refresh-cw")
+            } else {
+                (i18n::tr("启动", "Start"), "play")
+            };
             row()
                 .id(("fwd-start", idx))
                 .flex_none()
@@ -1428,10 +1633,15 @@ impl AppView {
             icon_button(p, ("fwd-edit", idx), "pencil", 15.)
                 .opacity(0.45)
                 .cursor_not_allowed()
-                .tooltip(|window, cx| Tooltip::new("先停止转发再编辑").build(window, cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new(i18n::tr("先停止转发再编辑", "Stop forward before editing"))
+                        .build(window, cx)
+                })
         } else {
             clickable(p, icon_button(p, ("fwd-edit", idx), "pencil", 15.))
-                .tooltip(|window, cx| Tooltip::new("编辑规则").build(window, cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new(i18n::tr("编辑规则", "Edit rule")).build(window, cx)
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_forward_form(Some(rule_edit.clone()), window, cx)
                 }))
@@ -1501,7 +1711,11 @@ impl AppView {
                             .child(
                                 clickable(p, icon_button(p, ("fwd-copy", idx), "copy", 15.))
                                     .tooltip(|window, cx| {
-                                        Tooltip::new("复制等效 ssh 命令").build(window, cx)
+                                        Tooltip::new(i18n::tr(
+                                            "复制等效 ssh 命令",
+                                            "Copy equivalent ssh command",
+                                        ))
+                                        .build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.copy_forward_command(&rule_copy, window, cx)
@@ -1517,7 +1731,10 @@ impl AppView {
                                     .rounded(px(7.))
                                     .cursor_pointer()
                                     .hover(move |style| style.bg(rgb(danger_soft)))
-                                    .tooltip(|window, cx| Tooltip::new("删除规则").build(window, cx))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(i18n::tr("删除规则", "Delete rule"))
+                                            .build(window, cx)
+                                    })
                                     .child(icon("trash", 15., p.danger))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.ask_delete_forward(rule_id, window, cx)
@@ -1549,7 +1766,11 @@ impl AppView {
         let p = theme::current(cx);
         let content = match modal {
             ForwardModal::Edit(ff) => {
-                let heading = if ff.old.is_some() { "编辑转发规则" } else { "新建转发规则" };
+                let heading = if ff.old.is_some() {
+                    i18n::tr("编辑转发规则", "Edit Forwarding Rule")
+                } else {
+                    i18n::tr("新建转发规则", "New Forwarding Rule")
+                };
                 let seg = |id: &'static str, kind: ForwardKind, label: &'static str| {
                     let on = ff.kind == kind;
                     row()
@@ -1570,21 +1791,42 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| this.set_forward_kind(kind, cx)))
                 };
                 let (bind_addr_lbl, bind_port_lbl) = match ff.kind {
-                    ForwardKind::Remote => ("服务器监听地址", "远程端口"),
-                    _ => ("本机监听地址", "本地端口"),
+                    ForwardKind::Remote => (
+                        i18n::tr("服务器监听地址", "Remote Bind Address"),
+                        i18n::tr("远程端口", "Remote Port"),
+                    ),
+                    _ => (
+                        i18n::tr("本机监听地址", "Local Bind Address"),
+                        i18n::tr("本地端口", "Local Port"),
+                    ),
                 };
                 let (tgt_addr_lbl, tgt_port_lbl) = match ff.kind {
-                    ForwardKind::Remote => ("本机目标地址", "本地端口"),
-                    _ => ("远程目标地址", "目标端口"),
+                    ForwardKind::Remote => (
+                        i18n::tr("本机目标地址", "Local Target Address"),
+                        i18n::tr("本地端口", "Local Port"),
+                    ),
+                    _ => (
+                        i18n::tr("远程目标地址", "Remote Target Address"),
+                        i18n::tr("目标端口", "Target Port"),
+                    ),
                 };
                 let (lan_label, lan_warn_text) = match ff.kind {
                     ForwardKind::Remote => (
-                        "允许外部网络访问服务器端口（监听 0.0.0.0）",
-                        "注意：在服务器上监听 0.0.0.0 后，若防火墙放行，公网或内网其它设备均可访问该端口。",
+                        i18n::tr(
+                            "允许外部网络访问服务器端口（监听 0.0.0.0）",
+                            "Allow external access to server port (bind 0.0.0.0)",
+                        ),
+                        i18n::tr(
+                            "注意：在服务器上监听 0.0.0.0 后，若防火墙放行，公网或内网其它设备均可访问该端口。",
+                            "Warning: binding to 0.0.0.0 on the server lets other hosts reach this port if allowed by the firewall.",
+                        ),
                     ),
                     _ => (
-                        "允许局域网设备访问（监听 0.0.0.0，仅在可信内网勾选）",
-                        copy::FORWARD_LAN_WARN,
+                        i18n::tr(
+                            "允许局域网设备访问（监听 0.0.0.0，仅在可信内网勾选）",
+                            "Allow LAN access (bind 0.0.0.0, trusted networks only)",
+                        ),
+                        copy::get().forward_lan_warn,
                     ),
                 };
                 let lan_warn = ff.allow_lan
@@ -1628,18 +1870,30 @@ impl AppView {
                                             .bg(rgb(p.field))
                                             .border_1()
                                             .border_color(rgb(p.field_line))
-                                            .child(seg("seg-local", ForwardKind::Local, "本地转发 -L"))
-                                            .child(seg("seg-remote", ForwardKind::Remote, "远程转发 -R"))
-                                            .child(seg("seg-dyn", ForwardKind::Dynamic, "动态代理 -D")),
+                                            .child(seg(
+                                                "seg-local",
+                                                ForwardKind::Local,
+                                                i18n::tr("本地转发 -L", "Local -L"),
+                                            ))
+                                            .child(seg(
+                                                "seg-remote",
+                                                ForwardKind::Remote,
+                                                i18n::tr("远程转发 -R", "Remote -R"),
+                                            ))
+                                            .child(seg(
+                                                "seg-dyn",
+                                                ForwardKind::Dynamic,
+                                                i18n::tr("动态代理 -D", "Dynamic -D"),
+                                            )),
                                     )
                                     .child(text(kind_desc(ff.kind), 12., p.text_3)),
                             )
-                            .child(field(p, "规则名称", &ff.name, false).flex_none())
+                            .child(field(p, i18n::tr("规则名称", "Rule Name"), &ff.name, false).flex_none())
                             .child(
                                 col()
                                     .flex_none()
                                     .gap(px(6.))
-                                    .child(text("SSH 主机", 12.5, p.text))
+                                    .child(text(i18n::tr("SSH 主机", "SSH Host"), 12.5, p.text))
                                     .child(
                                         div()
                                             .h(px(36.))
@@ -1695,7 +1949,10 @@ impl AppView {
                                     col()
                                         .gap(px(5.))
                                         .child(text(
-                                            "等效 OpenSSH 命令（不启动内置隧道也可复制给外部终端用）",
+                                            i18n::tr(
+                                                "等效 OpenSSH 命令（不启动内置隧道也可复制给外部终端用）",
+                                                "Equivalent OpenSSH command (copy for use in an external terminal)",
+                                            ),
                                             11.5,
                                             p.text_3,
                                         ))
@@ -1715,7 +1972,7 @@ impl AppView {
                                                         .min_w_0(),
                                                 )
                                                 .child(
-                                                    button("fwd-copy-preview", "复制")
+                                                    button("fwd-copy-preview", i18n::tr("复制", "Copy"))
                                                         .icon("copy")
                                                         .small()
                                                         .on_click(cx.listener(move |_, _, window, cx| {
@@ -1723,9 +1980,15 @@ impl AppView {
                                                                 preview_copy.clone(),
                                                             ));
                                                             let msg = if has_proxy {
-                                                                "已复制 ssh 命令（该主机配置了代理，外部终端需另配代理）"
+                                                                i18n::tr(
+                                                                    "已复制 ssh 命令（该主机配置了代理，外部终端需另配代理）",
+                                                                    "Copied ssh command (this host uses a proxy; configure proxy separately in external terminals)",
+                                                                )
                                                             } else {
-                                                                "已复制 ssh 端口转发命令"
+                                                                i18n::tr(
+                                                                    "已复制 ssh 端口转发命令",
+                                                                    "Copied ssh port forwarding command",
+                                                                )
                                                             };
                                                             let note = Notification::new()
                                                                 .message(msg)
@@ -1737,7 +2000,10 @@ impl AppView {
                                         )
                                         .when(has_proxy, |this| {
                                             this.child(text(
-                                                "注：该主机配置了代理，外部终端运行此命令需另行配置代理。",
+                                                i18n::tr(
+                                                    "注：该主机配置了代理，外部终端运行此命令需另行配置代理。",
+                                                    "Note: this host uses a proxy; configure proxy separately when running in an external terminal.",
+                                                ),
                                                 11.,
                                                 p.text_3,
                                             ))
@@ -1753,21 +2019,21 @@ impl AppView {
                             .justify_end()
                             .gap(px(10.))
                             .child(
-                                button("fwd-cancel", "取消")
+                                button("fwd-cancel", i18n::tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_forward_modal(window, cx)
                                     }))
                                     .build(p),
                             )
                             .child(
-                                button("fwd-save-only", "仅保存")
+                                button("fwd-save-only", i18n::tr("仅保存", "Save Only"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_forward_form(false, window, cx)
                                     }))
                                     .build(p),
                             )
                             .child(
-                                button("fwd-save-start", "保存并启动")
+                                button("fwd-save-start", i18n::tr("保存并启动", "Save & Start"))
                                     .icon("play")
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1779,9 +2045,21 @@ impl AppView {
             }
             ForwardModal::Secret(ask) => {
                 let key = matches!(ask.host.auth, Auth::Key(_));
-                let heading = if key { "输入密钥口令" } else { "输入登录密码" };
-                let label = if key { "密钥口令" } else { "密码" };
-                let save_lbl = if key { "记住口令" } else { "记住密码" };
+                let heading = if key {
+                    i18n::tr("输入密钥口令", "Enter Key Passphrase")
+                } else {
+                    i18n::tr("输入登录密码", "Enter Password")
+                };
+                let label = if key {
+                    i18n::tr("密钥口令", "Key Passphrase")
+                } else {
+                    i18n::tr("密码", "Password")
+                };
+                let save_lbl = if key {
+                    i18n::tr("记住口令", "Remember passphrase")
+                } else {
+                    i18n::tr("记住密码", "Remember password")
+                };
                 dialog(p, 420.)
                     .p(px(24.))
                     .gap(px(14.))
@@ -1800,10 +2078,16 @@ impl AppView {
                             ),
                     )
                     .child(text(
-                        format!(
-                            "启动端口转发需要先登录 {}（{}@{}:{}）",
-                            ask.host.name, ask.host.user, ask.host.addr, ask.host.port
-                        ),
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "启动端口转发需要先登录 {}（{}@{}:{}）",
+                                ask.host.name, ask.host.user, ask.host.addr, ask.host.port
+                            ),
+                            Lang::En => format!(
+                                "Sign in to {} ({}@{}:{}) to start port forwarding.",
+                                ask.host.name, ask.host.user, ask.host.addr, ask.host.port
+                            ),
+                        },
                         12.5,
                         p.text_2,
                     ))
@@ -1829,14 +2113,14 @@ impl AppView {
                             .justify_end()
                             .gap(px(10.))
                             .child(
-                                button("fwd-sec-cancel", "取消")
+                                button("fwd-sec-cancel", i18n::tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_forward_modal(window, cx)
                                     }))
                                     .build(p),
                             )
                             .child(
-                                button("fwd-sec-go", "连接并启动")
+                                button("fwd-sec-go", i18n::tr("连接并启动", "Connect & Start"))
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_forward_secret(window, cx)
@@ -1848,9 +2132,15 @@ impl AppView {
             ForwardModal::Delete(rule) => {
                 let running = self.forwards.get(&rule.id).is_some_and(ForwardState::is_active);
                 let note = if running {
-                    "这条转发正在运行，删除会立刻停止它并断开当前连接。"
+                    i18n::tr(
+                        "这条转发正在运行，删除会立刻停止它并断开当前连接。",
+                        "This forward is currently running. Deleting it will stop it immediately and drop active connections.",
+                    )
                 } else {
-                    "删除后只移除这条规则，不会影响绑定的主机。"
+                    i18n::tr(
+                        "删除后只移除这条规则，不会影响绑定的主机。",
+                        "Removes this forwarding rule only. The linked host is unaffected.",
+                    )
                 };
                 dialog(p, 420.)
                     .p(px(24.))
@@ -1863,9 +2153,17 @@ impl AppView {
                             .gap(px(10.))
                             .child(icon("trash", 20., p.danger))
                             .child(
-                                title(p, format!("删除转发规则「{}」？", rule.name))
-                                    .flex_1()
-                                    .min_w_0(),
+                                title(
+                                    p,
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("删除转发规则「{}」？", rule.name),
+                                        Lang::En => {
+                                            format!("Delete forwarding rule \"{}\"?", rule.name)
+                                        }
+                                    },
+                                )
+                                .flex_1()
+                                .min_w_0(),
                             ),
                     )
                     .child(text(note, 13., p.text_2))
@@ -1875,14 +2173,14 @@ impl AppView {
                             .justify_end()
                             .gap(px(10.))
                             .child(
-                                button("fwd-del-no", "取消")
+                                button("fwd-del-no", i18n::tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_forward_modal(window, cx)
                                     }))
                                     .build(p),
                             )
                             .child(
-                                button("fwd-del-yes", "删除")
+                                button("fwd-del-yes", i18n::tr("删除", "Delete"))
                                     .danger()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_delete_forward(window, cx)

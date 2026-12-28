@@ -5,6 +5,7 @@
 //! - 类型安全密钥库：同步的凭据只允许指向 Host / Proxy / AI 槽位，绝不允许触碰同步令牌或同步主口令。
 
 use crate::{
+    i18n::{self, Lang},
     secret::Slot,
     store::{
         AiConfig, Auth, DEFAULT_GROUP, ForwardRule, Host, Protocol, Proxy, ProxyKind, Settings,
@@ -57,13 +58,17 @@ impl Default for KdfParams {
 impl KdfParams {
     pub fn validate(&self) -> Result<(), String> {
         if self.alg != "argon2id" {
-            return Err("不支持的云端加密算法".into());
+            return Err(i18n::tr("不支持的云端加密算法", "Unsupported cloud encryption algorithm").into());
         }
         if !(16_384..=131_072).contains(&self.m_kib)
             || !(2..=6).contains(&self.t_cost)
             || !(1..=4).contains(&self.p_cost)
         {
-            return Err("云端加密参数超出安全允许范围，已拒绝解密".into());
+            return Err(i18n::tr(
+                "云端加密参数超出安全允许范围，已拒绝解密",
+                "Cloud encryption parameters exceed safe limits; decryption rejected",
+            )
+            .into());
         }
         Ok(())
     }
@@ -81,11 +86,11 @@ pub enum PassphraseStrength {
 }
 
 impl PassphraseStrength {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Weak => "偏弱",
-            Self::Medium => "中等",
-            Self::Strong => "强",
+            Self::Weak => i18n::tr("偏弱", "Weak"),
+            Self::Medium => i18n::tr("中等", "Medium"),
+            Self::Strong => i18n::tr("强", "Strong"),
         }
     }
 }
@@ -120,10 +125,17 @@ pub fn estimate_strength(passphrase: &str) -> PassphraseStrength {
 pub fn validate_new_passphrase(passphrase: &str) -> Result<(), String> {
     let chars = passphrase.chars().count();
     if chars < MIN_PASSPHRASE_CHARS {
-        return Err(format!("同步主口令至少需要 {MIN_PASSPHRASE_CHARS} 位"));
+        return Err(match i18n::live() {
+            Lang::ZhCn => format!("同步主口令至少需要 {MIN_PASSPHRASE_CHARS} 位"),
+            Lang::En => format!("Sync passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"),
+        });
     }
     if passphrase.len() > MAX_PASSPHRASE_BYTES {
-        return Err("同步主口令太长了（最多 256 字节）".into());
+        return Err(i18n::tr(
+            "同步主口令太长了（最多 256 字节）",
+            "Sync passphrase is too long (max 256 bytes)",
+        )
+        .into());
     }
     Ok(())
 }
@@ -149,28 +161,37 @@ pub fn generate_salt_b64() -> Result<String, String> {
     let rng = SystemRandom::new();
     let mut salt = [0u8; 16];
     rng.fill(&mut salt)
-        .map_err(|_| "生成系统随机盐失败".to_string())?;
+        .map_err(|_| i18n::tr("生成系统随机盐失败", "Failed to generate random salt").to_string())?;
     Ok(B64.encode(salt))
 }
 
 pub fn derive_key(passphrase: &str, salt_b64: &str, kdf: &KdfParams) -> Result<DerivedKey, String> {
     kdf.validate()?;
     if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
-        return Err("请输入有效的同步主口令".into());
+        return Err(i18n::tr("请输入有效的同步主口令", "Enter a valid sync passphrase").into());
     }
-    let salt = B64
-        .decode(salt_b64.trim())
-        .map_err(|_| "云端加密盐格式不对".to_string())?;
+    let salt = B64.decode(salt_b64.trim()).map_err(|_| {
+        i18n::tr("云端加密盐格式不对", "Invalid cloud encryption salt format").to_string()
+    })?;
     if !(16..=64).contains(&salt.len()) {
-        return Err("云端加密盐长度异常".into());
+        return Err(
+            i18n::tr("云端加密盐长度异常", "Invalid cloud encryption salt length").into(),
+        );
     }
-    let params = Params::new(kdf.m_kib, kdf.t_cost, kdf.p_cost, Some(32))
-        .map_err(|err| format!("加密参数无效：{err}"))?;
+    let params = Params::new(kdf.m_kib, kdf.t_cost, kdf.p_cost, Some(32)).map_err(|err| {
+        match i18n::live() {
+            Lang::ZhCn => format!("加密参数无效：{err}"),
+            Lang::En => format!("Invalid encryption parameters: {err}"),
+        }
+    })?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
     argon2
         .hash_password_into(passphrase.as_bytes(), &salt, &mut *key)
-        .map_err(|err| format!("派生加密密钥失败：{err}"))?;
+        .map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("派生加密密钥失败：{err}"),
+            Lang::En => format!("Failed to derive encryption key: {err}"),
+        })?;
     Ok(DerivedKey {
         key,
         salt_b64: salt_b64.trim().to_string(),
@@ -209,16 +230,21 @@ pub fn encrypt_payload(
     payload: &SyncPayload,
     includes_secrets: bool,
 ) -> Result<EncryptedBlob, String> {
-    let mut plain = Zeroizing::new(
-        serde_json::to_vec(payload).map_err(|err| format!("序列化同步数据失败：{err}"))?,
-    );
+    let mut plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|err| {
+        match i18n::live() {
+            Lang::ZhCn => format!("序列化同步数据失败：{err}"),
+            Lang::En => format!("Failed to serialize sync data: {err}"),
+        }
+    })?);
     plain.reserve(AES_256_GCM.tag_len());
     let rng = SystemRandom::new();
     let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut nonce_bytes)
-        .map_err(|_| "生成随机加密 Nonce 失败".to_string())?;
-    let unbound = UnboundKey::new(&AES_256_GCM, &*derived.key)
-        .map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
+    rng.fill(&mut nonce_bytes).map_err(|_| {
+        i18n::tr("生成随机加密 Nonce 失败", "Failed to generate encryption nonce").to_string()
+    })?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &*derived.key).map_err(|_| {
+        i18n::tr("初始化 AES-256-GCM 失败", "Failed to initialize AES-256-GCM").to_string()
+    })?;
     let key = LessSafeKey::new(unbound);
     let aad = build_aad(email, &derived.salt_b64, &derived.kdf, includes_secrets);
     key.seal_in_place_append_tag(
@@ -226,7 +252,7 @@ pub fn encrypt_payload(
         Aad::from(aad.as_slice()),
         &mut *plain,
     )
-    .map_err(|_| "加密同步数据失败".to_string())?;
+    .map_err(|_| i18n::tr("加密同步数据失败", "Failed to encrypt sync data").to_string())?;
     Ok(EncryptedBlob {
         salt_b64: derived.salt_b64.clone(),
         kdf_params: derived.kdf.clone(),
@@ -242,18 +268,26 @@ pub fn decrypt_payload(
     ciphertext_b64: &str,
     includes_secrets: bool,
 ) -> Result<SyncPayload, String> {
-    let nonce_raw = B64
-        .decode(nonce_b64.trim())
-        .map_err(|_| "云端密文 Nonce 格式不对".to_string())?;
-    let nonce_bytes: [u8; 12] = nonce_raw
-        .try_into()
-        .map_err(|_| "云端密文 Nonce 长度不对".to_string())?;
-    let mut buf = Zeroizing::new(
-        B64.decode(ciphertext_b64.trim())
-            .map_err(|_| "云端密文格式不对".to_string())?,
-    );
-    let unbound = UnboundKey::new(&AES_256_GCM, &*derived.key)
-        .map_err(|_| "初始化解密器失败".to_string())?;
+    let nonce_raw = B64.decode(nonce_b64.trim()).map_err(|_| {
+        i18n::tr(
+            "云端密文 Nonce 格式不对",
+            "Invalid cloud ciphertext nonce format",
+        )
+        .to_string()
+    })?;
+    let nonce_bytes: [u8; 12] = nonce_raw.try_into().map_err(|_| {
+        i18n::tr(
+            "云端密文 Nonce 长度不对",
+            "Invalid cloud ciphertext nonce length",
+        )
+        .to_string()
+    })?;
+    let mut buf = Zeroizing::new(B64.decode(ciphertext_b64.trim()).map_err(|_| {
+        i18n::tr("云端密文格式不对", "Invalid cloud ciphertext format").to_string()
+    })?);
+    let unbound = UnboundKey::new(&AES_256_GCM, &*derived.key).map_err(|_| {
+        i18n::tr("初始化解密器失败", "Failed to initialize decryptor").to_string()
+    })?;
     let key = LessSafeKey::new(unbound);
     let aad = build_aad(email, &derived.salt_b64, &derived.kdf, includes_secrets);
     let opened = key
@@ -262,11 +296,22 @@ pub fn decrypt_payload(
             Aad::from(aad.as_slice()),
             &mut *buf,
         )
-        .map_err(|_| "主口令不对，无法解密云端数据，请核对大小写后再试".to_string())?;
-    let payload: SyncPayload = serde_json::from_slice(opened)
-        .map_err(|err| format!("云端解密后的数据格式不兼容：{err}"))?;
+        .map_err(|_| {
+            i18n::tr(
+                "主口令不对，无法解密云端数据，请核对大小写后再试",
+                "Incorrect passphrase. Unable to decrypt cloud data — check letter case and try again",
+            )
+            .to_string()
+        })?;
+    let payload: SyncPayload = serde_json::from_slice(opened).map_err(|err| match i18n::live() {
+        Lang::ZhCn => format!("云端解密后的数据格式不兼容：{err}"),
+        Lang::En => format!("Incompatible decrypted cloud data format: {err}"),
+    })?;
     if payload.schema != PAYLOAD_SCHEMA {
-        return Err(format!("不支持的云端数据版本（schema {}）", payload.schema));
+        return Err(match i18n::live() {
+            Lang::ZhCn => format!("不支持的云端数据版本（schema {}）", payload.schema),
+            Lang::En => format!("Unsupported cloud data version (schema {})", payload.schema),
+        });
     }
     Ok(payload)
 }
@@ -745,19 +790,33 @@ static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 覆盖本机配置前，自动把现有 hosts.json / shortcuts.json / settings.json 备份到 `<data_dir>/sync-backups/`（最多保留最近 5 份）。
 pub fn backup_local_before_overwrite(dir: &Path) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|err| format!("创建数据目录失败：{err}"))?;
+    fs::create_dir_all(dir).map_err(|err| match i18n::live() {
+        Lang::ZhCn => format!("创建数据目录失败：{err}"),
+        Lang::En => format!("Failed to create data directory: {err}"),
+    })?;
     let backups_root = dir.join("sync-backups");
     match fs::symlink_metadata(&backups_root) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err("本地备份路径不是合法目录，已中止写入".into());
+                return Err(i18n::tr(
+                    "本地备份路径不是合法目录，已中止写入",
+                    "Local backup path is not a valid directory; write aborted",
+                )
+                .into());
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(&backups_root)
-                .map_err(|e| format!("创建同步前本地备份根目录失败：{e}"))?;
+            fs::create_dir(&backups_root).map_err(|e| match i18n::live() {
+                Lang::ZhCn => format!("创建同步前本地备份根目录失败：{e}"),
+                Lang::En => format!("Failed to create local backup root directory: {e}"),
+            })?;
         }
-        Err(err) => return Err(format!("检查本地备份目录失败：{err}")),
+        Err(err) => {
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("检查本地备份目录失败：{err}"),
+                Lang::En => format!("Failed to inspect local backup directory: {err}"),
+            });
+        }
     }
     #[cfg(unix)]
     {
@@ -769,7 +828,10 @@ pub fn backup_local_before_overwrite(dir: &Path) -> Result<PathBuf, String> {
     let pid = std::process::id();
     let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dst = backups_root.join(format!("backup-{ts:016}-{pid:06}-{seq:06}"));
-    fs::create_dir(&dst).map_err(|err| format!("创建同步前本地备份目录失败：{err}"))?;
+    fs::create_dir(&dst).map_err(|err| match i18n::live() {
+        Lang::ZhCn => format!("创建同步前本地备份目录失败：{err}"),
+        Lang::En => format!("Failed to create pre-sync local backup directory: {err}"),
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -784,7 +846,10 @@ pub fn backup_local_before_overwrite(dir: &Path) -> Result<PathBuf, String> {
         if !meta.file_type().is_file() {
             continue;
         }
-        let data = fs::read(&src).map_err(|err| format!("读取 {name} 失败：{err}"))?;
+        let data = fs::read(&src).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("读取 {name} 失败：{err}"),
+            Lang::En => format!("Failed to read {name}: {err}"),
+        })?;
         let target = dst.join(name);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -793,11 +858,14 @@ pub fn backup_local_before_overwrite(dir: &Path) -> Result<PathBuf, String> {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(&target)
-            .map_err(|err| format!("创建备份文件 {name} 失败：{err}"))?;
-        f.write_all(&data)
-            .map_err(|err| format!("写入备份文件 {name} 失败：{err}"))?;
+        let mut f = opts.open(&target).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("创建备份文件 {name} 失败：{err}"),
+            Lang::En => format!("Failed to create backup file {name}: {err}"),
+        })?;
+        f.write_all(&data).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("写入备份文件 {name} 失败：{err}"),
+            Lang::En => format!("Failed to write backup file {name}: {err}"),
+        })?;
     }
 
     // 清理旧备份，只删本程序生成的 `backup-*` 目录且只留最近 5 份。

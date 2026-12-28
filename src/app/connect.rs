@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     copy,
+    i18n::{self, Lang},
     proxy::ProxyTarget,
     secret::Slot,
     ssh::Login,
@@ -43,11 +44,18 @@ pub(super) fn resolve_proxy_target(proxy: Option<Proxy>) -> Result<Option<ProxyT
                 Ok(Some(pw)) => pw,
                 Ok(None) => {
                     return Err(Failure::Proxy(
-                        "钥匙串里找不到这条代理的密码，请编辑代理重新填写。".into(),
+                        i18n::tr(
+                            "钥匙串里找不到这条代理的密码，请编辑代理重新填写。",
+                            "Proxy password not found in OS keychain. Edit the proxy to re-enter it.",
+                        )
+                        .into(),
                     ));
                 }
                 Err(err) => {
-                    return Err(Failure::Proxy(format!("没能从系统钥匙串读出代理密码：{err}")));
+                    return Err(Failure::Proxy(match i18n::live() {
+                        Lang::ZhCn => format!("没能从系统钥匙串读出代理密码：{err}"),
+                        Lang::En => format!("Failed to read proxy password from OS keychain: {err}"),
+                    }));
                 }
             }
         } else {
@@ -85,24 +93,41 @@ fn from_home(path: &str) -> PathBuf {
 
 /// 标题和说明。会话页和“测试连接”用同一套说法。
 pub(super) fn explain(why: &Failure) -> (&'static str, String) {
+    let c = copy::get();
     match why {
-        Failure::Auth => ("登录失败", copy::AUTH_FAILED.into()),
-        Failure::KeyRejected => ("登录失败", copy::KEY_REJECTED.into()),
-        Failure::Passphrase { wrong: false } => ("密钥有口令", copy::PASSPHRASE_NEEDED.into()),
-        Failure::Passphrase { wrong: true } => ("密钥口令不对", copy::PASSPHRASE_WRONG.into()),
-        Failure::KeyFile(why) => ("密钥文件打不开", format!("{}\n{why}", copy::KEY_FILE_UNREADABLE)),
-        Failure::NotAKey => ("密钥文件不能用", copy::NOT_A_KEY.into()),
-        Failure::KeyDeclined => ("已取消连接", "你没有确认这台服务器的指纹。".into()),
-        Failure::Connect(why) => ("连接失败", format!("{}\n{why}", copy::CONNECT_FAILED)),
-        Failure::ProxyAuth => ("代理认证失败", copy::PROXY_AUTH_FAILED.into()),
-        Failure::Proxy(why) => ("代理连接失败", why.clone()),
-        Failure::NoSftp => ("不支持 SFTP", copy::NO_SFTP.into()),
-        Failure::Local(why) => ("本地终端打不开", why.clone()),
-        Failure::Serial(why) => ("串口打不开", why.clone()),
-        Failure::Lost(why) => ("连接断开了", why.clone()),
+        Failure::Auth => (i18n::tr("登录失败", "Authentication Failed"), c.auth_failed.into()),
+        Failure::KeyRejected => (i18n::tr("登录失败", "Authentication Failed"), c.key_rejected.into()),
+        Failure::Passphrase { wrong: false } => {
+            (i18n::tr("密钥有口令", "Passphrase Required"), c.passphrase_needed.into())
+        }
+        Failure::Passphrase { wrong: true } => {
+            (i18n::tr("密钥口令不对", "Wrong Passphrase"), c.passphrase_wrong.into())
+        }
+        Failure::KeyFile(why) => (
+            i18n::tr("密钥文件打不开", "Cannot Open Key File"),
+            format!("{}\n{why}", c.key_file_unreadable),
+        ),
+        Failure::NotAKey => (i18n::tr("密钥文件不能用", "Invalid Private Key"), c.not_a_key.into()),
+        Failure::KeyDeclined => (
+            i18n::tr("已取消连接", "Connection Cancelled"),
+            i18n::tr("你没有确认这台服务器的指纹。", "You declined the server's host fingerprint.").into(),
+        ),
+        Failure::Connect(why) => (
+            i18n::tr("连接失败", "Connection Failed"),
+            format!("{}\n{why}", c.connect_failed),
+        ),
+        Failure::ProxyAuth => (i18n::tr("代理认证失败", "Proxy Auth Failed"), c.proxy_auth_failed.into()),
+        Failure::Proxy(why) => (i18n::tr("代理连接失败", "Proxy Error"), why.clone()),
+        Failure::NoSftp => (i18n::tr("不支持 SFTP", "SFTP Unavailable"), c.no_sftp.into()),
+        Failure::Local(why) => (i18n::tr("本地终端打不开", "Local Terminal Error"), why.clone()),
+        Failure::Serial(why) => (i18n::tr("串口打不开", "Serial Port Error"), why.clone()),
+        Failure::Lost(why) => (i18n::tr("连接断开了", "Connection Lost"), why.clone()),
         Failure::KeyChanged { saved, got } => (
-            copy::KEY_CHANGED_TITLE,
-            format!("{}\n\n上次记下的：{saved}\n这次收到的：{got}", copy::KEY_CHANGED_BODY),
+            c.key_changed_title,
+            match i18n::live() {
+                Lang::ZhCn => format!("{}\n\n上次记下的：{saved}\n这次收到的：{got}", c.key_changed_body),
+                Lang::En => format!("{}\n\nSaved fingerprint: {saved}\nReceived fingerprint: {got}", c.key_changed_body),
+            },
         ),
     }
 }
@@ -248,17 +273,32 @@ impl AppView {
                         let _ = this.hosts.touch(host.id, now.map_or(0, |now| now.as_secs()));
                     }
                     let msg = if keychain_miss {
-                        format!(
-                            "已通过 {} 打开「{}」（未读到已保存密码，请在远程桌面窗口中输入）",
-                            outcome.client_name, host.name
-                        )
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "已通过 {} 打开「{}」（未读到已保存密码，请在远程桌面窗口中输入）",
+                                outcome.client_name, host.name
+                            ),
+                            Lang::En => format!(
+                                "Opened \"{}\" via {} (saved password unavailable — please enter it in the RDP window)",
+                                host.name, outcome.client_name
+                            ),
+                        }
                     } else if outcome.dpapi_fallback {
-                        format!(
-                            "已通过 {} 打开「{}」（本机凭据加密未生效，请在远程桌面窗口中输入密码）",
-                            outcome.client_name, host.name
-                        )
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "已通过 {} 打开「{}」（本机凭据加密未生效，请在远程桌面窗口中输入密码）",
+                                outcome.client_name, host.name
+                            ),
+                            Lang::En => format!(
+                                "Opened \"{}\" via {} (local credential encryption unavailable — please enter your password in the RDP window)",
+                                host.name, outcome.client_name
+                            ),
+                        }
                     } else {
-                        format!("已通过 {} 打开「{}」", outcome.client_name, host.name)
+                        match i18n::live() {
+                            Lang::ZhCn => format!("已通过 {} 打开「{}」", outcome.client_name, host.name),
+                            Lang::En => format!("Opened \"{}\" via {}", host.name, outcome.client_name),
+                        }
                     };
                     let note = Notification::new().message(msg).with_type(NotificationType::Success);
                     window.push_notification(note, cx);
@@ -334,8 +374,8 @@ impl AppView {
 
     pub(super) fn ask_secret(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
         let hint = match host.auth {
-            Auth::Password => "登录密码",
-            Auth::Key(_) => "密钥口令",
+            Auth::Password => i18n::tr("登录密码", "Login password"),
+            Auth::Key(_) => i18n::tr("密钥口令", "Key passphrase"),
         };
         let secret = Self::input(hint, "", true, window, cx);
         secret.update(cx, |input, cx| input.focus(window, cx));
@@ -360,7 +400,7 @@ impl AppView {
         };
         let secret = ask.secret.read(cx).value().to_string();
         if secret.is_empty() {
-            ask.error = Some("还没填".into());
+            ask.error = Some(i18n::tr("还没填", "Required").into());
             cx.notify();
             return;
         }
@@ -372,7 +412,14 @@ impl AppView {
         self.dialog = None;
         if changed && self.broken.is_none() {
             if let Err(err) = self.hosts.put(host.clone()) {
-                self.warn(format!("没存下来：{err}"), window, cx);
+                self.warn(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("没存下来：{err}"),
+                        Lang::En => format!("Failed to save: {err}"),
+                    },
+                    window,
+                    cx,
+                );
             } else if !host.remember {
                 self.forget(Slot::of(&host), window, cx);
             }
@@ -648,7 +695,7 @@ impl AppView {
 
     /// 存进系统钥匙串（登录成功后调用）。存不进去要说一声，不影响这次连接。
     pub(super) fn keep(&self, slot: Slot, secret: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.keep_with_notice(slot, secret, copy::KEYCHAIN_FAILED, window, cx);
+        self.keep_with_notice(slot, secret, copy::get().keychain_failed, window, cx);
     }
 
     /// 存进系统钥匙串（仅保存表单或 RDP 保存时调用）。
@@ -659,7 +706,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.keep_with_notice(slot, secret, copy::KEYCHAIN_SAVE_FAILED, window, cx);
+        self.keep_with_notice(slot, secret, copy::get().keychain_save_failed, window, cx);
     }
 
     fn keep_with_notice(
@@ -690,7 +737,14 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Err(err)) = deleting.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.warn(format!("旧密码没能从钥匙串里删掉：{err}"), window, cx)
+                    this.warn(
+                        match i18n::live() {
+                            Lang::ZhCn => format!("旧密码没能从钥匙串里删掉：{err}"),
+                            Lang::En => format!("Failed to remove old password from OS keychain: {err}"),
+                        },
+                        window,
+                        cx,
+                    )
                 });
             }
         })

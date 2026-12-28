@@ -1,6 +1,9 @@
 //! 本机保存的东西：主机、分组和服务器指纹。密码不在这里，在系统钥匙串里（见 secret.rs）。
 
-use crate::theme::ThemeId;
+use crate::{
+    i18n::{self, Lang, LanguagePref},
+    theme::ThemeId,
+};
 use anyhow::{Context as _, Result};
 use russh::keys::{HashAlg, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -44,7 +47,7 @@ impl Protocol {
             Self::Ssh => "SSH",
             Self::Sftp => "SFTP",
             Self::Telnet => "Telnet",
-            Self::Serial => "串口",
+            Self::Serial => i18n::tr("串口", "Serial"),
             Self::Rdp => "RDP",
         }
     }
@@ -72,9 +75,9 @@ pub enum RdpDisplay {
 }
 
 impl RdpDisplay {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::FullScreen => "全屏",
+            Self::FullScreen => i18n::tr("全屏", "Full Screen"),
             Self::Fit1920x1080 => "1920 × 1080",
             Self::Fit1600x900 => "1600 × 900",
             Self::Fit1440x900 => "1440 × 900",
@@ -82,9 +85,9 @@ impl RdpDisplay {
         }
     }
 
-    pub const fn summary(self) -> &'static str {
+    pub fn summary(self) -> &'static str {
         match self {
-            Self::FullScreen => "全屏",
+            Self::FullScreen => i18n::tr("全屏", "Full Screen"),
             Self::Fit1920x1080 => "1920×1080",
             Self::Fit1600x900 => "1600×900",
             Self::Fit1440x900 => "1440×900",
@@ -141,11 +144,11 @@ impl SerialParity {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::None => "无校验（None）",
-            Self::Odd => "奇校验（Odd）",
-            Self::Even => "偶校验（Even）",
+            Self::None => i18n::tr("无校验（None）", "None"),
+            Self::Odd => i18n::tr("奇校验（Odd）", "Odd"),
+            Self::Even => i18n::tr("偶校验（Even）", "Even"),
         }
     }
 }
@@ -161,11 +164,11 @@ pub enum SerialFlow {
 }
 
 impl SerialFlow {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::None => "无流控",
-            Self::RtsCts => "硬件流控（RTS/CTS）",
-            Self::XonXoff => "软件流控（XON/XOFF）",
+            Self::None => i18n::tr("无流控", "None"),
+            Self::RtsCts => i18n::tr("硬件流控（RTS/CTS）", "Hardware (RTS/CTS)"),
+            Self::XonXoff => i18n::tr("软件流控（XON/XOFF）", "Software (XON/XOFF)"),
         }
     }
 }
@@ -274,11 +277,11 @@ pub enum ForwardKind {
 }
 
 impl ForwardKind {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Local => "本地 -L",
-            Self::Remote => "远程 -R",
-            Self::Dynamic => "动态 -D",
+            Self::Local => i18n::tr("本地 -L", "Local -L"),
+            Self::Remote => i18n::tr("远程 -R", "Remote -R"),
+            Self::Dynamic => i18n::tr("动态 -D", "Dynamic -D"),
         }
     }
 }
@@ -570,8 +573,10 @@ impl HostStore {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join("hosts.json");
         let mut saved: Saved = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("主机列表读不懂：{}", path.display()))?,
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| match i18n::live() {
+                Lang::ZhCn => format!("主机列表读不懂：{}", path.display()),
+                Lang::En => format!("Cannot parse host list: {}", path.display()),
+            })?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Saved::default(),
             Err(err) => return Err(err.into()),
         };
@@ -694,7 +699,10 @@ impl HostStore {
         let Some(at) = self.saved.hosts.iter().position(|host| host.id == id) else {
             return Ok(None);
         };
-        let base = format!("{} 副本", self.saved.hosts[at].name);
+        let base = match i18n::live() {
+            Lang::ZhCn => format!("{} 副本", self.saved.hosts[at].name),
+            Lang::En => format!("{} Copy", self.saved.hosts[at].name),
+        };
         let name = std::iter::once(base.clone())
             .chain((2..).map(|n| format!("{base} {n}")))
             .find(|name| self.saved.hosts.iter().all(|host| host.name != *name));
@@ -887,7 +895,13 @@ impl ShortcutStore {
                     saved.next_id = saved.list.len() as u64;
                     (saved, None)
                 }
-                Err(err) => (Shortcuts::default(), Some(format!("快捷命令的文件读不懂：{err}"))),
+                Err(err) => (
+                    Shortcuts::default(),
+                    Some(match i18n::live() {
+                        Lang::ZhCn => format!("快捷命令的文件读不懂：{err}"),
+                        Lang::En => format!("Cannot parse shortcuts file: {err}"),
+                    }),
+                ),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Shortcuts::default(), None),
             Err(err) => (Shortcuts::default(), Some(err.to_string())),
@@ -1069,7 +1083,7 @@ impl AiConfig {
 
     pub fn display_model(&self) -> String {
         let model = self.model.trim();
-        let provider = self.provider.trim();
+        let provider = crate::ai::localize_provider_name(&self.provider);
         if !provider.is_empty() && !model.is_empty() {
             format!("{provider} · {model}")
         } else if !model.is_empty() {
@@ -1077,23 +1091,23 @@ impl AiConfig {
         } else if !provider.is_empty() {
             provider.to_string()
         } else {
-            "自定义模型".to_string()
+            i18n::tr("自定义模型", "Custom Model").to_string()
         }
     }
 
     pub fn home_label(&self) -> String {
         match self.mode {
-            AiMode::Local => "本地指南".to_string(),
-            AiMode::Cloud => "云端 AI".to_string(),
+            AiMode::Local => i18n::tr("本地指南", "Local Guide").to_string(),
+            AiMode::Cloud => i18n::tr("云端 AI", "Cloud AI").to_string(),
             AiMode::Custom if self.is_custom_ready() => {
-                let provider = self.provider.trim();
+                let provider = crate::ai::localize_provider_name(&self.provider);
                 if !provider.is_empty() {
                     provider.to_string()
                 } else {
                     self.model.trim().to_string()
                 }
             }
-            AiMode::Custom => "本地指南".to_string(),
+            AiMode::Custom => i18n::tr("本地指南", "Local Guide").to_string(),
         }
     }
 
@@ -1136,6 +1150,9 @@ impl AiConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// 界面语言偏好（仅存本机，不参与云同步）。
+    #[serde(deserialize_with = "language_or_auto")]
+    pub language: LanguagePref,
     /// 终端字号，没调过就是空。
     pub font_size: Option<u8>,
     /// 是否跟随系统明暗自动换主题。
@@ -1157,6 +1174,15 @@ pub struct Settings {
     pub sync: SyncConfig,
 }
 
+fn language_or_auto<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<LanguagePref, D::Error> {
+    Ok(serde_json::Value::deserialize(d)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or(LanguagePref::Auto))
+}
+
 fn theme_or_cloud<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ThemeId, D::Error> {
     Ok(serde_json::Value::deserialize(d)
         .ok()
@@ -1174,6 +1200,7 @@ fn theme_or_deepsea<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: LanguagePref::Auto,
             font_size: None,
             follow_system: false,
             theme: ThemeId::Cloud,
@@ -1266,7 +1293,8 @@ impl KnownHosts {
             if host != label {
                 continue;
             }
-            let known = PublicKey::from_openssh(rest).context("记下的服务器指纹读不懂")?;
+            let known = PublicKey::from_openssh(rest)
+                .context(i18n::tr("记下的服务器指纹读不懂", "Cannot parse saved host fingerprint"))?;
             if known.key_data() == key.key_data() {
                 return Ok(KeyCheck::Known);
             }
@@ -1706,6 +1734,7 @@ mod tests {
         // 旧版文件只有 font_size，主题应回落到默认值。
         fs::write(dir.join("settings.json"), r#"{"font_size": 16}"#).unwrap();
         let old = Settings::open(&dir);
+        assert_eq!(old.language, LanguagePref::Auto);
         assert_eq!(old.font_size, Some(16));
         assert!(!old.follow_system);
         assert_eq!(old.theme, ThemeId::Cloud);
@@ -1714,8 +1743,9 @@ mod tests {
         assert_eq!(old.resolved_theme(false), ThemeId::Cloud);
         assert_eq!(old.resolved_theme(true), ThemeId::Cloud);
 
-        // 跟随系统并挑一套浅色、一套深色。
+        // 跟随系统并挑一套浅色、一套深色，同时指定界面语言。
         let custom = Settings {
+            language: LanguagePref::En,
             font_size: Some(15),
             follow_system: true,
             theme: ThemeId::Sand,
@@ -1735,17 +1765,19 @@ mod tests {
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);
         assert_eq!(loaded, custom);
+        assert_eq!(loaded.language, LanguagePref::En);
         assert_eq!(loaded.resolved_theme(false), ThemeId::Sand);
         assert_eq!(loaded.resolved_theme(true), ThemeId::Mint);
         assert!(!loaded.ai.include_context);
 
-        // 手改错乱的浅/深色槽、不认识的主题名、越界字号和残缺的 AI 配置都会被兜底纠正，不会连累其他字段。
+        // 手改错乱的浅/深色槽、不认识的主题名或语言名、越界字号和残缺的 AI 配置都会被兜底纠正，不会连累其他字段。
         fs::write(
             dir.join("settings.json"),
-            r#"{"font_size": 200, "follow_system": true, "theme": "typo", "light_theme": "mint", "dark_theme": "sand", "ai": {"mode": "custom", "base_url": "", "model": "", "has_api_key": true}}"#,
+            r#"{"language": "typo", "font_size": 200, "follow_system": true, "theme": "typo", "light_theme": "mint", "dark_theme": "sand", "ai": {"mode": "custom", "base_url": "", "model": "", "has_api_key": true}}"#,
         )
         .unwrap();
         let fixed = Settings::open(&dir);
+        assert_eq!(fixed.language, LanguagePref::Auto);
         assert_eq!(fixed.font_size, Some(28));
         assert_eq!(fixed.theme, ThemeId::Cloud);
         assert_eq!(fixed.light_theme, ThemeId::Cloud);

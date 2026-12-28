@@ -2,6 +2,7 @@
 
 use crate::{
     files::Trouble,
+    i18n::{self, Lang},
     proxy::{self, ProxyError, ProxyTarget},
     store::{Host, KeyCheck, KnownHosts, Protocol, Proxy, ProxyKind, fingerprint, normalize_addr},
     term::{Shared, TermSize},
@@ -30,6 +31,13 @@ use tokio::{
 
 /// 等服务器回应最多等几秒。用户核对指纹的时间不算在里面。
 const PATIENCE: u64 = if cfg!(test) { 2 } else { 15 };
+
+fn timeout_msg() -> String {
+    match i18n::live() {
+        Lang::ZhCn => format!("等了 {PATIENCE} 秒没有回应"),
+        Lang::En => format!("Timed out after {PATIENCE} seconds with no response"),
+    }
+}
 
 #[derive(Clone)]
 pub struct Target {
@@ -112,7 +120,7 @@ pub(crate) fn runtime() -> &'static Runtime {
             .thread_name("ssh")
             .enable_all()
             .build()
-            .expect("后台线程起不来")
+            .expect(i18n::tr("后台线程起不来", "Failed to start background runtime"))
     })
 }
 
@@ -215,7 +223,9 @@ pub struct Link {
 
 impl Link {
     fn handle(&self) -> &client::Handle<Client> {
-        self.handle.as_ref().expect("放手之前都在")
+        self.handle
+            .as_ref()
+            .expect(i18n::tr("放手之前都在", "SSH handle is present until dropped"))
     }
 
     /// 检查这条连接的真实端点（地址、端口、用户、代理）是否与当前主机配置一致，防复用旧连接连错机器。
@@ -424,7 +434,9 @@ impl Drop for Client {
         // russh 在底层 socket shutdown 报 ENOTCONN 时可能跳过 disconnected() 直接丢弃 Client，
         // 这里兜底发出断线信号，确保 Link::is_closed() 和所有共享转发都能立刻感知。
         if self.closed_tx.borrow().is_none() {
-            let _ = self.closed_tx.send(Some(Some("连接意外断开".into())));
+            let _ = self.closed_tx.send(Some(Some(
+                i18n::tr("连接意外断开", "Connection dropped unexpectedly").into(),
+            )));
         }
     }
 }
@@ -515,7 +527,13 @@ impl client::Handler for Client {
         presented: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
-            return Ok(self.refuse(Failure::Connect("这台服务器用的是证书，这一版还不支持".into())));
+            return Ok(self.refuse(Failure::Connect(
+                i18n::tr(
+                    "这台服务器用的是证书，这一版还不支持",
+                    "This server uses an SSH certificate, which is not supported yet",
+                )
+                .into(),
+            )));
         };
         let Target { addr, port, .. } = &self.target;
         match self.known.check(addr, *port, key) {
@@ -540,7 +558,10 @@ impl client::Handler for Client {
                 }
                 match self.known.remember(addr, *port, key) {
                     Ok(()) => Ok(true),
-                    Err(err) => Ok(self.refuse(Failure::Connect(format!("指纹没存下来：{err}")))),
+                    Err(err) => Ok(self.refuse(Failure::Connect(match i18n::live() {
+                        Lang::ZhCn => format!("指纹没存下来：{err}"),
+                        Lang::En => format!("Failed to save host fingerprint: {err}"),
+                    }))),
                 }
             }
             Err(err) => Ok(self.refuse(Failure::Connect(err.to_string()))),
@@ -581,7 +602,9 @@ pub fn connect_tunnel(
                 Some(why) => Err(Failure::Lost(why)),
                 None => Ok(()),
             },
-            Err(_) => Err(Failure::Lost("连接意外断开".into())),
+            Err(_) => Err(Failure::Lost(
+                i18n::tr("连接意外断开", "Connection dropped unexpectedly").into(),
+            )),
         }
     });
 }
@@ -601,8 +624,12 @@ pub fn connect_sftp(
         match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
             Ok(Ok(())) => {}
             Ok(Err(Trouble::NoSftp)) => return Err(Failure::NoSftp),
-            Ok(Err(_)) => return Err(Failure::Connect("服务器断开了连接".into())),
-            Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+            Ok(Err(_)) => {
+                return Err(Failure::Connect(
+                    i18n::tr("服务器断开了连接", "Server closed the connection").into(),
+                ));
+            }
+            Err(_) => return Err(Failure::Connect(timeout_msg())),
         }
         let mut closed = link.subscribe_closed();
         let _ = events.unbounded_send(Event::Connected(link.clone()));
@@ -643,8 +670,12 @@ pub fn test(
             match tokio::time::timeout(Duration::from_secs(PATIENCE), link.probe_sftp()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(Trouble::NoSftp)) => return Err(Failure::NoSftp),
-                Ok(Err(_)) => return Err(Failure::Connect("SFTP 通道打不开".into())),
-                Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+                Ok(Err(_)) => {
+                    return Err(Failure::Connect(
+                        i18n::tr("SFTP 通道打不开", "Failed to open SFTP channel").into(),
+                    ));
+                }
+                Err(_) => return Err(Failure::Connect(timeout_msg())),
             }
         }
         let _ = events.unbounded_send(Event::Connected(link));
@@ -783,9 +814,12 @@ async fn open(
         session = greet => session?,
         _ = silence => {
             if via_proxy_pending.load(Ordering::Relaxed) {
-                return Err(Failure::Proxy(format!("连接代理等了 {PATIENCE} 秒没有回应")));
+                return Err(Failure::Proxy(match i18n::live() {
+                    Lang::ZhCn => format!("连接代理等了 {PATIENCE} 秒没有回应"),
+                    Lang::En => format!("Proxy connection timed out after {PATIENCE} seconds"),
+                }));
             }
-            return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应")));
+            return Err(Failure::Connect(timeout_msg()));
         }
     };
 
@@ -882,7 +916,7 @@ async fn shell(
     if finished {
         Ok(())
     } else {
-        Err(Failure::Lost("连接断开了".into()))
+        Err(Failure::Lost(i18n::tr("连接断开了", "Connection lost").into()))
     }
 }
 

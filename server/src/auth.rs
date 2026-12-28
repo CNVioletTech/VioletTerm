@@ -4,6 +4,7 @@
 //! - 会话令牌为 32 字节 CSPRNG 随机值，数据库里只存 SHA-256 哈希；
 //! - 限流器严格设硬上限并按周期清理，防止伪造键把内存或 CPU 打爆。
 
+use crate::ServerLang;
 use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString},
@@ -35,16 +36,19 @@ pub fn init_dummy_hash() {
     });
 }
 
-pub fn normalize_email(raw: &str) -> Result<String, &'static str> {
+pub fn normalize_email(raw: &str, lang: ServerLang) -> Result<String, &'static str> {
     let email = raw.trim().to_ascii_lowercase();
     if email.len() < 5 || email.len() > 160 {
-        return Err("邮箱格式不对");
+        return Err(lang.tr("邮箱格式不对", "Invalid email address"));
     }
     if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("邮箱不能包含空格或控制字符");
+        return Err(lang.tr(
+            "邮箱不能包含空格或控制字符",
+            "Email cannot contain spaces or control characters",
+        ));
     }
     let Some((local, domain)) = email.split_once('@') else {
-        return Err("邮箱格式不对");
+        return Err(lang.tr("邮箱格式不对", "Invalid email address"));
     };
     if local.is_empty()
         || domain.is_empty()
@@ -54,18 +58,24 @@ pub fn normalize_email(raw: &str) -> Result<String, &'static str> {
         || domain.ends_with('.')
         || domain.contains("..")
     {
-        return Err("邮箱格式不对");
+        return Err(lang.tr("邮箱格式不对", "Invalid email address"));
     }
     Ok(email)
 }
 
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
+pub fn validate_password(password: &str, lang: ServerLang) -> Result<(), &'static str> {
     let chars = password.chars().count();
     if chars < 8 {
-        return Err("登录密码至少需要 8 位");
+        return Err(lang.tr(
+            "登录密码至少需要 8 位",
+            "Password must be at least 8 characters",
+        ));
     }
     if password.len() > 128 {
-        return Err("登录密码不能超过 128 字节");
+        return Err(lang.tr(
+            "登录密码不能超过 128 字节",
+            "Password cannot exceed 128 bytes",
+        ));
     }
     Ok(())
 }
@@ -74,10 +84,10 @@ pub fn hash_password(password: &str) -> anyhow::Result<String> {
     let mut salt_bytes = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut salt_bytes);
     let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|err| anyhow::anyhow!("生成密码盐失败：{err}"))?;
+        .map_err(|err| anyhow::anyhow!("failed to encode password salt: {err}"))?;
     let hash = argon2_instance()
         .hash_password(password.as_bytes(), &salt)
-        .map_err(|err| anyhow::anyhow!("计算密码哈希失败：{err}"))?
+        .map_err(|err| anyhow::anyhow!("failed to hash password: {err}"))?
         .to_string();
     Ok(hash)
 }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     copy,
+    i18n::{self, Lang},
     monitor::{self, Disk, EVERY, News, Reading, Trouble},
     ssh::Link,
     theme::{self, Palette},
@@ -172,16 +173,22 @@ impl Monitor {
     }
 
     fn cpu(&self, p: &'static Palette, now: &Reading) -> Div {
-        let about = format!("{} 核 · 负载 {}", now.cores, now.load.join(" / "));
+        let about = match i18n::live() {
+            Lang::ZhCn => format!("{} 核 · 负载 {}", now.cores, now.load.join(" / ")),
+            Lang::En => format!("{} cores · Load {}", now.cores, now.load.join(" / ")),
+        };
         let line = Line { color: p.chart_cpu, filled: true, pieces: self.line(|dot| dot.cpu) };
         block(p, "cpu", "CPU", about, big(p, now.cpu)).child(chart(p, PERCENT.map(Into::into), vec![line]))
     }
 
     fn memory(&self, p: &'static Palette, now: &Reading) -> Div {
-        let about = format!("已用 {}，共 {}", size(now.memory.used), size(now.memory.total));
+        let about = match i18n::live() {
+            Lang::ZhCn => format!("已用 {}，共 {}", size(now.memory.used), size(now.memory.total)),
+            Lang::En => format!("{} / {}", size(now.memory.used), size(now.memory.total)),
+        };
         let pieces = self.line(|dot| Some(dot.memory));
         let line = Line { color: p.chart_mem, filled: true, pieces };
-        block(p, "memory-stick", "内存", about, big(p, Some(now.memory.part())))
+        block(p, "memory-stick", i18n::tr("内存", "Memory"), about, big(p, Some(now.memory.part())))
             .child(chart(p, PERCENT.map(Into::into), vec![line]))
     }
 
@@ -206,10 +213,13 @@ impl Monitor {
         let right = row()
             .flex_none()
             .gap(px(18.))
-            .child(value("收", 0, p.chart_rx))
-            .child(value("发", 1, p.chart_tx));
-        let name = now.net.as_ref().map_or("没找到网卡".into(), |net| net.name.clone());
-        block(p, "network", "网络", name, right).child(chart(
+            .child(value(i18n::tr("收", "Rx"), 0, p.chart_rx))
+            .child(value(i18n::tr("发", "Tx"), 1, p.chart_tx));
+        let name = now
+            .net
+            .as_ref()
+            .map_or_else(|| i18n::tr("没找到网卡", "No NIC found").into(), |net| net.name.clone());
+        block(p, "network", i18n::tr("网络", "Network"), name, right).child(chart(
             p,
             [format!("{}/s", round(top)).into(), format!("{}/s", round(top / 2)).into(), "0".into()],
             vec![line(0, p.chart_rx, true), line(1, p.chart_tx, false)],
@@ -217,8 +227,14 @@ impl Monitor {
     }
 
     fn disks(&self, p: &'static Palette, now: &Reading) -> Div {
-        let about = format!("{} 个挂载点", now.disks.len());
-        block(p, "hard-drive", "磁盘", about, div()).child(
+        let about = match i18n::live() {
+            Lang::ZhCn => format!("{} 个挂载点", now.disks.len()),
+            Lang::En => {
+                let n = now.disks.len();
+                if n == 1 { "1 mount".into() } else { format!("{n} mounts") }
+            }
+        };
+        block(p, "hard-drive", i18n::tr("磁盘", "Disks"), about, div()).child(
             col()
                 .id("disks")
                 .flex_1()
@@ -234,20 +250,24 @@ impl Monitor {
 impl Render for Monitor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let c = copy::get();
         let page = col().size_full().bg(rgb(p.page));
         let Some(now) = &self.now else {
             let page = page.items_center().justify_center();
             if self.link.is_none() {
-                return page.child(text(copy::MONITOR_NEEDS_HOST, 13., p.text_2));
+                return page.child(text(c.monitor_needs_host, 13., p.text_2));
             }
             return page.child(
                 row()
                     .gap(px(8.))
                     .child(Spinner::new().small())
-                    .child(text("正在读取", 13., p.text_2)),
+                    .child(text(i18n::tr("正在读取", "Loading…"), 13., p.text_2)),
             );
         };
-        let about = format!("{} · 已运行 {}", self.system, lasted(now.uptime));
+        let about = match i18n::live() {
+            Lang::ZhCn => format!("{} · 已运行 {}", self.system, lasted(now.uptime)),
+            Lang::En => format!("{} · Up {}", self.system, lasted(now.uptime)),
+        };
         let pair = || row().flex_1().min_h_0().items_stretch().gap(px(12.));
         page.px(px(12.))
             .pb(px(12.))
@@ -257,12 +277,16 @@ impl Render for Monitor {
                     .h(px(42.))
                     .px(px(4.))
                     .gap(px(10.))
-                    .child(text("最近 5 分钟", 13.5, p.text).flex_none().font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        text(i18n::tr("最近 5 分钟", "Last 5 minutes"), 13.5, p.text)
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .child(text(about, 12., p.text_3).flex_1().min_w_0().truncate())
                     .child(if self.stale {
-                        text(copy::MONITOR_STALE, 12., p.warn_text).flex_none()
+                        text(c.monitor_stale, 12., p.warn_text).flex_none()
                     } else {
-                        text(copy::MONITOR_NOTE, 12., p.text_3).flex_none()
+                        text(c.monitor_note, 12., p.text_3).flex_none()
                     }),
             )
             .child(
@@ -314,7 +338,7 @@ fn disk(p: &Palette, disk: &Disk) -> Div {
                 .child(text(disk.source.clone(), 11.5, p.text_3).flex_1().min_w_0().truncate())
                 .when(full, |this| {
                     this.child(icon("triangle-alert", 14., p.warn_text))
-                        .child(text("快满了", 12., p.warn_text).flex_none())
+                        .child(text(i18n::tr("快满了", "Low space"), 12., p.warn_text).flex_none())
                 })
                 .child(text(amount(usage.used, usage.total), 12., p.text_3).flex_none())
                 .child(
@@ -340,10 +364,17 @@ fn disk(p: &Palette, disk: &Disk) -> Div {
 fn lasted(seconds: f64) -> String {
     let minutes = seconds as u64 / 60;
     let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
-    match (days, hours) {
-        (0, 0) => format!("{minutes} 分钟"),
-        (0, _) => format!("{hours} 小时 {minutes} 分钟"),
-        _ => format!("{days} 天 {hours} 小时"),
+    match i18n::live() {
+        Lang::ZhCn => match (days, hours) {
+            (0, 0) => format!("{minutes} 分钟"),
+            (0, _) => format!("{hours} 小时 {minutes} 分钟"),
+            _ => format!("{days} 天 {hours} 小时"),
+        },
+        Lang::En => match (days, hours) {
+            (0, 0) => format!("{minutes}m"),
+            (0, _) => format!("{hours}h {minutes}m"),
+            _ => format!("{days}d {hours}h"),
+        },
     }
 }
 
@@ -383,7 +414,15 @@ fn chart(p: &'static Palette, marks: [SharedString; 3], lines: Vec<Line>) -> Div
             window.text_system().shape_line(content, px(11.), &[run], None)
         };
         let marks = marks.map(&mut label);
-        let times = ["5 分钟前", "4", "3", "2", "1", "现在"].map(|time| label(time.into()));
+        let times = [
+            i18n::tr("5 分钟前", "5m ago"),
+            "4",
+            "3",
+            "2",
+            "1",
+            i18n::tr("现在", "Now"),
+        ]
+        .map(|time| label(time.into()));
 
         let widest = marks.iter().map(|mark| mark.width).fold(px(38.), Pixels::max);
         let (left, right) = (bounds.left() + widest + px(8.), bounds.right() - px(6.));

@@ -3,6 +3,7 @@
 //! 对界面暴露与 SSH 相同的 Command / Event / Shared 终端通道。
 
 use crate::{
+    i18n::{self, Lang},
     proxy::{self, ProxyError, ProxyTarget},
     ssh::{Command, Event, Failure, runtime},
     store::normalize_addr,
@@ -372,9 +373,10 @@ async fn dial_tcp(target: &TelnetTarget) -> Result<TcpStream, Failure> {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => return Err(map_proxy_error(err)),
             Err(_) => {
-                return Err(Failure::Proxy(format!(
-                    "通过代理连接超时（等了 {PATIENCE} 秒没有回应）"
-                )));
+                return Err(Failure::Proxy(match i18n::live() {
+                    Lang::ZhCn => format!("通过代理连接超时（等了 {PATIENCE} 秒没有回应）"),
+                    Lang::En => format!("Connection via proxy timed out after {PATIENCE} seconds"),
+                }));
             }
         }
     } else {
@@ -382,7 +384,12 @@ async fn dial_tcp(target: &TelnetTarget) -> Result<TcpStream, Failure> {
         {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => return Err(Failure::Connect(err.to_string())),
-            Err(_) => return Err(Failure::Connect(format!("等了 {PATIENCE} 秒没有回应"))),
+            Err(_) => {
+                return Err(Failure::Connect(match i18n::live() {
+                    Lang::ZhCn => format!("等了 {PATIENCE} 秒没有回应"),
+                    Lang::En => format!("Timed out after {PATIENCE} seconds with no response"),
+                }));
+            }
         }
     };
     let _ = stream.set_nodelay(true);
@@ -408,7 +415,10 @@ async fn write_bounded(
         res = tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(data)) => match res {
             Ok(Ok(())) => WriteOutcome::Ok,
             Ok(Err(err)) => WriteOutcome::Err(err.to_string()),
-            Err(_) => WriteOutcome::Err("发送超时，连接可能已中断".into()),
+            Err(_) => WriteOutcome::Err(
+                i18n::tr("发送超时，连接可能已中断", "Send timed out; connection may have been lost")
+                    .into(),
+            ),
         },
         _ = wait_close(commands_rx) => WriteOutcome::Closed,
     }

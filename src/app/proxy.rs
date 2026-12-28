@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     copy,
+    i18n::{self, Lang},
     secret::Slot,
     store::{Proxy, ProxyKind, normalize_addr},
     theme,
@@ -63,13 +64,26 @@ pub(super) enum ProxyModal {
 impl AppView {
     /// 生成主机表单里“代理”下拉框的选项与对应的代理编号。
     pub(super) fn proxy_options(&self) -> (Vec<SharedString>, Vec<Option<u64>>) {
-        let mut labels: Vec<SharedString> = vec!["不使用代理".into()];
+        let mut labels: Vec<SharedString> = vec![i18n::tr("不使用代理", "No Proxy").into()];
         let mut ids: Vec<Option<u64>> = vec![None];
         for proxy in self.hosts.proxies() {
-            labels.push(
-                format!("{}（{} · {}:{}）", proxy.name, proxy.kind.label(), proxy.addr, proxy.port)
-                    .into(),
-            );
+            let label = match i18n::live() {
+                Lang::ZhCn => format!(
+                    "{}（{} · {}:{}）",
+                    proxy.name,
+                    proxy.kind.label(),
+                    proxy.addr,
+                    proxy.port
+                ),
+                Lang::En => format!(
+                    "{} ({} · {}:{})",
+                    proxy.name,
+                    proxy.kind.label(),
+                    proxy.addr,
+                    proxy.port
+                ),
+            };
+            labels.push(label.into());
             ids.push(Some(proxy.id));
         }
         (labels, ids)
@@ -105,12 +119,12 @@ impl AppView {
         let port = old.as_ref().map_or(1080, |p| p.port).to_string();
         let kind_index = old.as_ref().map_or(0, |p| usize::from(p.kind == ProxyKind::Http));
         let pwd_hint = if old.as_ref().is_some_and(|p| p.has_password) {
-            "留空保持原密码"
+            i18n::tr("留空保持原密码", "Leave blank to keep existing password")
         } else {
-            "代理密码（可选）"
+            i18n::tr("代理密码（可选）", "Proxy password (optional)")
         };
         let name = Self::input(
-            "比如：办公网络",
+            i18n::tr("比如：办公网络", "e.g. Office Network"),
             old.as_ref().map_or("", |p| p.name.as_str()),
             false,
             window,
@@ -126,7 +140,7 @@ impl AppView {
         let port = Self::input("1080", &port, false, window, cx);
         let kind = Self::choice(vec!["SOCKS5".into(), "HTTP".into()], kind_index, window, cx);
         let user = Self::input(
-            "用户名（可选）",
+            i18n::tr("用户名（可选）", "Username (optional)"),
             old.as_ref().map_or("", |p| p.user.as_str()),
             false,
             window,
@@ -219,20 +233,32 @@ impl AppView {
                     let name = read(&pf.name);
                     let old = pf.old.clone();
                     if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                        Err("代理地址没填对")
+                        Err(i18n::tr("代理地址没填对", "Enter a valid proxy address"))
                     } else if let Some(port) = port_str.parse::<u16>().ok().filter(|p| *p > 0) {
                         if user.is_empty() && !password.is_empty() {
-                            Err("填了代理密码，用户名也要填")
+                            Err(i18n::tr(
+                                "填了代理密码，用户名也要填",
+                                "Username is required when a proxy password is set",
+                            ))
                         } else if kind == ProxyKind::Http && user.contains(':') {
-                            Err("HTTP 代理的用户名里不能带冒号")
+                            Err(i18n::tr(
+                                "HTTP 代理的用户名里不能带冒号",
+                                "HTTP proxy username cannot contain ':'",
+                            ))
                         } else if kind == ProxyKind::Socks5
                             && (user.len() > 255 || password.len() > 255)
                         {
-                            Err("SOCKS5 代理用户名和密码最长 255 字节")
+                            Err(i18n::tr(
+                                "SOCKS5 代理用户名和密码最长 255 字节",
+                                "SOCKS5 username and password must be at most 255 bytes",
+                            ))
                         } else if user.chars().any(char::is_control)
                             || password.chars().any(char::is_control)
                         {
-                            Err("代理用户名或密码里有非法控制字符")
+                            Err(i18n::tr(
+                                "代理用户名或密码里有非法控制字符",
+                                "Proxy username or password contains invalid control characters",
+                            ))
                         } else {
                             let label = if name.is_empty() {
                                 format!("{addr}:{port}")
@@ -242,7 +268,10 @@ impl AppView {
                             Ok((old, label, kind, addr, port, user, password))
                         }
                     } else {
-                        Err("代理端口要填 1 到 65535 的数字")
+                        Err(i18n::tr(
+                            "代理端口要填 1 到 65535 的数字",
+                            "Proxy port must be a number between 1 and 65535",
+                        ))
                     }
                 }
                 _ => return,
@@ -256,7 +285,13 @@ impl AppView {
         };
 
         if let Some(why) = &self.broken {
-            return self.set_proxy_error(format!("现在不能保存：{why}"), cx);
+            return self.set_proxy_error(
+                match i18n::live() {
+                    Lang::ZhCn => format!("现在不能保存：{why}"),
+                    Lang::En => format!("Cannot save right now: {why}"),
+                },
+                cx,
+            );
         }
 
         let probe = Proxy {
@@ -279,7 +314,10 @@ impl AppView {
             && !same_slot
         {
             return self.set_proxy_error(
-                "修改了代理类型、地址、端口或用户名，请重新输入代理密码",
+                i18n::tr(
+                    "修改了代理类型、地址、端口或用户名，请重新输入代理密码",
+                    "Proxy type, address, port, or username changed — please re-enter the password",
+                ),
                 cx,
             );
         }
@@ -296,7 +334,15 @@ impl AppView {
                 let _ = this.update_in(cx, |this, window, cx| match res {
                     Ok(()) => this.finish_save_proxy(old, to_save, window, cx),
                     Err(err) => {
-                        this.set_proxy_error(format!("代理密码没存进系统钥匙串：{err}"), cx);
+                        this.set_proxy_error(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("代理密码没存进系统钥匙串：{err}"),
+                                Lang::En => {
+                                    format!("Failed to save proxy password to keychain: {err}")
+                                }
+                            },
+                            cx,
+                        );
                     }
                 });
             });
@@ -322,7 +368,15 @@ impl AppView {
     ) {
         let saved = match self.hosts.put_proxy(to_save) {
             Ok(saved) => saved,
-            Err(err) => return self.set_proxy_error(format!("没存下来：{err}"), cx),
+            Err(err) => {
+                return self.set_proxy_error(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("没存下来：{err}"),
+                        Lang::En => format!("Failed to save: {err}"),
+                    },
+                    cx,
+                );
+            }
         };
 
         // 如果旧代理有密码但改了地址/端口/类型/用户名，或清空了用户名，清掉旧钥匙串条目。
@@ -346,11 +400,25 @@ impl AppView {
             _ => return,
         };
         if let Some(why) = &self.broken {
-            self.warn(format!("现在不能删除：{why}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("现在不能删除：{why}"),
+                    Lang::En => format!("Cannot delete right now: {why}"),
+                },
+                window,
+                cx,
+            );
             return;
         }
         if let Err(err) = self.hosts.remove_proxy(proxy.id) {
-            self.warn(format!("代理没删掉：{err}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("代理没删掉：{err}"),
+                    Lang::En => format!("Failed to delete proxy: {err}"),
+                },
+                window,
+                cx,
+            );
             return;
         }
         let slot = Slot::of_proxy(&proxy);
@@ -366,7 +434,16 @@ impl AppView {
                 let res = deleting.await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Err(err) = res {
-                        this.warn(format!("旧代理密码没能从钥匙串里删掉：{err}"), window, cx);
+                        this.warn(
+                            match i18n::live() {
+                                Lang::ZhCn => format!("旧代理密码没能从钥匙串里删掉：{err}"),
+                                Lang::En => format!(
+                                    "Failed to remove old proxy password from keychain: {err}"
+                                ),
+                            },
+                            window,
+                            cx,
+                        );
                     }
                     this.edit_form(cx, |form| form.proxy_modal = None);
                     this.sync_form_proxies(None, window, cx);
@@ -400,7 +477,16 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             if let Err(err) = deleting.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.warn(format!("旧代理密码没能从钥匙串里删掉：{err}"), window, cx)
+                    this.warn(
+                        match i18n::live() {
+                            Lang::ZhCn => format!("旧代理密码没能从钥匙串里删掉：{err}"),
+                            Lang::En => {
+                                format!("Failed to remove old proxy password from keychain: {err}")
+                            }
+                        },
+                        window,
+                        cx,
+                    )
                 });
             }
         })
@@ -446,9 +532,20 @@ impl AppView {
         let p = theme::current(cx);
         let content = match modal {
             ProxyModal::Edit(pf) => {
-                let heading = if pf.old.is_some() { "编辑代理" } else { "添加代理" };
-                let save_btn = button("proxy-save", if pf.saving { "保存中…" } else { "保存代理" })
-                    .primary();
+                let heading = if pf.old.is_some() {
+                    i18n::tr("编辑代理", "Edit Proxy")
+                } else {
+                    i18n::tr("添加代理", "Add Proxy")
+                };
+                let save_btn = button(
+                    "proxy-save",
+                    if pf.saving {
+                        i18n::tr("保存中…", "Saving…")
+                    } else {
+                        i18n::tr("保存代理", "Save Proxy")
+                    },
+                )
+                .primary();
                 let save_btn = if pf.saving {
                     save_btn
                 } else {
@@ -473,28 +570,38 @@ impl AppView {
                                     })),
                             ),
                     )
-                    .child(text(copy::PROXY_NOTE, 12., p.text_3))
-                    .child(field(p, "代理名称", &pf.name, false).flex_none())
+                    .child(text(copy::get().proxy_note, 12., p.text_3))
+                    .child(field(p, i18n::tr("代理名称", "Proxy Name"), &pf.name, false).flex_none())
                     .child(
                         row()
                             .flex_none()
                             .gap(px(14.))
-                            .child(field(p, "代理地址", &pf.addr, false))
-                            .child(field(p, "端口", &pf.port, false).flex_none().w(px(110.))),
+                            .child(field(p, i18n::tr("代理地址", "Proxy Address"), &pf.addr, false))
+                            .child(
+                                field(p, i18n::tr("端口", "Port"), &pf.port, false)
+                                    .flex_none()
+                                    .w(px(110.)),
+                            ),
                     )
                     .child(
                         col()
                             .flex_none()
                             .gap(px(6.))
-                            .child(text("代理类型", 12.5, p.text))
+                            .child(text(i18n::tr("代理类型", "Proxy Type"), 12.5, p.text))
                             .child(
                                 div()
                                     .h(px(36.))
                                     .child(Select::new(&pf.kind).h(px(36.)).text_size(px(13.))),
                             ),
                     )
-                    .child(field(p, "用户名（可选）", &pf.user, false).flex_none())
-                    .child(field(p, "密码（可选）", &pf.password, true).flex_none())
+                    .child(
+                        field(p, i18n::tr("用户名（可选）", "Username (optional)"), &pf.user, false)
+                            .flex_none(),
+                    )
+                    .child(
+                        field(p, i18n::tr("密码（可选）", "Password (optional)"), &pf.password, true)
+                            .flex_none(),
+                    )
                     .children(problem(p, &pf.error))
                     .child(
                         row()
@@ -502,7 +609,7 @@ impl AppView {
                             .justify_end()
                             .gap(px(10.))
                             .child(
-                                button("proxy-cancel", "取消")
+                                button("proxy-cancel", i18n::tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_proxy_modal(window, cx)
                                     }))
@@ -513,16 +620,40 @@ impl AppView {
             }
             ProxyModal::Delete(confirm) => {
                 let note = if confirm.used_by > 0 {
-                    format!(
-                        "有 {} 台主机正在使用这条代理，删除后它们会自动改为「不使用代理」。",
-                        confirm.used_by
-                    )
+                    match i18n::live() {
+                        Lang::ZhCn => format!(
+                            "有 {} 台主机正在使用这条代理，删除后它们会自动改为「不使用代理」。",
+                            confirm.used_by
+                        ),
+                        Lang::En => {
+                            let hosts = i18n::count_hosts_word(confirm.used_by);
+                            if confirm.used_by == 1 {
+                                format!(
+                                    "{hosts} is using this proxy and will be switched to \"No Proxy\"."
+                                )
+                            } else {
+                                format!(
+                                    "{hosts} are using this proxy and will be switched to \"No Proxy\"."
+                                )
+                            }
+                        }
+                    }
                 } else {
-                    "只删除这条代理配置和它在钥匙串里的密码。".into()
+                    i18n::tr(
+                        "只删除这条代理配置和它在钥匙串里的密码。",
+                        "Deletes only this proxy entry and its saved keychain password.",
+                    )
+                    .into()
                 };
-                let del_btn =
-                    button("proxy-del-yes", if confirm.deleting { "删除中…" } else { "删除" })
-                        .danger();
+                let del_btn = button(
+                    "proxy-del-yes",
+                    if confirm.deleting {
+                        i18n::tr("删除中…", "Deleting…")
+                    } else {
+                        i18n::tr("删除", "Delete")
+                    },
+                )
+                .danger();
                 let del_btn = if confirm.deleting {
                     del_btn
                 } else {
@@ -541,9 +672,17 @@ impl AppView {
                             .gap(px(10.))
                             .child(icon("trash", 20., p.danger))
                             .child(
-                                title(p, format!("删除代理「{}」？", confirm.proxy.name))
-                                    .flex_1()
-                                    .min_w_0(),
+                                title(
+                                    p,
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("删除代理「{}」？", confirm.proxy.name),
+                                        Lang::En => {
+                                            format!("Delete proxy \"{}\"?", confirm.proxy.name)
+                                        }
+                                    },
+                                )
+                                .flex_1()
+                                .min_w_0(),
                             ),
                     )
                     .child(text(note, 13., p.text_2))
@@ -553,7 +692,7 @@ impl AppView {
                             .justify_end()
                             .gap(px(10.))
                             .child(
-                                button("proxy-del-no", "取消")
+                                button("proxy-del-no", i18n::tr("取消", "Cancel"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_proxy_modal(window, cx)
                                     }))

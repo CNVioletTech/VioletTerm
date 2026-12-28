@@ -7,6 +7,7 @@
 
 use crate::{
     copy,
+    i18n::{self, Lang},
     ssh::runtime,
     store::{Host, RdpConfig, RdpDisplay, data_dir, is_bad_rdp_user_char, is_valid_host_addr, normalize_addr},
 };
@@ -73,17 +74,29 @@ pub struct LaunchOutcome {
 pub fn validate_rdp_fields(addr: &str, port: u16, user: &str) -> Result<(String, String), String> {
     let addr = normalize_addr(addr);
     if addr.len() > 255 || !is_valid_host_addr(&addr) {
-        return Err("服务器地址没填对，请填写合法 IP 或域名".into());
+        return Err(i18n::tr(
+            "服务器地址没填对，请填写合法 IP 或域名",
+            "Invalid server address. Enter a valid IP address or domain name.",
+        )
+        .into());
     }
     if port == 0 {
-        return Err("端口要填 1 到 65535 的数字".into());
+        return Err(i18n::tr(
+            "端口要填 1 到 65535 的数字",
+            "Port must be a number between 1 and 65535",
+        )
+        .into());
     }
     let user = user.trim().to_string();
     if user.chars().any(is_bad_rdp_user_char) {
-        return Err("Windows 用户名不能包含换行、制表符或控制字符".into());
+        return Err(i18n::tr(
+            "Windows 用户名不能包含换行、制表符或控制字符",
+            "Windows username cannot contain line breaks, tabs, or control characters",
+        )
+        .into());
     }
     if user.len() > 256 {
-        return Err("Windows 用户名太长了".into());
+        return Err(i18n::tr("Windows 用户名太长了", "Windows username is too long").into());
     }
     Ok((addr, user))
 }
@@ -114,7 +127,11 @@ pub fn build_rdp_content(
             || hex.len() % 2 != 0
             || !hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Err("本机加密凭据格式异常".into());
+            return Err(i18n::tr(
+                "本机加密凭据格式异常",
+                "Invalid locally encrypted credential format",
+            )
+            .into());
         }
     }
     let full_addr = format_full_address(&addr, port);
@@ -175,14 +192,27 @@ async fn test_async(addr: String, port: u16) -> Result<(), String> {
     };
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&connect_target))
         .await
-        .map_err(|_| format!("连接 {connect_target} 超时，请检查网络、防火墙和端口 {port}"))?
-        .map_err(|err| format!("连不上 {connect_target}：{err}"))?;
+        .map_err(|_| match i18n::live() {
+            Lang::ZhCn => format!("连接 {connect_target} 超时，请检查网络、防火墙和端口 {port}"),
+            Lang::En => format!(
+                "Connection to {connect_target} timed out. Check your network, firewall, and port {port}."
+            ),
+        })?
+        .map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("连不上 {connect_target}：{err}"),
+            Lang::En => format!("Cannot connect to {connect_target}: {err}"),
+        })?;
     let _ = stream.set_nodelay(true);
 
     tokio::time::timeout(PROBE_READ_TIMEOUT, stream.write_all(&X224_CONNECTION_REQUEST))
         .await
-        .map_err(|_| "发送 RDP 握手请求超时".to_string())?
-        .map_err(|err| format!("发送 RDP 握手请求失败：{err}"))?;
+        .map_err(|_| {
+            i18n::tr("发送 RDP 握手请求超时", "Timed out sending RDP handshake request").to_string()
+        })?
+        .map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("发送 RDP 握手请求失败：{err}"),
+            Lang::En => format!("Failed to send RDP handshake request: {err}"),
+        })?;
 
     let mut reply = Vec::with_capacity(64);
     let mut chunk = [0u8; 64];
@@ -200,7 +230,11 @@ async fn test_async(addr: String, port: u16) -> Result<(), String> {
                 reply.extend_from_slice(&chunk[..take]);
                 if is_clearly_non_rdp(&reply) {
                     let _ = stream.shutdown().await;
-                    return Err("这个端口回应的不是远程桌面（RDP）服务，请检查端口号".into());
+                    return Err(i18n::tr(
+                        "这个端口回应的不是远程桌面（RDP）服务，请检查端口号",
+                        "This port did not respond as an RDP service. Check the port number.",
+                    )
+                    .into());
                 }
                 if reply.len() >= 4 && reply[0] == 0x03 && reply[1] == 0x00 {
                     let tpkt_len = u16::from_be_bytes([reply[2], reply[3]]) as usize;
@@ -221,29 +255,54 @@ async fn test_async(addr: String, port: u16) -> Result<(), String> {
                 peer_reset = true;
                 break;
             }
-            Ok(Err(err)) => return Err(format!("读取 RDP 握手回应失败：{err}")),
+            Ok(Err(err)) => {
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("读取 RDP 握手回应失败：{err}"),
+                    Lang::En => format!("Failed to read RDP handshake response: {err}"),
+                });
+            }
             Err(_) => break,
         }
     }
     let _ = stream.shutdown().await;
 
     if is_clearly_non_rdp(&reply) {
-        return Err("这个端口回应的不是远程桌面（RDP）服务，请检查端口号".into());
+        return Err(i18n::tr(
+            "这个端口回应的不是远程桌面（RDP）服务，请检查端口号",
+            "This port did not respond as an RDP service. Check the port number.",
+        )
+        .into());
     }
     if is_valid_x224_cc(&reply) {
         return Ok(());
     }
     if is_valid_x224_dr(&reply) {
-        return Err("目标 RDP 服务拒绝了本次握手（可能需要特定认证策略），请直接连接查看详情".into());
+        return Err(i18n::tr(
+            "目标 RDP 服务拒绝了本次握手（可能需要特定认证策略），请直接连接查看详情",
+            "The target RDP server refused the handshake (it may require a specific authentication policy). Connect directly to see details.",
+        )
+        .into());
     }
     if reply.is_empty() {
         if peer_reset {
-            Err("端口已连通，但连接被对端关闭，未收到 RDP 握手回应，请确认目标已开启远程桌面".into())
+            Err(i18n::tr(
+                "端口已连通，但连接被对端关闭，未收到 RDP 握手回应，请确认目标已开启远程桌面",
+                "Port is reachable, but the remote host closed the connection without an RDP handshake. Verify Remote Desktop is enabled.",
+            )
+            .into())
         } else {
-            Err("端口已连通，但未收到 RDP 握手回应，请确认目标已开启远程桌面".into())
+            Err(i18n::tr(
+                "端口已连通，但未收到 RDP 握手回应，请确认目标已开启远程桌面",
+                "Port is reachable, but no RDP handshake response was received. Verify Remote Desktop is enabled.",
+            )
+            .into())
         }
     } else {
-        Err("收到的握手数据不是标准 RDP 协议，请确认目标端口是否为远程桌面".into())
+        Err(i18n::tr(
+            "收到的握手数据不是标准 RDP 协议，请确认目标端口是否为远程桌面",
+            "Received non-RDP handshake data. Verify that the target port runs Remote Desktop.",
+        )
+        .into())
     }
 }
 
@@ -368,16 +427,30 @@ fn ensure_launch_dir() -> Result<PathBuf, String> {
     match fs::symlink_metadata(&dir) {
         Ok(meta) => {
             if !meta.file_type().is_dir() {
-                return Err("临时 RDP 目录不是普通文件夹，已拒绝写入".into());
+                return Err(i18n::tr(
+                    "临时 RDP 目录不是普通文件夹，已拒绝写入",
+                    "Temporary RDP path is not a regular directory; refusing to write",
+                )
+                .into());
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
                 if meta.uid() != unsafe { libc::geteuid() } {
-                    return Err("临时 RDP 目录不属于当前用户，已拒绝写入".into());
+                    return Err(i18n::tr(
+                        "临时 RDP 目录不属于当前用户，已拒绝写入",
+                        "Temporary RDP directory is not owned by the current user; refusing to write",
+                    )
+                    .into());
                 }
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                    .map_err(|err| format!("设置临时 RDP 目录权限失败：{err}"))?;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                    match i18n::live() {
+                        Lang::ZhCn => format!("设置临时 RDP 目录权限失败：{err}"),
+                        Lang::En => {
+                            format!("Failed to set temporary RDP directory permissions: {err}")
+                        }
+                    }
+                })?;
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -388,16 +461,33 @@ fn ensure_launch_dir() -> Result<PathBuf, String> {
                     .recursive(true)
                     .mode(0o700)
                     .create(&dir)
-                    .map_err(|err| format!("创建临时目录失败：{err}"))?;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                    .map_err(|err| format!("设置临时 RDP 目录权限失败：{err}"))?;
+                    .map_err(|err| match i18n::live() {
+                        Lang::ZhCn => format!("创建临时目录失败：{err}"),
+                        Lang::En => format!("Failed to create temporary directory: {err}"),
+                    })?;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                    match i18n::live() {
+                        Lang::ZhCn => format!("设置临时 RDP 目录权限失败：{err}"),
+                        Lang::En => {
+                            format!("Failed to set temporary RDP directory permissions: {err}")
+                        }
+                    }
+                })?;
             }
             #[cfg(not(unix))]
             {
-                fs::create_dir_all(&dir).map_err(|err| format!("创建临时目录失败：{err}"))?;
+                fs::create_dir_all(&dir).map_err(|err| match i18n::live() {
+                    Lang::ZhCn => format!("创建临时目录失败：{err}"),
+                    Lang::En => format!("Failed to create temporary directory: {err}"),
+                })?;
             }
         }
-        Err(err) => return Err(format!("检查临时目录失败：{err}")),
+        Err(err) => {
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("检查临时目录失败：{err}"),
+                Lang::En => format!("Failed to inspect temporary directory: {err}"),
+            });
+        }
     }
     Ok(dir)
 }
@@ -439,15 +529,27 @@ fn write_temp_rdp_file(content: &str) -> Result<PathBuf, String> {
                     .and_then(|_| file.sync_all())
                     .map_err(|err| {
                         let _ = fs::remove_file(&path);
-                        format!("写入临时 RDP 文件失败：{err}")
+                        match i18n::live() {
+                            Lang::ZhCn => format!("写入临时 RDP 文件失败：{err}"),
+                            Lang::En => format!("Failed to write temporary RDP file: {err}"),
+                        }
                     })?;
                 return Ok(path);
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("写入临时 RDP 文件失败：{err}")),
+            Err(err) => {
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("写入临时 RDP 文件失败：{err}"),
+                    Lang::En => format!("Failed to write temporary RDP file: {err}"),
+                });
+            }
         }
     }
-    Err("创建临时 RDP 文件重试次数耗尽".into())
+    Err(i18n::tr(
+        "创建临时 RDP 文件重试次数耗尽",
+        "Failed to create temporary RDP file after multiple retries",
+    )
+    .into())
 }
 
 fn track_and_schedule_delete(path: PathBuf) {
@@ -504,7 +606,7 @@ pub fn launch(host: &Host, password: Option<&str>) -> Result<LaunchOutcome, Stri
         let client_name = if cfg!(target_os = "macos") {
             "Microsoft Windows App"
         } else {
-            "远程桌面连接（mstsc.exe）"
+            i18n::tr("远程桌面连接（mstsc.exe）", "Remote Desktop Connection (mstsc.exe)")
         };
         let report = format!(
             "CLIENT={client_name}\nFILE={}\n---\n{content}",
@@ -512,10 +614,16 @@ pub fn launch(host: &Host, password: Option<&str>) -> Result<LaunchOutcome, Stri
         );
         // 原子写入报告文件，避免轮询读到半截内容。
         let tmp = record_path.with_extension("tmp");
-        fs::write(&tmp, report).map_err(|err| format!("写入验收记录失败：{err}"))?;
+        fs::write(&tmp, report).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("写入验收记录失败：{err}"),
+            Lang::En => format!("Failed to write selftest record: {err}"),
+        })?;
         fs::rename(&tmp, &record_path).map_err(|err| {
             let _ = fs::remove_file(&tmp);
-            format!("落盘验收记录失败：{err}")
+            match i18n::live() {
+                Lang::ZhCn => format!("落盘验收记录失败：{err}"),
+                Lang::En => format!("Failed to commit selftest record: {err}"),
+            }
         })?;
         return Ok(LaunchOutcome {
             client_name,
@@ -525,9 +633,9 @@ pub fn launch(host: &Host, password: Option<&str>) -> Result<LaunchOutcome, Stri
 
     let client = detect_client().ok_or_else(|| {
         if cfg!(target_os = "macos") {
-            copy::RDP_MAC_MISSING.to_string()
+            copy::get().rdp_mac_missing.to_string()
         } else {
-            copy::RDP_WIN_MISSING.to_string()
+            copy::get().rdp_win_missing.to_string()
         }
     })?;
 
@@ -688,20 +796,35 @@ mod platform {
 
     pub fn spawn_client(client: &ClientInfo, rdp_file: &Path) -> Result<(), String> {
         // 规范化为绝对路径（必然以 `/` 开头），防止被 `open` 当成 `-` 开关参数。
-        let abs_rdp = fs::canonicalize(rdp_file)
-            .map_err(|err| format!("定位临时 RDP 文件失败：{err}"))?;
+        let abs_rdp = fs::canonicalize(rdp_file).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("定位临时 RDP 文件失败：{err}"),
+            Lang::En => format!("Failed to locate temporary RDP file: {err}"),
+        })?;
         let out = Command::new("/usr/bin/open")
             .arg("-a")
             .arg(&client.path)
             .arg(&abs_rdp)
             .output()
-            .map_err(|err| format!("无法启动 {}：{err}", client.name))?;
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("无法启动 {}：{err}", client.name),
+                Lang::En => format!("Failed to launch {}: {err}", client.name),
+            })?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
-                format!("启动 {} 失败（退出码 {:?}）", client.name, out.status.code())
+                match i18n::live() {
+                    Lang::ZhCn => {
+                        format!("启动 {} 失败（退出码 {:?}）", client.name, out.status.code())
+                    }
+                    Lang::En => {
+                        format!("Failed to launch {} (exit code {:?})", client.name, out.status.code())
+                    }
+                }
             } else {
-                format!("启动 {} 失败：{stderr}", client.name)
+                match i18n::live() {
+                    Lang::ZhCn => format!("启动 {} 失败：{stderr}", client.name),
+                    Lang::En => format!("Failed to launch {}: {stderr}", client.name),
+                }
             });
         }
         Ok(())
@@ -724,15 +847,13 @@ mod platform {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let path = sys_root.join("System32").join("mstsc.exe");
+        let name = i18n::tr("远程桌面连接（mstsc.exe）", "Remote Desktop Connection (mstsc.exe)");
         if path.is_file() {
-            return Some(ClientInfo {
-                name: "远程桌面连接（mstsc.exe）",
-                path,
-            });
+            return Some(ClientInfo { name, path });
         }
         let fallback = PathBuf::from(r"C:\Windows\System32\mstsc.exe");
         fallback.is_file().then_some(ClientInfo {
-            name: "远程桌面连接（mstsc.exe）",
+            name,
             path: fallback,
         })
     }
@@ -743,8 +864,10 @@ mod platform {
 
     pub fn spawn_client(client: &ClientInfo, rdp_file: &Path) -> Result<(), String> {
         // 转为绝对路径并去掉 \\?\ 前缀（mstsc.exe 不认 verbatim 路径），避免 `/` 或 `-` 前缀被当参数。
-        let abs = fs::canonicalize(rdp_file)
-            .map_err(|err| format!("定位临时 RDP 文件失败：{err}"))?;
+        let abs = fs::canonicalize(rdp_file).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("定位临时 RDP 文件失败：{err}"),
+            Lang::En => format!("Failed to locate temporary RDP file: {err}"),
+        })?;
         let clean = abs
             .to_str()
             .and_then(|s| s.strip_prefix(r"\\?\"))
@@ -753,7 +876,10 @@ mod platform {
         Command::new(&client.path)
             .arg(&clean)
             .spawn()
-            .map_err(|err| format!("无法启动 {}：{err}", client.name))?;
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("无法启动 {}：{err}", client.name),
+                Lang::En => format!("Failed to launch {}: {err}", client.name),
+            })?;
         Ok(())
     }
 
@@ -776,7 +902,7 @@ mod platform {
         }
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(utf16_bytes.len())
-                .map_err(|_| "密码过长，无法加密".to_string())?,
+                .map_err(|_| i18n::tr("密码过长，无法加密", "Password is too long to encrypt").to_string())?,
             pbData: utf16_bytes.as_mut_ptr(),
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -803,7 +929,11 @@ mod platform {
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
 
         if ok == 0 || out_blob.pbData.is_null() || out_blob.cbData == 0 {
-            return Err("系统凭据加密（DPAPI）失败".into());
+            return Err(i18n::tr(
+                "系统凭据加密（DPAPI）失败",
+                "Windows credential encryption (DPAPI) failed",
+            )
+            .into());
         }
         let cipher = unsafe {
             std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize)
@@ -830,7 +960,11 @@ mod platform {
     }
 
     pub fn spawn_client(_client: &ClientInfo, _rdp_file: &Path) -> Result<(), String> {
-        Err("当前系统暂不支持唤起原生 RDP 客户端".into())
+        Err(i18n::tr(
+            "当前系统暂不支持唤起原生 RDP 客户端",
+            "Launching a native RDP client is not supported on this platform",
+        )
+        .into())
     }
 }
 

@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     copy,
+    i18n::{self, Lang},
     theme::{self, CHIP_BLUE, CHIP_FOLDER, CHIP_GREEN, CHIP_ORANGE, CHIP_PURPLE, ON_PRIMARY, Palette},
 };
 use gpui::{
@@ -15,7 +16,7 @@ use gpui_component::{input::Input, tooltip::Tooltip};
 pub fn soon(this: Stateful<Div>) -> Stateful<Div> {
     this.cursor_not_allowed()
         .opacity(0.6)
-        .tooltip(|window, cx| Tooltip::new(copy::COMING).build(window, cx))
+        .tooltip(|window, cx| Tooltip::new(copy::get().coming).build(window, cx))
 }
 
 fn title(p: &Palette, name: &str, label: impl Into<SharedString>, color: u32) -> Div {
@@ -121,7 +122,8 @@ impl AppView {
             Filter::Recent => self.hosts.recent(),
         };
         let matches = |h: &Host| {
-            let fields = [&h.name, &h.addr, &h.user, &h.group];
+            let group_shown = i18n::group_label(&h.group);
+            let fields = [h.name.as_str(), h.addr.as_str(), h.user.as_str(), h.group.as_str(), group_shown];
             query.is_empty() || fields.iter().any(|field| field.to_lowercase().contains(&query))
         };
         hosts.into_iter().filter(|h| matches(h)).cloned().collect()
@@ -130,6 +132,7 @@ impl AppView {
     /// 左栏里能点的一行：点一下就按它筛首页的列表。正在用的那行变蓝，左边多一道竖线。
     fn entry(
         &self,
+        id: SharedString,
         name: &str,
         label: String,
         count: usize,
@@ -140,7 +143,7 @@ impl AppView {
         let p = theme::current(cx);
         let active = self.filter == to;
         let tone = |other: u32| if active { p.primary } else { other };
-        clickable(p, line(format!("{name}-{label}").into()))
+        clickable(p, line(id))
             .when(active, |this| {
                 this.bg(rgb(p.active)).child(
                     div()
@@ -180,7 +183,15 @@ impl AppView {
                 more: self.group_more(&name, id.clone(), cx),
             };
             let to = Filter::Group(name.clone());
-            let line = self.entry("folder", name.clone(), count, to, extra, cx);
+            let line = self.entry(
+                format!("nav-group-{name}").into(),
+                "folder",
+                i18n::group_label(&name).to_string(),
+                count,
+                to,
+                extra,
+                cx,
+            );
             let owner = Owner::Group(name.clone());
             groups.push(
                 line.group(id)
@@ -224,7 +235,7 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(text(copy::APP_NAME, 16., p.text).font_weight(FontWeight::BOLD))
-                                    .child(text("开源 SSH 客户端", 11.5, p.text_3)),
+                                    .child(text(i18n::tr("开源 SSH 客户端", "Open-Source SSH"), 11.5, p.text_3).truncate()),
                             ),
                     )
                     .child(
@@ -260,8 +271,9 @@ impl AppView {
                     .when(mac, |this| this.child(badge(p, "⌘K", false))),
             )
             .child(self.entry(
+                "nav-all".into(),
                 "server",
-                "全部主机".into(),
+                i18n::tr("全部主机", "All Hosts").into(),
                 self.hosts.hosts().len(),
                 Filter::All,
                 Extra::default(),
@@ -272,7 +284,7 @@ impl AppView {
                     .mt(px(5.))
                     .cursor_pointer()
                     .child(icon(fold_icon(!self.groups_folded), 15., p.text_2))
-                    .child(text("我的分组", 13., p.text).flex_1().font_weight(FontWeight::MEDIUM))
+                    .child(text(i18n::tr("我的分组", "Groups"), 13., p.text).flex_1().font_weight(FontWeight::MEDIUM))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.groups_folded = !this.groups_folded;
                         cx.notify();
@@ -290,8 +302,9 @@ impl AppView {
             })
             .child(div().flex_none().mx(px(14.)).my(px(10.)).h(px(1.)).bg(rgb(p.line)))
             .child(self.entry(
+                "nav-recent".into(),
                 "clock",
-                "最近连接".into(),
+                i18n::tr("最近连接", "Recent").into(),
                 self.hosts.recent().len(),
                 Filter::Recent,
                 Extra::default(),
@@ -303,14 +316,14 @@ impl AppView {
                     .mx(px(17.))
                     .gap(px(10.))
                     .child(
-                        button("new", "新建连接")
+                        button("new", i18n::tr("新建连接", "New Connection"))
                             .icon("plus")
                             .height(32.)
                             .on_click(cx.listener(|this, _, window, cx| this.open_form(None, window, cx)))
                             .build(p),
                     )
                     .child(
-                        button("import", "导入配置")
+                        button("import", i18n::tr("导入配置", "Import Config"))
                             .icon("upload")
                             .height(32.)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -460,6 +473,7 @@ impl AppView {
 
     fn banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let c = copy::get();
         row()
             .relative()
             .flex_none()
@@ -486,17 +500,17 @@ impl AppView {
                             .child(text(copy::APP_NAME, 13., p.text_2)),
                     )
                     .child(
-                        text(copy::BANNER_TITLE, 26., p.banner_title)
+                        text(c.banner_title, 26., p.banner_title)
                             .mt(px(6.))
                             .font_weight(FontWeight::BOLD),
                     )
-                    .child(text(copy::BANNER_SUB, 13.5, p.text_2).mt(px(4.)))
+                    .child(text(c.banner_sub, 13.5, p.text_2).mt(px(4.)))
                     .child(
                         row()
                             .mt(px(16.))
                             .gap(px(12.))
                             .child(
-                                button("connect", copy::BTN_CONNECT)
+                                button("connect", c.btn_connect)
                                     .icon("terminal")
                                     .primary()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -505,7 +519,7 @@ impl AppView {
                                     .build(p),
                             )
                             .child(
-                                button("local", copy::BTN_LOCAL)
+                                button("local", c.btn_local)
                                     .icon("square-terminal")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_local(window, cx)
@@ -518,20 +532,21 @@ impl AppView {
                             .mt(px(12.))
                             .gap(px(6.))
                             .child(icon("shield-check", 15., p.ok))
-                            .child(text(copy::BANNER_NOTE, 12., p.text_2)),
+                            .child(text(c.banner_note, 12., p.text_2)),
                     ),
             )
     }
 
     fn host_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let c = copy::get();
         let hosts = self.listed(cx);
         let (name, label) = match &self.filter {
-            Filter::All => ("server", "全部主机".to_string()),
-            Filter::Group(group) => ("folder", group.clone()),
-            Filter::Recent => ("clock", "最近连接".to_string()),
+            Filter::All => ("server", i18n::tr("全部主机", "All Hosts").to_string()),
+            Filter::Group(group) => ("folder", i18n::group_label(group).to_string()),
+            Filter::Recent => ("clock", i18n::tr("最近连接", "Recent").to_string()),
         };
-        let all = clickable(p, more(p, "all", "查看全部")).on_click(cx.listener(|this, _, window, cx| {
+        let all = clickable(p, more(p, "all", i18n::tr("查看全部", "View All"))).on_click(cx.listener(|this, _, window, cx| {
             this.search.update(cx, |input, cx| input.set_value("", window, cx));
             this.filter(Filter::All, window, cx);
         }));
@@ -543,10 +558,10 @@ impl AppView {
             .when(empty, |this| {
                 let searching = !self.search.read(cx).value().trim().is_empty();
                 let (top, bottom) = match &self.filter {
-                    _ if searching => ("没有找到", "换个词再搜搜看"),
-                    Filter::Recent => (copy::RECENT_EMPTY, ""),
-                    Filter::Group(_) => (copy::GROUP_EMPTY, ""),
-                    Filter::All => (copy::EMPTY_TITLE, copy::EMPTY_SUB),
+                    _ if searching => (i18n::tr("没有找到", "No results"), i18n::tr("换个词再搜搜看", "Try a different keyword")),
+                    Filter::Recent => (c.recent_empty, ""),
+                    Filter::Group(_) => (c.group_empty, ""),
+                    Filter::All => (c.empty_title, c.empty_sub),
                 };
                 this.child(
                     col()
@@ -571,11 +586,11 @@ impl AppView {
                         .children(hosts.into_iter().enumerate().map(|(index, host)| {
                             let online = self.is_online(&host);
                             let state = if host.protocol == Protocol::Rdp {
-                                "外部客户端"
+                                i18n::tr("外部客户端", "External App")
                             } else if online {
-                                "已连接"
+                                i18n::tr("已连接", "Connected")
                             } else {
-                                "未连接"
+                                i18n::tr("未连接", "Offline")
                             };
                             let owner = Owner::Host(host.id);
                             let menu = self.menu_open_for(&owner);
@@ -583,7 +598,7 @@ impl AppView {
                             let sub = match host.protocol {
                                 Protocol::Serial => {
                                     let cfg = host.serial.clone().unwrap_or_default();
-                                    format!("串口 · {} · {} bps", host.addr, cfg.baud)
+                                    format!("{} · {} · {} bps", Protocol::Serial.label(), host.addr, cfg.baud)
                                 }
                                 Protocol::Rdp => {
                                     let cfg = host.rdp.clone().unwrap_or_default();
@@ -591,12 +606,20 @@ impl AppView {
                                     format!("RDP · {ep} · {}", cfg.display.summary())
                                 }
                                 _ => match host.proxy_id.and_then(|pid| self.hosts.proxy(pid)) {
-                                    Some(proxy) => format!(
-                                        "{} · {} · 经 {}",
-                                        host.protocol.label(),
-                                        host.addr,
-                                        proxy.name
-                                    ),
+                                    Some(proxy) => match i18n::live() {
+                                        Lang::ZhCn => format!(
+                                            "{} · {} · 经 {}",
+                                            host.protocol.label(),
+                                            host.addr,
+                                            proxy.name
+                                        ),
+                                        Lang::En => format!(
+                                            "{} · {} · via {}",
+                                            host.protocol.label(),
+                                            host.addr,
+                                            proxy.name
+                                        ),
+                                    },
                                     None => format!("{} · {}", host.protocol.label(), host.addr),
                                 },
                             };
@@ -617,18 +640,19 @@ impl AppView {
                                 .bg(rgb(if index % 2 == 0 { p.row_alt } else { p.card }))
                                 .child(badge_chip)
                                 .child(two_lines(p, host.name.clone(), sub).flex_1())
-                                .child(text(state, 12., if online { p.ok_text } else { p.text_3 }))
+                                .child(text(state, 12., if online { p.ok_text } else { p.text_3 }).flex_none())
                                 .child(
                                     row()
                                         .id(("connect-host", index))
+                                        .flex_none()
                                         .h(px(30.))
-                                        .px(px(18.))
+                                        .px(px(14.))
                                         .rounded(px(8.))
                                         .bg(rgb(p.active))
                                         .cursor_pointer()
                                         .hover(move |style| style.bg(rgb(hover)))
                                         .child(
-                                            text("连接", 12.5, p.primary)
+                                            text(i18n::tr("连接", "Connect"), 12.5, p.primary)
                                                 .font_weight(FontWeight::MEDIUM),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -651,19 +675,23 @@ impl AppView {
 
     fn quick_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let c = copy::get();
         let quick = |id, name, colors: (u32, u32), label: &'static str, sub: &'static str| {
             tile(p, id)
                 .h(px(70.))
-                .px(px(16.))
-                .gap(px(14.))
+                .px(px(14.))
+                .gap(px(12.))
                 .child(chip(name, 32., colors))
-                .child(two_lines(p, label, sub))
+                .child(two_lines(p, label, sub).flex_1())
         };
         card(p)
             .flex_1()
             .min_w_0()
             .h(px(217.))
-            .child(heading(title(p, "zap", "快捷功能", p.primary), soon(more(p, "more", "更多功能"))))
+            .child(heading(
+                title(p, "zap", i18n::tr("快捷功能", "Quick Actions"), p.primary),
+                soon(more(p, "more", i18n::tr("更多功能", "More"))),
+            ))
             .child(
                 col()
                     .px(px(14.))
@@ -672,13 +700,13 @@ impl AppView {
                         row()
                             .gap(px(10.))
                             .child(
-                                clickable(p, quick("q-new", "terminal", CHIP_GREEN, "新建连接", copy::QUICK_NEW))
+                                clickable(p, quick("q-new", "terminal", CHIP_GREEN, i18n::tr("新建连接", "New Connection"), c.quick_new))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_form(None, window, cx)
                                     })),
                             )
                             .child(
-                                clickable(p, quick("q-files", "folder", CHIP_FOLDER, "文件管理", copy::QUICK_FILES))
+                                clickable(p, quick("q-files", "folder", CHIP_FOLDER, i18n::tr("文件管理", "File Manager"), c.quick_files))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_files(window, cx)
                                     })),
@@ -690,24 +718,28 @@ impl AppView {
                             .child({
                                 let active = self.active_forwards_count();
                                 let sub_text: SharedString = if active > 0 {
-                                    format!("{active} 条转发运行中").into()
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("{active} 条转发运行中").into(),
+                                        Lang::En => format!("{active} active").into(),
+                                    }
                                 } else {
-                                    copy::QUICK_FORWARD.into()
+                                    c.quick_forward.into()
                                 };
                                 clickable(
                                     p,
                                     tile(p, "q-forward")
                                         .h(px(70.))
-                                        .px(px(16.))
-                                        .gap(px(14.))
+                                        .px(px(14.))
+                                        .gap(px(12.))
                                         .when(active > 0, |this| this.border_color(rgb(p.primary)))
                                         .child(chip("waypoints", 32., CHIP_PURPLE))
                                         .child(
                                             col()
+                                                .flex_1()
                                                 .min_w_0()
                                                 .gap(px(1.))
                                                 .child(
-                                                    text("端口转发", 13., p.text)
+                                                    text(i18n::tr("端口转发", "Port Forwarding"), 13., p.text)
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .truncate(),
                                                 )
@@ -730,8 +762,8 @@ impl AppView {
                                     "q-settings",
                                     "settings",
                                     CHIP_ORANGE,
-                                    "设置中心",
-                                    copy::QUICK_SETTINGS,
+                                    i18n::tr("设置中心", "Preferences"),
+                                    c.quick_settings,
                                 ))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx)
@@ -743,8 +775,10 @@ impl AppView {
 
     fn group_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
+        let c = copy::get();
         let groups = self.hosts.groups().into_iter().take(3).map(|(name, count)| {
             let to = Filter::Group(name.clone());
+            let display = i18n::group_label(&name).to_string();
             clickable(p, tile(p, "group-tile"))
                 .id(SharedString::from(format!("tile-{name}")))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -755,15 +789,15 @@ impl AppView {
                 .px(px(16.))
                 .gap(px(14.))
                 .child(chip("server", 30., CHIP_BLUE))
-                .child(two_lines(p, name, format!("{count} 台服务器")).flex_1())
+                .child(two_lines(p, display, i18n::count_servers(count)).flex_1())
                 .child(icon("chevron-right", 15., p.text_2))
         });
         card(p)
             .flex_none()
             .h(px(128.))
             .child(heading(
-                title(p, "folder", "常用分组", p.primary),
-                clickable(p, more(p, "manage", "管理分组")).on_click(cx.listener(
+                title(p, "folder", i18n::tr("常用分组", "Frequent Groups"), p.primary),
+                clickable(p, more(p, "manage", i18n::tr("管理分组", "Manage Groups"))).on_click(cx.listener(
                     |this, _, window, cx| this.open_manage_groups(window, cx),
                 )),
             ))
@@ -775,7 +809,7 @@ impl AppView {
                         .px(px(16.))
                         .gap(px(14.))
                         .child(icon("plus", 20., p.text_2))
-                        .child(two_lines(p, "添加分组", copy::GROUP_ADD))
+                        .child(two_lines(p, i18n::tr("添加分组", "Add Group"), c.group_add).flex_1())
                         .on_click(cx.listener(|this, _, window, cx| this.ask_group(None, window, cx))),
                 ),
             )
@@ -801,7 +835,7 @@ impl AppView {
                     col()
                         .flex_1()
                         .min_w_0()
-                        .child(text(label, 11., p.text_3))
+                        .child(text(label, 11., p.text_3).truncate())
                         .child(
                             text(value, 13.5, p.text)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -815,7 +849,7 @@ impl AppView {
                 row()
                     .h(px(38.))
                     .px(px(16.))
-                    .child(title(p, "activity", "工作区概览", p.primary)),
+                    .child(title(p, "activity", i18n::tr("工作区概览", "Workspace Overview"), p.primary)),
             )
             .child(
                 row()
@@ -826,22 +860,22 @@ impl AppView {
                         "s-hosts",
                         "server",
                         p.tint_blue,
-                        "已保存主机",
-                        format!("{} 台", self.hosts.hosts().len()),
+                        i18n::tr("已保存主机", "Saved Hosts"),
+                        i18n::count_hosts_short(self.hosts.hosts().len()),
                     ))
                     .child(stat(
                         "s-online",
                         "terminal",
                         p.tint_green,
-                        "在线会话",
-                        format!("{} 个", self.online()),
+                        i18n::tr("在线会话", "Active Sessions"),
+                        i18n::count_units_short(self.online()),
                     ))
                     .child(stat(
                         "s-groups",
                         "layers",
                         p.tint_purple,
-                        "主机分组",
-                        format!("{} 个", self.hosts.groups().len()),
+                        i18n::tr("主机分组", "Host Groups"),
+                        i18n::count_units_short(self.hosts.groups().len()),
                     ))
                     .child(
                         clickable(
@@ -856,7 +890,7 @@ impl AppView {
                                     "bot"
                                 },
                                 p.tint_orange,
-                                "AI 助手",
+                                i18n::tr("AI 助手", "AI Assistant"),
                                 self.ai_home_label(),
                             )
                             .child(icon("chevron-right", 14., p.text_3)),

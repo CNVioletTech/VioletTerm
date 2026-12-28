@@ -4,7 +4,11 @@ use super::{
     dialogs::{problem, title},
     *,
 };
-use crate::{copy, theme};
+use crate::{
+    copy,
+    i18n::{self, Lang},
+    theme,
+};
 use gpui::{Div, FontWeight};
 use gpui_component::input::Input;
 
@@ -30,7 +34,13 @@ impl AppView {
         }
         self.menu = None;
         self.unlocking = None;
-        let new_name = Self::input("输入新分组名称", "", false, window, cx);
+        let new_name = Self::input(
+            i18n::tr("输入新分组名称", "New group name"),
+            "",
+            false,
+            window,
+            cx,
+        );
         let _enter = cx.subscribe_in(&new_name, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.add_group_in_manager(window, cx);
@@ -53,14 +63,28 @@ impl AppView {
         };
         let name = mg.new_name.read(cx).value().trim().to_string();
         let problem = if name.is_empty() {
-            Some("先填分组名称".to_string())
+            Some(i18n::tr("先填分组名称", "Enter a group name").to_string())
+        } else if i18n::is_reserved_default_group(&name) {
+            Some(
+                i18n::tr("已经有同名的分组", "A group with this name already exists")
+                    .to_string(),
+            )
         } else if let Some(why) = &self.broken {
-            Some(format!("现在不能保存：{why}"))
+            Some(match i18n::live() {
+                Lang::ZhCn => format!("现在不能保存：{why}"),
+                Lang::En => format!("Cannot save right now: {why}"),
+            })
         } else {
             match self.hosts.add_group(&name) {
                 Ok(true) => None,
-                Ok(false) => Some("已经有同名的分组".to_string()),
-                Err(err) => Some(format!("没存下来：{err}")),
+                Ok(false) => Some(
+                    i18n::tr("已经有同名的分组", "A group with this name already exists")
+                        .to_string(),
+                ),
+                Err(err) => Some(match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err}"),
+                    Lang::En => format!("Failed to save: {err}"),
+                }),
             }
         };
         if let Some(err) = problem {
@@ -83,7 +107,7 @@ impl AppView {
         if old == DEFAULT_GROUP {
             return;
         }
-        let input = Self::input("分组名称", &old, false, window, cx);
+        let input = Self::input(i18n::tr("分组名称", "Group name"), &old, false, window, cx);
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -121,11 +145,19 @@ impl AppView {
         let old = editing.old.clone();
         let new_name = editing.input.read(cx).value().trim().to_string();
         let problem = if new_name.is_empty() {
-            Some("名称没填".to_string())
+            Some(i18n::tr("名称没填", "Enter a group name").to_string())
         } else if old == new_name {
             None
+        } else if i18n::is_reserved_default_group(&new_name) {
+            Some(
+                i18n::tr("已经有同名的分组", "A group with this name already exists")
+                    .to_string(),
+            )
         } else if let Some(why) = &self.broken {
-            Some(format!("现在不能保存：{why}"))
+            Some(match i18n::live() {
+                Lang::ZhCn => format!("现在不能保存：{why}"),
+                Lang::En => format!("Cannot save right now: {why}"),
+            })
         } else {
             match self.hosts.rename_group(&old, &new_name) {
                 Ok(true) => {
@@ -137,8 +169,14 @@ impl AppView {
                     }
                     None
                 }
-                Ok(false) => Some("已经有同名的分组".to_string()),
-                Err(err) => Some(format!("没存下来：{err}")),
+                Ok(false) => Some(
+                    i18n::tr("已经有同名的分组", "A group with this name already exists")
+                        .to_string(),
+                ),
+                Err(err) => Some(match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err}"),
+                    Lang::En => format!("Failed to save: {err}"),
+                }),
             }
         };
         if let Some(err) = problem {
@@ -196,7 +234,13 @@ impl AppView {
     ) {
         if let Some(why) = &self.broken {
             if let Some(Dialog::ManageGroups(mg)) = &mut self.dialog {
-                mg.error = Some(format!("现在不能保存：{why}").into());
+                mg.error = Some(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("现在不能保存：{why}"),
+                        Lang::En => format!("Cannot save right now: {why}"),
+                    }
+                    .into(),
+                );
             }
             window.focus(&self.dialog_focus, cx);
             cx.notify();
@@ -216,7 +260,13 @@ impl AppView {
             }
             Err(err) => {
                 if let Some(Dialog::ManageGroups(mg)) = &mut self.dialog {
-                    mg.error = Some(format!("没删掉：{err}").into());
+                    mg.error = Some(
+                        match i18n::live() {
+                            Lang::ZhCn => format!("没删掉：{err}"),
+                            Lang::En => format!("Failed to delete: {err}"),
+                        }
+                        .into(),
+                    );
                 }
             }
         }
@@ -238,12 +288,12 @@ impl AppView {
             .child(
                 row()
                     .justify_between()
-                    .child(title(p, "管理分组"))
+                    .child(title(p, i18n::tr("管理分组", "Manage Groups")))
                     .child(clickable(p, icon_button(p, "close-manage-groups", "x", 17.)).on_click(
                         cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                     )),
             )
-            .child(text(copy::MANAGE_GROUPS_NOTE, 12.5, p.text_2))
+            .child(text(copy::get().manage_groups_note, 12.5, p.text_2))
             .child(
                 row()
                     .gap(px(10.))
@@ -253,7 +303,7 @@ impl AppView {
                         ),
                     )
                     .child(
-                        button("mg-add", "新建")
+                        button("mg-add", i18n::tr("新建", "Add"))
                             .icon("plus")
                             .height(36.)
                             .primary()
@@ -265,6 +315,18 @@ impl AppView {
             )
             .children(problem(p, &mg.error))
             .when_some(confirm, |this, (name, count)| {
+                let default_label = i18n::group_label(DEFAULT_GROUP);
+                let confirm_msg = match i18n::live() {
+                    Lang::ZhCn => format!(
+                        "删除分组「{name}」？里面的 {count} 台主机会移回「{default_label}」。"
+                    ),
+                    Lang::En => {
+                        let hosts = i18n::count_hosts_word(count);
+                        format!(
+                            "Delete group \"{name}\"? {hosts} will be moved to \"{default_label}\"."
+                        )
+                    }
+                };
                 this.child(
                     col()
                         .gap(px(10.))
@@ -277,21 +339,14 @@ impl AppView {
                             row()
                                 .gap(px(8.))
                                 .child(icon("folder-x", 16., p.danger))
-                                .child(
-                                    text(
-                                        format!("删除分组「{name}」？里面的 {count} 台主机会移回「{DEFAULT_GROUP}」。"),
-                                        12.5,
-                                        p.danger_text,
-                                    )
-                                    .flex_1(),
-                                ),
+                                .child(text(confirm_msg, 12.5, p.danger_text).flex_1().min_w_0()),
                         )
                         .child(
                             row()
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    button("mg-del-no", "取消")
+                                    button("mg-del-no", i18n::tr("取消", "Cancel"))
                                         .height(30.)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.cancel_edit_group(window, cx)
@@ -299,7 +354,7 @@ impl AppView {
                                         .build(p),
                                 )
                                 .child(
-                                    button("mg-del-yes", "确认删除")
+                                    button("mg-del-yes", i18n::tr("确认删除", "Confirm Delete"))
                                         .height(30.)
                                         .danger()
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -366,26 +421,42 @@ impl AppView {
                                     ),
                                 None => this
                                     .child(
-                                        text(name, 13., p.text)
+                                        text(i18n::group_label(&name).to_string(), 13., p.text)
                                             .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .font_weight(FontWeight::MEDIUM),
                                     )
-                                    .child(text(format!("{count} 台"), 12., p.text_3))
+                                    .child(
+                                        text(
+                                            match i18n::live() {
+                                                Lang::ZhCn => format!("{count} 台"),
+                                                Lang::En => i18n::count_hosts_word(count),
+                                            },
+                                            12.,
+                                            p.text_3,
+                                        )
+                                        .flex_none(),
+                                    )
                                     .child(
                                         row()
                                             .flex_none()
-                                            .w(px(64.))
+                                            .w(px(68.))
                                             .justify_end()
                                             .gap(px(6.))
                                             .when(is_default, |this| {
                                                 this.child(
                                                     row()
+                                                        .flex_none()
                                                         .h(px(20.))
                                                         .px(px(7.))
                                                         .rounded(px(5.))
                                                         .bg(rgb(p.badge))
-                                                        .child(text("默认", 11., p.text_3)),
+                                                        .child(text(
+                                                            i18n::tr("默认", "Default"),
+                                                            11.,
+                                                            p.text_3,
+                                                        )),
                                                 )
                                             })
                                             .when(!is_default, |this| {
@@ -437,7 +508,7 @@ impl AppView {
             )
             .child(
                 row().mt(px(4.)).justify_end().child(
-                    button("mg-done", "完成")
+                    button("mg-done", i18n::tr("完成", "Done"))
                         .primary()
                         .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
                         .build(p),

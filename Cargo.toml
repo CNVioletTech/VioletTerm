@@ -43,6 +43,7 @@ windows-native-keyring-store = "=1.1.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_Communication",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
@@ -62,7 +63,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSRange", "NSGeometry", "NSFileManager", "NSURL", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSRange", "NSGeometry", "NSFileManager", "NSURL", "NSError", "NSLocale", "NSArray"] }
 raw-window-handle = { version = "0.6", optional = true }
 
 [dev-dependencies]

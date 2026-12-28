@@ -5,6 +5,7 @@ mod app;
 mod copy;
 mod files;
 mod forward;
+mod i18n;
 mod monitor;
 mod proxy;
 mod pty;
@@ -36,20 +37,15 @@ fn main() {
         .with_assets(ui::Assets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
+            let initial_settings = store::Settings::open(&store::data_dir());
+            let initial_lang = initial_settings.language.resolve(i18n::detect_system());
+            i18n::apply_language(initial_lang, cx);
             ui::apply_theme(theme::ThemeId::Cloud, cx);
             term_view::init(cx);
             app::init(cx);
 
             #[cfg(target_os = "macos")]
-            cx.set_menus(vec![gpui::Menu {
-                name: copy::APP_NAME.into(),
-                items: vec![
-                    gpui::MenuItem::action("偏好设置…", app::OpenSettings),
-                    gpui::MenuItem::separator(),
-                    gpui::MenuItem::action(format!("退出 {}", copy::APP_NAME), app::Quit),
-                ],
-                disabled: false,
-            }]);
+            app::refresh_menus(cx);
 
             let main_slot: Rc<RefCell<Option<(AnyWindowHandle, WeakEntity<app::AppView>)>>> =
                 Rc::default();
@@ -154,7 +150,7 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 if let Err(err) = window.await {
-                    eprintln!("窗口打不开：{err:#}");
+                    eprintln!("{}{err:#}", i18n::tr("窗口打不开：", "Failed to open window: "));
                     cx.update(|cx| cx.quit());
                 }
             })

@@ -1,9 +1,9 @@
 use anyhow::{Context as _, Result};
 use ssh_tool_server::{
-    AppState, ServerConfig,
+    AppState, ServerConfig, ServerLang,
     ai::{AiServerConfig, parse_models_list, validate_upstream_url},
     db::{DEFAULT_AI_QUOTA, Db, MAX_AI_QUOTA},
-    serve,
+    detect_cli_lang, serve,
 };
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::{net::TcpListener, sync::oneshot};
@@ -22,65 +22,106 @@ fn default_db_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./data/sync.db"))
 }
 
-fn print_quota_help() {
+fn print_quota_help(lang: ServerLang) {
     println!(
-        "用法：\n\
-         \x20 ssh-tool-server                              启动同步与云端 AI 服务端\n\
-         \x20 ssh-tool-server quota list [--db PATH]       查看全部账号的 AI 额度与消耗\n\
-         \x20 ssh-tool-server quota set <邮箱> <总额度> [--db PATH]\n\
-         \x20 ssh-tool-server quota add <邮箱> <增减值> [--db PATH]\n\
-         \x20 ssh-tool-server quota reset <邮箱> [--db PATH]  清零已用次数"
+        "{}",
+        lang.tr(
+            "用法：\n\
+             \x20 ssh-tool-server                              启动同步与云端 AI 服务端\n\
+             \x20 ssh-tool-server quota list [--db PATH]       查看全部账号的 AI 额度与消耗\n\
+             \x20 ssh-tool-server quota set <邮箱> <总额度> [--db PATH]\n\
+             \x20 ssh-tool-server quota add <邮箱> <增减值> [--db PATH]\n\
+             \x20 ssh-tool-server quota reset <邮箱> [--db PATH]  清零已用次数",
+            "Usage:\n\
+             \x20 ssh-tool-server                                 Start the sync & Cloud AI server\n\
+             \x20 ssh-tool-server quota list [--db PATH]          List AI quota and usage for all accounts\n\
+             \x20 ssh-tool-server quota set <email> <limit> [--db PATH]\n\
+             \x20 ssh-tool-server quota add <email> <delta> [--db PATH]\n\
+             \x20 ssh-tool-server quota reset <email> [--db PATH] Reset used count to 0"
+        )
     );
 }
 
-fn run_quota_cli(args: &[String]) -> Result<()> {
+fn run_quota_cli(args: &[String], lang: ServerLang) -> Result<()> {
     let mut db_path = default_db_path();
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--help" || arg == "-h" {
-            print_quota_help();
+            print_quota_help(lang);
             return Ok(());
         } else if arg == "--db" {
-            let p = args.get(i + 1).context("--db 后面需要填写数据库路径")?;
+            let p = args.get(i + 1).context(lang.tr(
+                "--db 后面需要填写数据库路径",
+                "--db requires a database path",
+            ))?;
             db_path = PathBuf::from(p);
             i += 2;
         } else if let Some(p) = arg.strip_prefix("--db=") {
-            anyhow::ensure!(!p.is_empty(), "--db= 后面需要填写数据库路径");
+            anyhow::ensure!(
+                !p.is_empty(),
+                "{}",
+                lang.tr("--db= 后面需要填写数据库路径", "--db= requires a database path")
+            );
             db_path = PathBuf::from(p);
             i += 1;
         } else if arg.starts_with("--")
             || (arg.starts_with('-') && arg.len() > 1 && arg.parse::<i64>().is_err())
         {
-            anyhow::bail!("不认识的参数：{arg}（只支持 --db PATH）");
+            anyhow::bail!(
+                "{}",
+                match lang {
+                    ServerLang::Zh => format!("不认识的参数：{arg}（只支持 --db PATH）"),
+                    ServerLang::En => format!("Unknown option: {arg} (only --db PATH is supported)"),
+                }
+            );
         } else {
             pos.push(arg);
             i += 1;
         }
     }
     let Some(&sub) = pos.first() else {
-        print_quota_help();
+        print_quota_help(lang);
         return Ok(());
     };
     if matches!(sub, "help" | "-h" | "--help") {
-        print_quota_help();
+        print_quota_help(lang);
         return Ok(());
     }
     anyhow::ensure!(
         db_path.is_file(),
-        "找不到数据库文件：{}（请先启动过服务端，或用 --db 指定正确的路径）",
-        db_path.display()
+        "{}",
+        match lang {
+            ServerLang::Zh => format!(
+                "找不到数据库文件：{}（请先启动过服务端，或用 --db 指定正确的路径）",
+                db_path.display()
+            ),
+            ServerLang::En => format!(
+                "Database file not found: {} (start the server first, or specify the path with --db)",
+                db_path.display()
+            ),
+        }
     );
     let db = Db::open(&db_path)?;
     match sub {
         "list" => {
             let rows = db.list_all_quotas()?;
             if rows.is_empty() {
-                println!("（数据库里还没有注册账号）");
+                println!(
+                    "{}",
+                    lang.tr("（数据库里还没有注册账号）", "(no registered accounts yet)")
+                );
                 return Ok(());
             }
-            println!("{:<32} {:>10} {:>10} {:>10} {:>12}", "邮箱", "已用", "总额度", "剩余", "累计Tokens");
+            println!(
+                "{:<32} {:>10} {:>10} {:>10} {:>12}",
+                lang.tr("邮箱", "Email"),
+                lang.tr("已用", "Used"),
+                lang.tr("总额度", "Limit"),
+                lang.tr("剩余", "Remaining"),
+                lang.tr("累计Tokens", "Total Tokens"),
+            );
             for r in rows {
                 println!(
                     "{:<32} {:>10} {:>10} {:>10} {:>12}",
@@ -89,70 +130,131 @@ fn run_quota_cli(args: &[String]) -> Result<()> {
             }
         }
         "set" => {
-            let email = pos.get(1).context("用法：quota set <邮箱> <总额度>")?;
+            let usage = lang.tr("用法：quota set <邮箱> <总额度>", "Usage: quota set <email> <limit>");
+            let email = pos.get(1).context(usage)?;
             let limit: u64 = pos
                 .get(2)
-                .context("用法：quota set <邮箱> <总额度>")?
+                .context(usage)?
                 .parse()
-                .context("总额度必须是非负整数")?;
-            anyhow::ensure!(limit <= MAX_AI_QUOTA, "总额度不能超过 {MAX_AI_QUOTA}");
+                .context(lang.tr("总额度必须是非负整数", "Limit must be a non-negative integer"))?;
+            anyhow::ensure!(
+                limit <= MAX_AI_QUOTA,
+                "{}",
+                match lang {
+                    ServerLang::Zh => format!("总额度不能超过 {MAX_AI_QUOTA}"),
+                    ServerLang::En => format!("Limit cannot exceed {MAX_AI_QUOTA}"),
+                }
+            );
             match db.set_user_quota(email, limit)? {
-                Some(s) => println!(
-                    "已更新 {email}：剩余 {} / {} 次（已用 {} 次）",
-                    s.quota_remaining, s.quota_limit, s.quota_used
+                Some(s) => match lang {
+                    ServerLang::Zh => println!(
+                        "已更新 {email}：剩余 {} / {} 次（已用 {} 次）",
+                        s.quota_remaining, s.quota_limit, s.quota_used
+                    ),
+                    ServerLang::En => println!(
+                        "Updated {email}: {} / {} remaining ({} used)",
+                        s.quota_remaining, s.quota_limit, s.quota_used
+                    ),
+                },
+                None => anyhow::bail!(
+                    "{}",
+                    match lang {
+                        ServerLang::Zh => format!("找不到账号：{email}"),
+                        ServerLang::En => format!("Account not found: {email}"),
+                    }
                 ),
-                None => anyhow::bail!("找不到账号：{email}"),
             }
         }
         "add" => {
-            let email = pos.get(1).context("用法：quota add <邮箱> <增减值>")?;
+            let usage = lang.tr("用法：quota add <邮箱> <增减值>", "Usage: quota add <email> <delta>");
+            let email = pos.get(1).context(usage)?;
             let delta: i64 = pos
                 .get(2)
-                .context("用法：quota add <邮箱> <增减值>")?
+                .context(usage)?
                 .parse()
-                .context("增减值必须是整数（如 100 或 -50）")?;
+                .context(lang.tr(
+                    "增减值必须是整数（如 100 或 -50）",
+                    "Delta must be an integer (e.g. 100 or -50)",
+                ))?;
             match db.add_user_quota(email, delta)? {
-                Some(s) => println!(
-                    "已调整 {email}：剩余 {} / {} 次（已用 {} 次）",
-                    s.quota_remaining, s.quota_limit, s.quota_used
+                Some(s) => match lang {
+                    ServerLang::Zh => println!(
+                        "已调整 {email}：剩余 {} / {} 次（已用 {} 次）",
+                        s.quota_remaining, s.quota_limit, s.quota_used
+                    ),
+                    ServerLang::En => println!(
+                        "Adjusted {email}: {} / {} remaining ({} used)",
+                        s.quota_remaining, s.quota_limit, s.quota_used
+                    ),
+                },
+                None => anyhow::bail!(
+                    "{}",
+                    match lang {
+                        ServerLang::Zh => format!("找不到账号：{email}"),
+                        ServerLang::En => format!("Account not found: {email}"),
+                    }
                 ),
-                None => anyhow::bail!("找不到账号：{email}"),
             }
         }
         "reset" => {
-            let email = pos.get(1).context("用法：quota reset <邮箱>")?;
+            let email = pos.get(1).context(lang.tr(
+                "用法：quota reset <邮箱>",
+                "Usage: quota reset <email>",
+            ))?;
             match db.reset_user_quota_used(email)? {
-                Some(s) => println!(
-                    "已重置 {email} 的已用次数：剩余 {} / {} 次",
-                    s.quota_remaining, s.quota_limit
+                Some(s) => match lang {
+                    ServerLang::Zh => println!(
+                        "已重置 {email} 的已用次数：剩余 {} / {} 次",
+                        s.quota_remaining, s.quota_limit
+                    ),
+                    ServerLang::En => println!(
+                        "Reset used count for {email}: {} / {} remaining",
+                        s.quota_remaining, s.quota_limit
+                    ),
+                },
+                None => anyhow::bail!(
+                    "{}",
+                    match lang {
+                        ServerLang::Zh => format!("找不到账号：{email}"),
+                        ServerLang::En => format!("Account not found: {email}"),
+                    }
                 ),
-                None => anyhow::bail!("找不到账号：{email}"),
             }
         }
-        _ => print_quota_help(),
+        _ => print_quota_help(lang),
     }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let lang = detect_cli_lang();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(String::as_str) {
         match first {
-            "quota" => return run_quota_cli(&args[1..]),
+            "quota" => return run_quota_cli(&args[1..], lang),
             "-h" | "--help" | "help" => {
-                print_quota_help();
+                print_quota_help(lang);
                 return Ok(());
             }
             "serve" => {}
-            other => anyhow::bail!("不认识的子命令：{other}（用 --help 查看用法）"),
+            other => anyhow::bail!(
+                "{}",
+                match lang {
+                    ServerLang::Zh => format!("不认识的子命令：{other}（用 --help 查看用法）"),
+                    ServerLang::En => format!("Unknown subcommand: {other} (run with --help for usage)"),
+                }
+            ),
         }
     }
 
     let listen_addr: SocketAddr = std::env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".into())
         .parse()
-        .context("LISTEN_ADDR 格式不对，例如 127.0.0.1:8787 或 0.0.0.0:8787")?;
+        .context(lang.tr(
+            "LISTEN_ADDR 格式不对，例如 127.0.0.1:8787 或 0.0.0.0:8787",
+            "Invalid LISTEN_ADDR format (e.g. 127.0.0.1:8787 or 0.0.0.0:8787)",
+        ))?;
     let db_path = default_db_path();
     let allow_register = env_bool("ALLOW_REGISTER", true);
     let invite_code = std::env::var("INVITE_CODE")
@@ -216,19 +318,35 @@ async fn main() -> Result<()> {
     let state = AppState::open(cfg.clone())?;
     let listener = TcpListener::bind(cfg.listen_addr)
         .await
-        .with_context(|| format!("无法监听 {}", cfg.listen_addr))?;
+        .with_context(|| match lang {
+            ServerLang::Zh => format!("无法监听 {}", cfg.listen_addr),
+            ServerLang::En => format!("Failed to bind {}", cfg.listen_addr),
+        })?;
 
-    println!(
-        "ssh-tool-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}，云端 AI：{}）",
-        listener.local_addr()?,
-        cfg.db_path.display(),
-        if cfg.allow_register { "开启" } else { "关闭" },
-        if cfg.invite_code.is_some() { "已设置" } else { "未设置" },
-        match &cfg.ai {
-            Some(a) => format!("已开启 [{}]", a.models.join(", ")),
-            None => "未开启".into(),
-        },
-    );
+    match lang {
+        ServerLang::Zh => println!(
+            "ssh-tool-server 已启动：http://{}（数据库：{}，公开注册：{}，邀请码：{}，云端 AI：{}）",
+            listener.local_addr()?,
+            cfg.db_path.display(),
+            if cfg.allow_register { "开启" } else { "关闭" },
+            if cfg.invite_code.is_some() { "已设置" } else { "未设置" },
+            match &cfg.ai {
+                Some(a) => format!("已开启 [{}]", a.models.join(", ")),
+                None => "未开启".into(),
+            },
+        ),
+        ServerLang::En => println!(
+            "ssh-tool-server listening on http://{} (db: {}, register: {}, invite: {}, cloud_ai: {})",
+            listener.local_addr()?,
+            cfg.db_path.display(),
+            if cfg.allow_register { "open" } else { "closed" },
+            if cfg.invite_code.is_some() { "required" } else { "none" },
+            match &cfg.ai {
+                Some(a) => format!("enabled [{}]", a.models.join(", ")),
+                None => "disabled".into(),
+            },
+        ),
+    }
 
     let (stop_tx, stop_rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -251,7 +369,13 @@ async fn main() -> Result<()> {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
-        println!("收到退出信号，正在优雅关闭…");
+        println!(
+            "{}",
+            lang.tr(
+                "收到退出信号，正在优雅关闭…",
+                "Shutdown signal received, stopping gracefully…"
+            )
+        );
         let _ = stop_tx.send(());
     });
     serve(listener, state, stop_rx).await

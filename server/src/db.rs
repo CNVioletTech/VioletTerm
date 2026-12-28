@@ -1,6 +1,7 @@
 //! SQLite 存储层：用户、会话令牌哈希、乐观锁密文同步仓库与云端 AI 额度/消耗明细。
 //! 服务器只存密码的 Argon2id 哈希、会话令牌的 SHA-256 哈希和客户端发来的端到端密文，绝不接触明文主口令或同步明文。
 
+use crate::{ServerLang, detect_cli_lang};
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -113,19 +114,24 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        let lang = detect_cli_lang();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建数据目录：{}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| match lang {
+                ServerLang::Zh => format!("无法创建数据目录：{}", parent.display()),
+                ServerLang::En => format!("Failed to create data directory: {}", parent.display()),
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("打不开 SQLite 数据库：{}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| match lang {
+            ServerLang::Zh => format!("打不开 SQLite 数据库：{}", path.display()),
+            ServerLang::En => format!("Failed to open SQLite database: {}", path.display()),
+        })?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;

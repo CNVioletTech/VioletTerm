@@ -4,7 +4,7 @@
 //! - 实时透传 SSE `data:` 帧并在 `[DONE]` 前追加 `event: quota`，让客户端零额外请求更新剩余次数与 Token 消耗；
 //! - 严禁把 `AI_UPSTREAM_KEY` 写进日志或返回给客户端。
 
-use crate::{AppState, db::AiQuotaSnapshot, http::BoxedBody};
+use crate::{AppState, ServerLang, db::AiQuotaSnapshot, detect_cli_lang, http::BoxedBody};
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{
@@ -107,23 +107,37 @@ impl AiServerConfig {
 }
 
 pub fn validate_upstream_url(raw: &str) -> anyhow::Result<String> {
+    let lang = detect_cli_lang();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        anyhow::bail!("AI_UPSTREAM_URL 不能为空");
+        anyhow::bail!(lang.tr("AI_UPSTREAM_URL 不能为空", "AI_UPSTREAM_URL cannot be empty"));
     }
     if trimmed.len() > 384 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        anyhow::bail!("AI_UPSTREAM_URL 格式不对");
+        anyhow::bail!(lang.tr("AI_UPSTREAM_URL 格式不对", "Invalid AI_UPSTREAM_URL format"));
     }
-    let mut url = reqwest::Url::parse(trimmed)
-        .map_err(|_| anyhow::anyhow!("AI_UPSTREAM_URL 必须是合法的 http:// 或 https:// 地址"))?;
+    let mut url = reqwest::Url::parse(trimmed).map_err(|_| {
+        anyhow::anyhow!(lang.tr(
+            "AI_UPSTREAM_URL 必须是合法的 http:// 或 https:// 地址",
+            "AI_UPSTREAM_URL must be a valid http:// or https:// URL"
+        ))
+    })?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        anyhow::bail!("AI_UPSTREAM_URL 只支持 http:// 或 https://");
+        anyhow::bail!(lang.tr(
+            "AI_UPSTREAM_URL 只支持 http:// 或 https://",
+            "AI_UPSTREAM_URL must use http:// or https://"
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        anyhow::bail!("不要把密钥写在 AI_UPSTREAM_URL 里，请用 AI_UPSTREAM_KEY");
+        anyhow::bail!(lang.tr(
+            "不要把密钥写在 AI_UPSTREAM_URL 里，请用 AI_UPSTREAM_KEY",
+            "Do not put credentials in AI_UPSTREAM_URL; use AI_UPSTREAM_KEY instead"
+        ));
     }
     if url.query().is_some() || url.fragment().is_some() {
-        anyhow::bail!("AI_UPSTREAM_URL 不要带查询参数或锚点");
+        anyhow::bail!(lang.tr(
+            "AI_UPSTREAM_URL 不要带查询参数或锚点",
+            "AI_UPSTREAM_URL must not contain query parameters or fragments"
+        ));
     }
     let clean_path = url.path().trim_end_matches('/').to_string();
     url.set_path(&clean_path);
@@ -157,7 +171,10 @@ pub fn build_upstream_client(upstream_url: &str) -> anyhow::Result<Client> {
     if is_loopback_url(upstream_url) {
         b = b.no_proxy();
     }
-    b.build().map_err(|e| anyhow::anyhow!("初始化上游 AI 客户端失败：{e}"))
+    b.build().map_err(|e| match detect_cli_lang() {
+        ServerLang::Zh => anyhow::anyhow!("初始化上游 AI 客户端失败：{e}"),
+        ServerLang::En => anyhow::anyhow!("Failed to initialize upstream AI HTTP client: {e}"),
+    })
 }
 
 fn is_loopback_url(raw: &str) -> bool {
@@ -305,12 +322,16 @@ pub async fn handle_chat(
     user_id: i64,
     parsed: ClientChatReq,
     state: Arc<AppState>,
+    lang: ServerLang,
 ) -> Response<BoxedBody> {
     let (Some(ai_cfg), Some(client)) = (state.config.ai.as_ref(), state.ai_client.as_ref()) else {
         return full_json(
             StatusCode::SERVICE_UNAVAILABLE,
             &serde_json::json!({
-                "error": "这台同步服务器暂未开启云端 AI 中转",
+                "error": lang.tr(
+                    "这台同步服务器暂未开启云端 AI 中转",
+                    "Cloud AI relay is not enabled on this server",
+                ),
                 "code": "ai_disabled",
             }),
         );
@@ -318,7 +339,12 @@ pub async fn handle_chat(
     if !state.ai_limiter.allow(&format!("ai:{user_id}")) {
         return full_json(
             StatusCode::TOO_MANY_REQUESTS,
-            &serde_json::json!({ "error": "AI 请求太频繁，请稍后再试" }),
+            &serde_json::json!({
+                "error": lang.tr(
+                    "AI 请求太频繁，请稍后再试",
+                    "Too many AI requests. Please try again later.",
+                )
+            }),
         );
     }
 
@@ -332,7 +358,10 @@ pub async fn handle_chat(
         return full_json(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({
-                "error": format!("服务端未开放模型 {model}"),
+                "error": match lang {
+                    ServerLang::Zh => format!("服务端未开放模型 {model}"),
+                    ServerLang::En => format!("Model \"{model}\" is not enabled on this server"),
+                },
                 "allowed_models": ai_cfg.models,
             }),
         );
@@ -340,7 +369,9 @@ pub async fn handle_chat(
     if parsed.messages.is_empty() || parsed.messages.len() > MAX_AI_MESSAGES {
         return full_json(
             StatusCode::BAD_REQUEST,
-            &serde_json::json!({ "error": "对话消息条数不合法" }),
+            &serde_json::json!({
+                "error": lang.tr("对话消息条数不合法", "Invalid number of chat messages")
+            }),
         );
     }
     let mut total_prompt_chars = 0usize;
@@ -349,7 +380,9 @@ pub async fn handle_chat(
         if !matches!(m.role.as_str(), "system" | "user" | "assistant") {
             return full_json(
                 StatusCode::BAD_REQUEST,
-                &serde_json::json!({ "error": "消息角色不合法" }),
+                &serde_json::json!({
+                    "error": lang.tr("消息角色不合法", "Invalid message role")
+                }),
             );
         }
         if m.role == "user" && !m.content.trim().is_empty() {
@@ -360,7 +393,12 @@ pub async fn handle_chat(
     if !has_user || total_prompt_chars > MAX_AI_TOTAL_CHARS {
         return full_json(
             StatusCode::BAD_REQUEST,
-            &serde_json::json!({ "error": "提问内容为空或超出长度上限" }),
+            &serde_json::json!({
+                "error": lang.tr(
+                    "提问内容为空或超出长度上限",
+                    "Prompt is empty or exceeds the maximum length",
+                )
+            }),
         );
     }
 
@@ -370,7 +408,12 @@ pub async fn handle_chat(
         Err(_) => {
             return full_json(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &serde_json::json!({ "error": "服务端 AI 并发已满，请稍后再试" }),
+                &serde_json::json!({
+                    "error": lang.tr(
+                        "服务端 AI 并发已满，请稍后再试",
+                        "Server AI concurrency limit reached. Please try again later.",
+                    )
+                }),
             );
         }
     };
@@ -383,7 +426,16 @@ pub async fn handle_chat(
             return full_json(
                 StatusCode::PAYMENT_REQUIRED,
                 &serde_json::json!({
-                    "error": format!("云端 AI 额度已用完（0 / {} 次），请联系管理员增加额度或切换本地指南 / 自定义模型", cur.quota_limit),
+                    "error": match lang {
+                        ServerLang::Zh => format!(
+                            "云端 AI 额度已用完（0 / {} 次），请联系管理员增加额度或切换本地指南 / 自定义模型",
+                            cur.quota_limit
+                        ),
+                        ServerLang::En => format!(
+                            "Cloud AI quota exhausted (0 / {}). Contact your admin to add quota, or switch to Local Guide / Custom Model.",
+                            cur.quota_limit
+                        ),
+                    },
                     "code": "quota_exceeded",
                     "quota": cur,
                 }),
@@ -392,7 +444,9 @@ pub async fn handle_chat(
         _ => {
             return full_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &serde_json::json!({ "error": "读取云端 AI 额度失败" }),
+                &serde_json::json!({
+                    "error": lang.tr("读取云端 AI 额度失败", "Failed to read Cloud AI quota")
+                }),
             );
         }
     };
@@ -424,9 +478,15 @@ pub async fn handle_chat(
         Ok(Err(err)) => {
             guard.refund_now().await;
             let msg = if err.is_timeout() {
-                "上游大模型响应超时，已自动退还本次额度，请稍后再试"
+                lang.tr(
+                    "上游大模型响应超时，已自动退还本次额度，请稍后再试",
+                    "Upstream AI model timed out (quota refunded). Please try again later.",
+                )
             } else {
-                "服务端连不上上游大模型接口，已自动退还本次额度"
+                lang.tr(
+                    "服务端连不上上游大模型接口，已自动退还本次额度",
+                    "Server cannot reach upstream AI endpoint (quota refunded).",
+                )
             };
             return full_json(StatusCode::BAD_GATEWAY, &serde_json::json!({ "error": msg }));
         }
@@ -434,7 +494,12 @@ pub async fn handle_chat(
             guard.refund_now().await;
             return full_json(
                 StatusCode::BAD_GATEWAY,
-                &serde_json::json!({ "error": "上游大模型响应超时，已自动退还本次额度，请稍后再试" }),
+                &serde_json::json!({
+                    "error": lang.tr(
+                        "上游大模型响应超时，已自动退还本次额度，请稍后再试",
+                        "Upstream AI model timed out (quota refunded). Please try again later.",
+                    )
+                }),
             );
         }
     };
@@ -447,7 +512,10 @@ pub async fn handle_chat(
             return full_json(
                 StatusCode::BAD_GATEWAY,
                 &serde_json::json!({
-                    "error": "上游大模型鉴权失败（请联系管理员检查服务端 AI 配置或账户余额），已自动退还本次额度"
+                    "error": lang.tr(
+                        "上游大模型鉴权失败（请联系管理员检查服务端 AI 配置或账户余额），已自动退还本次额度",
+                        "Upstream AI authentication failed (contact admin to check server AI config or balance). Quota refunded.",
+                    )
                 }),
             );
         }
@@ -467,9 +535,27 @@ pub async fn handle_chat(
             .unwrap_or_default();
         let clean = sanitize_upstream_err(&upstream_msg, ai_cfg.upstream_key.as_deref().map(String::as_str));
         let msg = if clean.is_empty() {
-            format!("上游大模型返回错误（HTTP {}），已自动退还本次额度", status.as_u16())
+            match lang {
+                ServerLang::Zh => format!(
+                    "上游大模型返回错误（HTTP {}），已自动退还本次额度",
+                    status.as_u16()
+                ),
+                ServerLang::En => format!(
+                    "Upstream AI returned HTTP {} (quota refunded)",
+                    status.as_u16()
+                ),
+            }
         } else {
-            format!("上游大模型返回错误（HTTP {}）：{clean}（已退还本次额度）", status.as_u16())
+            match lang {
+                ServerLang::Zh => format!(
+                    "上游大模型返回错误（HTTP {}）：{clean}（已退还本次额度）",
+                    status.as_u16()
+                ),
+                ServerLang::En => format!(
+                    "Upstream AI returned HTTP {}: {clean} (quota refunded)",
+                    status.as_u16()
+                ),
+            }
         };
         return full_json(StatusCode::BAD_GATEWAY, &serde_json::json!({ "error": msg }));
     }
@@ -491,7 +577,12 @@ pub async fn handle_chat(
                         guard.refund_now().await;
                         return full_json(
                             StatusCode::BAD_GATEWAY,
-                            &serde_json::json!({ "error": "上游返回体积过大，已退还本次额度" }),
+                            &serde_json::json!({
+                                "error": lang.tr(
+                                    "上游返回体积过大，已退还本次额度",
+                                    "Upstream response is too large (quota refunded)",
+                                )
+                            }),
                         );
                     }
                     raw.extend_from_slice(&chunk);
@@ -501,7 +592,12 @@ pub async fn handle_chat(
                     guard.refund_now().await;
                     return full_json(
                         StatusCode::BAD_GATEWAY,
-                        &serde_json::json!({ "error": "读取上游大模型响应超时或中断，已退还本次额度" }),
+                        &serde_json::json!({
+                            "error": lang.tr(
+                                "读取上游大模型响应超时或中断，已退还本次额度",
+                                "Upstream AI response timed out or disconnected (quota refunded)",
+                            )
+                        }),
                     );
                 }
             }
@@ -520,7 +616,12 @@ pub async fn handle_chat(
             guard.refund_now().await;
             return full_json(
                 StatusCode::BAD_GATEWAY,
-                &serde_json::json!({ "error": "上游大模型未返回正文内容，已退还本次额度" }),
+                &serde_json::json!({
+                    "error": lang.tr(
+                        "上游大模型未返回正文内容，已退还本次额度",
+                        "Upstream AI returned an empty response (quota refunded)",
+                    )
+                }),
             );
         }
         let usage = parsed_chunk.and_then(|c| c.usage).unwrap_or_default();
@@ -696,7 +797,12 @@ pub async fn handle_chat(
             format!(
                 "event: quota\ndata: {}\n\nevent: error\ndata: {}\n\n",
                 quota_event_json(&snap, tt, &model),
-                serde_json::json!({"error": "上游大模型响应中途断开，上方内容已保留"}),
+                serde_json::json!({
+                    "error": lang.tr(
+                        "上游大模型响应中途断开，上方内容已保留",
+                        "Upstream AI stream disconnected; partial content above was kept",
+                    )
+                }),
             )
         } else {
             format!(

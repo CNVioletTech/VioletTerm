@@ -25,6 +25,7 @@ mod settings;
 mod shortcuts;
 
 use crate::{
+    i18n::{self, Lang},
     ssh::{self, Command, Event, Failure, Link, PendingKey, Target},
     store::{self, DEFAULT_GROUP, Host, HostStore, KnownHosts, Protocol, Settings, ShortcutStore},
     term::{Shared, TermSize},
@@ -76,6 +77,25 @@ actions!(
         PickAll
     ]
 );
+
+#[cfg(target_os = "macos")]
+pub fn refresh_menus(cx: &mut App) {
+    cx.set_menus(vec![gpui::Menu {
+        name: crate::copy::APP_NAME.into(),
+        items: vec![
+            gpui::MenuItem::action(i18n::tr("偏好设置…", "Preferences…"), OpenSettings),
+            gpui::MenuItem::separator(),
+            gpui::MenuItem::action(
+                match i18n::live() {
+                    Lang::ZhCn => format!("退出 {}", crate::copy::APP_NAME),
+                    Lang::En => format!("Quit {}", crate::copy::APP_NAME),
+                },
+                Quit,
+            ),
+        ],
+        disabled: false,
+    }]);
+}
 
 pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -191,7 +211,7 @@ impl Session {
     fn title(&self) -> &str {
         match &self.kind {
             SessionKind::Ssh(host) => &host.name,
-            SessionKind::Local { .. } => crate::copy::LOCAL_TITLE,
+            SessionKind::Local { .. } => crate::copy::get().local_title,
         }
     }
 
@@ -205,7 +225,7 @@ impl Session {
             }
             SessionKind::Ssh(host) if host.protocol == Protocol::Serial => {
                 let cfg = host.serial.clone().unwrap_or_default();
-                format!("串口 · {} · {}", host.addr, cfg.summary())
+                format!("{} · {} · {}", Protocol::Serial.label(), host.addr, cfg.summary())
             }
             SessionKind::Ssh(host) => format!("{}@{}:{}", host.user, host.addr, host.port),
             SessionKind::Local { shell } if shell.is_empty() => "localhost".into(),
@@ -283,6 +303,8 @@ pub struct AppView {
     settings: Settings,
     /// 系统现在是不是深色模式。
     system_dark: bool,
+    /// 启动时检测到的操作系统首选语言（偏好为“跟随系统”时生效）。
+    system_lang: Lang,
     /// 已经确认退出，放行窗口关闭。
     allow_close: bool,
     /// 用户点了“立即退出”或连按两次退出，不再等后台清理。
@@ -322,13 +344,17 @@ impl AppView {
             Ok(hosts) => (hosts, None),
             Err(err) => (HostStore::empty(&dir), Some(format!("{err:#}").into())),
         };
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索主机"));
+        let settings = Settings::open(&dir);
+        let system_lang = i18n::detect_system();
+        i18n::apply_language(settings.language.resolve(system_lang), cx);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(i18n::tr("搜索主机", "Search hosts"))
+        });
         let _search = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
-        let settings = Settings::open(&dir);
         let system_dark = theme::is_system_dark(window.appearance());
         cx.set_global(settings.font_size.map_or_else(FontSize::default, FontSize::clamped));
         apply_theme(settings.resolved_theme(system_dark), cx);
@@ -373,6 +399,7 @@ impl AppView {
             filter: Filter::All,
             settings,
             system_dark,
+            system_lang,
             allow_close: false,
             force_quit: false,
             quitting: None,
@@ -508,7 +535,7 @@ impl AppView {
         let on = |s: &&Session| s.supports_files() && matches!(s.status, Status::Connected);
         match self.sessions.iter().rfind(on).map(|s| s.id) {
             Some(id) => self.switch(id, Tab::Files, window, cx),
-            None => self.warn(crate::copy::FILES_NEED_HOST, window, cx),
+            None => self.warn(crate::copy::get().files_need_host, window, cx),
         }
     }
 
@@ -596,7 +623,14 @@ impl AppView {
         cx.set_global(next);
         self.settings.font_size = Some(next.0);
         if let Err(err) = self.settings.save(&store::data_dir()) {
-            self.warn(format!("字号没存下来：{err}"), window, cx);
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("字号没存下来：{err}"),
+                    Lang::En => format!("Failed to save font size: {err}"),
+                },
+                window,
+                cx,
+            );
         }
         window.refresh();
     }
@@ -812,7 +846,7 @@ impl AppView {
                                     .child(
                                         tab("home-tab".into(), home)
                                             .child(icon("house", 16., tone(home)))
-                                            .child(text("首页", 13., tone(home)))
+                                            .child(text(i18n::tr("首页", "Home"), 13., tone(home)))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.show(None, window, cx)
                                             })),
@@ -882,7 +916,7 @@ impl AppView {
                                                 .rounded(px(7.)),
                                         )
                                         .child(icon("zap", 16., p.primary))
-                                        .child(text("快速连接", 12.5, p.text))
+                                        .child(text(i18n::tr("快速连接", "Quick Connect"), 12.5, p.text))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_form(None, window, cx)
                                         })),

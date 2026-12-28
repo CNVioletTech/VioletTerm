@@ -8,6 +8,7 @@ use super::{
 use crate::{
     copy,
     files::{self, Entry, Kind, Place, Side},
+    i18n::{self, Lang},
     theme::{self, Palette},
     transfer::Answer,
 };
@@ -73,7 +74,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let now = old.as_ref().map_or("", |old| old.name.as_str());
-        let name = Self::input("名称", now, false, window, cx);
+        let name = Self::input(i18n::tr("名称", "Name"), now, false, window, cx);
         name.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -112,7 +113,11 @@ impl AppView {
         }
         let name = name.trim().to_string();
         if !files::is_good_name(&name, *side) {
-            let why = if name.is_empty() { "名称没填" } else { copy::NAME_BAD };
+            let why = if name.is_empty() {
+                i18n::tr("名称没填", "Name is required")
+            } else {
+                copy::get().name_bad
+            };
             *error = Some(why.into());
             return cx.notify();
         }
@@ -162,28 +167,42 @@ impl AppView {
 
     pub(super) fn file_dialog(&self, ask: &FileDialog, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         match ask {
             FileDialog::Name { old, name, error, working, .. } => {
-                let go = button("go", "确定");
+                let go = button("go", i18n::tr("确定", "OK"));
                 let go = if working.is_none() { go.primary() } else { go };
                 dialog(p, 400.)
                     .p(px(24.))
                     .gap(px(14.))
-                    .child(title(p, if old.is_some() { "改名" } else { "新建文件夹" }))
-                    .child(field(p, "名称", name, false).flex_none())
+                    .child(title(
+                        p,
+                        if old.is_some() {
+                            i18n::tr("改名", "Rename")
+                        } else {
+                            i18n::tr("新建文件夹", "New Folder")
+                        },
+                    ))
+                    .child(field(p, i18n::tr("名称", "Name"), name, false).flex_none())
                     .children(problem(p, error))
                     .child(self.answers(go, cx, Self::submit_file_name))
             }
             FileDialog::Delete { side, what, .. } => {
-                let (place, note) = match side {
-                    Side::Local => ("本地", copy::DELETE_LOCAL),
-                    Side::Remote => ("服务器上", copy::DELETE_REMOTE),
+                let note = match side {
+                    Side::Local => c.delete_local,
+                    Side::Remote => c.delete_remote,
+                };
+                let heading = match (i18n::live(), side) {
+                    (Lang::ZhCn, Side::Local) => format!("确定删除本地的 {} 项吗？", what.len()),
+                    (Lang::ZhCn, Side::Remote) => format!("确定删除服务器上的 {} 项吗？", what.len()),
+                    (Lang::En, Side::Local) => format!("Delete {} local item(s)?", what.len()),
+                    (Lang::En, Side::Remote) => format!("Delete {} remote item(s)?", what.len()),
                 };
                 let line = |entry: &Entry| {
                     let (sign, _) = picture(p, entry);
                     let about = match entry.kind {
-                        _ if entry.link => "链接".into(),
-                        Kind::Folder => "文件夹".into(),
+                        _ if entry.link => i18n::tr("链接", "Symlink").into(),
+                        Kind::Folder => i18n::tr("文件夹", "Folder").into(),
                         Kind::File => size(entry.size),
                         Kind::Other => "—".into(),
                     };
@@ -201,21 +220,34 @@ impl AppView {
                     .p(px(24.))
                     .gap(px(14.))
                     .child(
-                        row().gap(px(10.)).child(icon("trash", 20., p.danger)).child(
-                            title(p, format!("确定删除{place}的 {} 项吗？", what.len()))
-                                .flex_1()
-                                .min_w_0(),
-                        ),
+                        row()
+                            .gap(px(10.))
+                            .child(icon("trash", 20., p.danger))
+                            .child(title(p, heading).flex_1().min_w_0()),
                     )
                     .child(text(note, 13., p.text_2))
                     .child(
                         tray(p)
                             .children(what.iter().take(listed).map(line))
                             .when(rest > 0, |this| {
-                                this.child(text(format!("还有 {rest} 项"), 12., p.text_3).pt(px(4.)))
+                                this.child(
+                                    text(
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("还有 {rest} 项"),
+                                            Lang::En => format!("and {rest} more"),
+                                        },
+                                        12.,
+                                        p.text_3,
+                                    )
+                                    .pt(px(4.)),
+                                )
                             }),
                     )
-                    .child(self.answers(button("go", "删除").danger(), cx, Self::delete_files))
+                    .child(self.answers(
+                        button("go", i18n::tr("删除", "Delete")).danger(),
+                        cx,
+                        Self::delete_files,
+                    ))
             }
         }
     }
@@ -223,6 +255,7 @@ impl AppView {
     /// 同名文件的询问。只在正看着文件管理、又没有别的弹窗时出来，不打断终端里打字。
     pub(super) fn question_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = theme::current(cx);
+        let c = copy::get();
         let session = self.session(self.active?)?;
         if session.tab != Tab::Files || self.has_modal() || self.menu.is_some() {
             return None;
@@ -232,17 +265,33 @@ impl AppView {
         let (asked, up) = state.asking_about()?;
         let (number, question) = (asked.number, &asked.question);
         let all = state.same_for_all == Some(number);
-        let (there, going) = if up { ("服务器上", "要上传的") } else { ("本地", "要下载的") };
-        let line = |label: String, entry: &Entry| {
+        let (title_text, going_label, existing_label) = if up {
+            (
+                i18n::tr("服务器上已有同名文件", "File already exists on server"),
+                i18n::tr("要上传的", "Uploading"),
+                i18n::tr("服务器上的", "On server"),
+            )
+        } else {
+            (
+                i18n::tr("本地已有同名文件", "File already exists locally"),
+                i18n::tr("要下载的", "Downloading"),
+                i18n::tr("本地已有的", "Existing local"),
+            )
+        };
+        let prompt = match i18n::live() {
+            Lang::ZhCn => format!("{} 已经在目标文件夹里，要怎么处理？", question.from.name),
+            Lang::En => format!("\"{}\" already exists in the destination folder. What would you like to do?", question.from.name),
+        };
+        let line = |label: &'static str, entry: &Entry| {
             row()
                 .h(px(24.))
-                .child(text(label, 12.5, p.text_3).flex_none().w(px(88.)))
+                .child(text(label, 12.5, p.text_3).flex_none().w(px(104.)))
                 .child(text(size(entry.size), 12.5, p.text).flex_1())
                 .child(text(time(entry.modified), 12.5, p.text_2).flex_none())
         };
-        let choose = |label: &'static str, answer: Answer| {
+        let choose = |id: &'static str, label: &'static str, answer: Answer| {
             let files = files.clone();
-            button(label, label).on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+            button(id, label).on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                 // 手快连点两下，第二下不能算到下一个文件头上。
                 if event.click_count() < 2 {
                     files.update(cx, |files, cx| files.answer(number, answer, cx));
@@ -253,28 +302,24 @@ impl AppView {
         let tick = files.clone();
         Some(overlay(
             p,
-            dialog(p, 440.)
+            dialog(p, 460.)
                 .p(px(24.))
                 .gap(px(14.))
                 .child(
                     row()
                         .gap(px(10.))
                         .child(icon("files", 20., p.primary))
-                        .child(title(p, format!("{there}已有同名文件"))),
+                        .child(title(p, title_text)),
                 )
-                .child(text(
-                    format!("{} 已经在目标文件夹里，要怎么处理？", question.from.name),
-                    13.,
-                    p.text_2,
-                ))
+                .child(text(prompt, 13., p.text_2))
                 .child(
                     tray(p)
-                        .child(line(going.into(), &question.from))
-                        .child(line(format!("{there}{}", if up { "的" } else { "已有的" }), &question.there)),
+                        .child(line(going_label, &question.from))
+                        .child(line(existing_label, &question.there)),
                 )
                 .child(
                     Checkbox::new("same-for-all")
-                        .label(copy::SAME_FOR_ALL)
+                        .label(c.same_for_all)
                         .checked(all)
                         .text_size(px(13.))
                         .on_click(cx.listener(move |_, on: &bool, _, cx| {
@@ -287,9 +332,9 @@ impl AppView {
                     row()
                         .justify_end()
                         .gap(px(10.))
-                        .child(choose("跳过", Answer::Skip).build(p))
-                        .child(choose("都保留", Answer::KeepBoth).build(p))
-                        .child(choose("覆盖", Answer::Overwrite).primary().build(p)),
+                        .child(choose("skip", i18n::tr("跳过", "Skip"), Answer::Skip).build(p))
+                        .child(choose("keep-both", i18n::tr("都保留", "Keep Both"), Answer::KeepBoth).build(p))
+                        .child(choose("overwrite", i18n::tr("覆盖", "Overwrite"), Answer::Overwrite).primary().build(p)),
                 ),
         ))
     }

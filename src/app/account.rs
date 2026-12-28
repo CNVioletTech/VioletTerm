@@ -190,24 +190,31 @@ fn format_bytes(n: usize) -> String {
 
 fn format_sync_time(ts: u64) -> String {
     if ts == 0 {
-        return "尚未同步".into();
+        return i18n::tr("尚未同步", "Never synced").into();
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let diff = now.saturating_sub(ts);
     if diff < 60 {
-        return "刚刚".into();
+        return i18n::tr("刚刚", "Just now").into();
     }
     if diff < 3600 {
-        return format!("{} 分钟前", diff / 60);
+        let mins = diff / 60;
+        return match i18n::live() {
+            Lang::ZhCn => format!("{mins} 分钟前"),
+            Lang::En => format!("{mins}m ago"),
+        };
     }
     if let Ok(t) = jiff::Timestamp::from_second(ts as i64) {
         let zone = jiff::tz::TimeZone::system();
         let local = t.to_zoned_datetime(zone.clone());
         let today = jiff::Timestamp::now().to_zoned_datetime(zone).date();
         if local.date() == today {
-            return format!("今天 {:02}:{:02}", local.hour(), local.minute());
+            return match i18n::live() {
+                Lang::ZhCn => format!("今天 {:02}:{:02}", local.hour(), local.minute()),
+                Lang::En => format!("Today {:02}:{:02}", local.hour(), local.minute()),
+            };
         }
         return format!(
             "{:02}-{:02} {:02}:{:02}",
@@ -217,18 +224,23 @@ fn format_sync_time(ts: u64) -> String {
             local.minute()
         );
     }
-    format!("{} 小时前", diff / 3600)
+    let hrs = diff / 3600;
+    match i18n::live() {
+        Lang::ZhCn => format!("{hrs} 小时前"),
+        Lang::En => format!("{hrs}h ago"),
+    }
 }
 
 fn pill(_p: &Palette, icon_name: Option<&str>, label: impl Into<SharedString>, bg: u32, fg: u32) -> Div {
     row()
+        .flex_none()
         .h(px(22.))
         .px(px(9.))
         .gap(px(5.))
         .rounded_full()
         .bg(rgb(bg))
         .when_some(icon_name, |this, ic| this.child(icon(ic, 12., fg)))
-        .child(text(label, 11.5, fg).font_weight(FontWeight::MEDIUM))
+        .child(text(label, 11.5, fg).font_weight(FontWeight::MEDIUM).whitespace_nowrap())
 }
 
 impl AppView {
@@ -273,7 +285,11 @@ impl AppView {
                     .rounded(px(8.))
                     .when(modal_on, |this| this.bg(rgb(p.active)))
                     .child(icon("user", 16., if modal_on { p.primary } else { p.text_2 }))
-                    .child(text("个人中心", 12.5, if modal_on { p.primary } else { p.text })),
+                    .child(text(
+                        i18n::tr("个人中心", "Account"),
+                        12.5,
+                        if modal_on { p.primary } else { p.text },
+                    )),
             )
             .on_click(cx.listener(|this, _, window, cx| this.open_account(window, cx)))
         }
@@ -288,16 +304,46 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AuthForm {
         let server_url = Self::input(
-            "例如 https://sync.example.com",
+            i18n::tr("例如 https://sync.example.com", "e.g. https://sync.example.com"),
             server_url,
             false,
             window,
             cx,
         );
-        let email = Self::input("例如 you@example.com", email, false, window, cx);
-        let password = Self::input("输入登录密码（注册至少 8 位）", "", true, window, cx);
-        let confirm_password = Self::input("再次输入密码", "", true, window, cx);
-        let invite_code = Self::input("如服务端设置了邀请码请填写", "", false, window, cx);
+        let email = Self::input(
+            i18n::tr("例如 you@example.com", "e.g. you@example.com"),
+            email,
+            false,
+            window,
+            cx,
+        );
+        let password = Self::input(
+            i18n::tr(
+                "输入登录密码（注册至少 8 位）",
+                "Enter password (min 8 chars to sign up)",
+            ),
+            "",
+            true,
+            window,
+            cx,
+        );
+        let confirm_password = Self::input(
+            i18n::tr("再次输入密码", "Re-enter password"),
+            "",
+            true,
+            window,
+            cx,
+        );
+        let invite_code = Self::input(
+            i18n::tr(
+                "如服务端设置了邀请码请填写",
+                "Required if server uses an invite code",
+            ),
+            "",
+            false,
+            window,
+            cx,
+        );
         let mut _subs = Vec::new();
         for (idx, inp) in [
             &server_url,
@@ -349,8 +395,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PassphraseForm {
-        let passphrase = Self::input("至少 10 位，建议大小写字母 + 数字 + 符号", "", true, window, cx);
-        let confirm = Self::input("再次输入同步主口令", "", true, window, cx);
+        let passphrase = Self::input(
+            i18n::tr(
+                "至少 10 位，建议大小写字母 + 数字 + 符号",
+                "At least 10 chars (mix letters, numbers & symbols)",
+            ),
+            "",
+            true,
+            window,
+            cx,
+        );
+        let confirm = Self::input(
+            i18n::tr("再次输入同步主口令", "Re-enter sync passphrase"),
+            "",
+            true,
+            window,
+            cx,
+        );
         let mut _subs = Vec::new();
         for inp in [&passphrase, &confirm] {
             _subs.push(cx.subscribe_in(
@@ -385,7 +446,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> UnlockForm {
-        let passphrase = Self::input("输入你设置过的同步主口令", "", true, window, cx);
+        let passphrase = Self::input(
+            i18n::tr("输入你设置过的同步主口令", "Enter your sync passphrase"),
+            "",
+            true,
+            window,
+            cx,
+        );
         let sub = cx.subscribe_in(
             &passphrase,
             window,
@@ -557,13 +624,22 @@ impl AppView {
         };
         if is_register {
             if pw.chars().count() < 8 {
-                return self.set_account_error("登录密码至少需要 8 位", cx);
+                return self.set_account_error(
+                    i18n::tr(
+                        "登录密码至少需要 8 位",
+                        "Password must be at least 8 characters",
+                    ),
+                    cx,
+                );
             }
             if pw != confirm_pw {
-                return self.set_account_error("两次输入的密码不一致", cx);
+                return self.set_account_error(
+                    i18n::tr("两次输入的密码不一致", "Passwords do not match"),
+                    cx,
+                );
             }
         } else if pw.is_empty() {
-            return self.set_account_error("请填写登录密码", cx);
+            return self.set_account_error(i18n::tr("请填写登录密码", "Enter your password"), cx);
         }
 
         let op_id = match &mut self.dialog {
@@ -571,7 +647,14 @@ impl AppView {
                 modal.cancel_inflight();
                 modal.error = None;
                 modal.info = None;
-                modal.busy = Some(if is_register { "正在注册账号…" } else { "正在登录…" }.into());
+                modal.busy = Some(
+                    if is_register {
+                        i18n::tr("正在注册账号…", "Creating account…")
+                    } else {
+                        i18n::tr("正在登录…", "Signing in…")
+                    }
+                    .into(),
+                );
                 modal.op_gen
             }
             _ => return,
@@ -633,7 +716,13 @@ impl AppView {
                     }
                     modal.busy = None;
                     modal.abort = None;
-                    modal.error = Some("登录成功，但没能把登录令牌存进系统钥匙串，请检查系统钥匙串权限".into());
+                    modal.error = Some(
+                        i18n::tr(
+                            "登录成功，但没能把登录令牌存进系统钥匙串，请检查系统钥匙串权限",
+                            "Signed in, but failed to save the session token to your OS keychain. Check keychain permissions.",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                 });
                 return;
@@ -686,9 +775,15 @@ impl AppView {
                         modal.view = AccountView::Overview;
                         modal.info = Some(
                             if is_register {
-                                "注册并登录成功，点「开启云同步」设置端到端加密主口令"
+                                i18n::tr(
+                                    "注册并登录成功，点「开启云同步」设置端到端加密主口令",
+                                    "Account created. Click \"Enable Sync\" to set your encryption passphrase.",
+                                )
                             } else {
-                                "登录成功，云端尚未建立加密备份"
+                                i18n::tr(
+                                    "登录成功，云端尚未建立加密备份",
+                                    "Signed in. No cloud backup has been created yet.",
+                                )
                             }
                             .into(),
                         );
@@ -745,7 +840,14 @@ impl AppView {
                         Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
                         _ => {
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.handle_sync_unauthorized("未找到系统钥匙串里的登录令牌，请重新登录", window, cx);
+                                this.handle_sync_unauthorized(
+                                    i18n::tr(
+                                        "未找到系统钥匙串里的登录令牌，请重新登录",
+                                        "Session token not found in OS keychain. Please sign in again.",
+                                    ),
+                                    window,
+                                    cx,
+                                );
                             });
                             return;
                         }
@@ -927,7 +1029,10 @@ impl AppView {
                 payload.proxies.clone(),
                 payload.forwards.clone(),
             )
-            .map_err(|err| format!("写入同步主机库失败：{err}"))?;
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("写入同步主机库失败：{err}"),
+                Lang::En => format!("Failed to save synced hosts: {err}"),
+            })?;
         // 从云端成功恢复后，解除原 hosts.json 损坏保护。
         self.broken = None;
         // 同步重排主机编号后，把当前仍开着的会话里的 host.id 对齐到新编号（若云端已删则归零防串号）。
@@ -962,7 +1067,10 @@ impl AppView {
         }
         self.shortcuts
             .replace_all(payload.shortcuts.clone())
-            .map_err(|err| format!("写入同步快捷命令失败：{err}"))?;
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("写入同步快捷命令失败：{err}"),
+                Lang::En => format!("Failed to save synced snippets: {err}"),
+            })?;
         payload.settings.apply_into(&mut self.settings);
         if self.settings.ai.mode == crate::store::AiMode::Cloud
             && (!self.settings.sync.is_logged_in()
@@ -1062,7 +1170,13 @@ impl AppView {
                 modal.cancel_inflight();
                 modal.error = None;
                 modal.info = None;
-                modal.busy = Some("正在与云端核对加密仓库…".into());
+                modal.busy = Some(
+                    i18n::tr(
+                        "正在与云端核对加密仓库…",
+                        "Checking encrypted cloud vault…",
+                    )
+                    .into(),
+                );
                 modal.op_gen
             }
             _ => return,
@@ -1078,7 +1192,14 @@ impl AppView {
                         Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
                         _ => {
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.handle_sync_unauthorized("登录已失效，请重新登录", window, cx);
+                                this.handle_sync_unauthorized(
+                                    i18n::tr(
+                                        "登录已失效，请重新登录",
+                                        "Session expired. Please sign in again.",
+                                    ),
+                                    window,
+                                    cx,
+                                );
                             });
                             return;
                         }
@@ -1138,7 +1259,11 @@ impl AppView {
                     // 云端还没有仓库
                     if broken_local {
                         return Err(SyncError::Message(
-                            "本机主机列表文件损坏，已禁止自动上传以免覆盖云端".into(),
+                            i18n::tr(
+                                "本机主机列表文件损坏，已禁止自动上传以免覆盖云端",
+                                "Local host list is corrupted; upload disabled to protect cloud data",
+                            )
+                            .into(),
                         ));
                     }
                     let Some(key) = cached_key else {
@@ -1151,7 +1276,11 @@ impl AppView {
                         sync_crypto::encrypt_payload(&key_for_enc, &email_c, &payload_c, include_secrets)
                     })
                     .await
-                    .map_err(|_| SyncError::Message("加密任务异常中断".into()))?
+                    .map_err(|_| {
+                        SyncError::Message(
+                            i18n::tr("加密任务异常中断", "Encryption task was interrupted").into(),
+                        )
+                    })?
                     .map_err(SyncError::Message)?;
                     let body = PutVaultBody {
                         base_version: 0,
@@ -1204,7 +1333,11 @@ impl AppView {
                     sync_crypto::decrypt_payload(&d_key, &email_c, &nonce, &cipher, inc_sec)
                 })
                 .await
-                .map_err(|_| SyncError::Message("解密任务异常中断".into()))?
+                .map_err(|_| {
+                    SyncError::Message(
+                        i18n::tr("解密任务异常中断", "Decryption task was interrupted").into(),
+                    )
+                })?
                 {
                     Ok(p) => p,
                     Err(_) => return Ok(SyncStepOutcome::NeedUnlock(remote)),
@@ -1240,7 +1373,11 @@ impl AppView {
                 // 仅本机有改动：若主机文件损坏则拒绝上传，防止空表覆盖云端。
                 if broken_local {
                     return Err(SyncError::Message(
-                        "本机主机列表文件损坏，已禁止自动上传以免覆盖云端；你可以选择从云端拉取恢复".into(),
+                        i18n::tr(
+                            "本机主机列表文件损坏，已禁止自动上传以免覆盖云端；你可以选择从云端拉取恢复",
+                            "Local host list is corrupted; upload disabled. You can restore from the cloud backup instead.",
+                        )
+                        .into(),
                     ));
                 }
 
@@ -1252,7 +1389,11 @@ impl AppView {
                     sync_crypto::encrypt_payload(&key_enc, &email_c, &payload_c, include_secrets)
                 })
                 .await
-                .map_err(|_| SyncError::Message("加密任务异常中断".into()))?
+                .map_err(|_| {
+                    SyncError::Message(
+                        i18n::tr("加密任务异常中断", "Encryption task was interrupted").into(),
+                    )
+                })?
                 .map_err(SyncError::Message)?;
                 let body = PutVaultBody {
                     base_version: remote.version,
@@ -1361,7 +1502,11 @@ impl AppView {
                                 modal.abort = None;
                                 modal.view = AccountView::Overview;
                                 modal.info = Some(
-                                    "云端加密仓库已被清空，请再次点击「开启云同步」重新上传".into(),
+                                    i18n::tr(
+                                        "云端加密仓库已被清空，请再次点击「开启云同步」重新上传",
+                                        "Cloud vault was cleared. Click \"Enable Sync\" again to re-upload.",
+                                    )
+                                    .into(),
                                 );
                             }
                         }
@@ -1380,7 +1525,10 @@ impl AppView {
                                 modal.busy = None;
                                 modal.abort = None;
                                 modal.view = AccountView::Overview;
-                                modal.info = Some("本机数据已是最新，无需上传或下载".into());
+                                modal.info = Some(
+                                    i18n::tr("本机数据已是最新，无需上传或下载", "Already up to date")
+                                        .into(),
+                                );
                             }
                         }
                         SyncStepOutcome::Uploaded(meta, key, fp) => {
@@ -1392,7 +1540,13 @@ impl AppView {
                                 modal.busy = None;
                                 modal.abort = None;
                                 modal.view = AccountView::Overview;
-                                modal.info = Some(format!("已加密同步到云端（版本 v{ver}）").into());
+                                modal.info = Some(
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("已加密同步到云端（版本 v{ver}）"),
+                                        Lang::En => format!("Encrypted and synced to cloud (v{ver})"),
+                                    }
+                                    .into(),
+                                );
                             }
                         }
                         SyncStepOutcome::DownloadOnly(remote, remote_payload, key) => {
@@ -1421,7 +1575,15 @@ impl AppView {
                                     modal.abort = None;
                                     modal.view = AccountView::Overview;
                                     modal.info = Some(
-                                        format!("已从云端解密并更新至版本 v{ver}（已自动备份原配置）").into(),
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!(
+                                                "已从云端解密并更新至版本 v{ver}（已自动备份原配置）"
+                                            ),
+                                            Lang::En => format!(
+                                                "Decrypted and updated to v{ver} (local backup saved)"
+                                            ),
+                                        }
+                                        .into(),
                                     );
                                 }
                             }
@@ -1617,7 +1779,13 @@ impl AppView {
     /// 提交「设置 / 修改 / 重建 同步主口令」并加密上传。
     pub(super) fn submit_set_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.broken.is_some() {
-            return self.set_account_error("本机主机列表文件损坏，请先修复或从云端恢复后再上传", cx);
+            return self.set_account_error(
+                i18n::tr(
+                    "本机主机列表文件损坏，请先修复或从云端恢复后再上传",
+                    "Local host list is corrupted. Repair it or restore from cloud before uploading.",
+                ),
+                cx,
+            );
         }
         let (changing, force_rebuild, pw, confirm, remember) = match &self.dialog {
             Some(Dialog::Account(modal)) => {
@@ -1641,7 +1809,10 @@ impl AppView {
             return self.set_account_error(err, cx);
         }
         if pw != confirm {
-            return self.set_account_error("两次输入的主口令不一致", cx);
+            return self.set_account_error(
+                i18n::tr("两次输入的主口令不一致", "Passphrases do not match"),
+                cx,
+            );
         }
 
         let url = self.settings.sync.server_url.clone();
@@ -1663,7 +1834,13 @@ impl AppView {
             Some(Dialog::Account(modal)) => {
                 modal.cancel_inflight();
                 modal.error = None;
-                modal.busy = Some("正在生成本机密钥并加密上传…".into());
+                modal.busy = Some(
+                    i18n::tr(
+                        "正在生成本机密钥并加密上传…",
+                        "Deriving local key and encrypting…",
+                    )
+                    .into(),
+                );
                 modal.op_gen
             }
             _ => return,
@@ -1678,7 +1855,14 @@ impl AppView {
                         Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
                         _ => {
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.handle_sync_unauthorized("登录已失效，请重新登录", window, cx);
+                                this.handle_sync_unauthorized(
+                                    i18n::tr(
+                                        "登录已失效，请重新登录",
+                                        "Session expired. Please sign in again.",
+                                    ),
+                                    window,
+                                    cx,
+                                );
                             });
                             return;
                         }
@@ -1720,7 +1904,11 @@ impl AppView {
                     sync_crypto::derive_key(&pw_bg, &salt_c, &kdf_c)
                 })
                 .await
-                .map_err(|_| SyncError::Message("派生密钥失败".into()))?
+                .map_err(|_| {
+                    SyncError::Message(
+                        i18n::tr("派生密钥失败", "Failed to derive encryption key").into(),
+                    )
+                })?
                 .map_err(SyncError::Message)?;
 
                 let d_enc = derived.clone();
@@ -1729,7 +1917,11 @@ impl AppView {
                     sync_crypto::encrypt_payload(&d_enc, &email_c, &local_payload, include_secrets)
                 })
                 .await
-                .map_err(|_| SyncError::Message("加密同步数据失败".into()))?
+                .map_err(|_| {
+                    SyncError::Message(
+                        i18n::tr("加密同步数据失败", "Failed to encrypt sync data").into(),
+                    )
+                })?
                 .map_err(SyncError::Message)?;
 
                 let body = PutVaultBody {
@@ -1785,7 +1977,11 @@ impl AppView {
                                 modal.abort = None;
                                 modal.view = AccountView::Overview;
                                 modal.error = Some(
-                                    "云端已被其他设备更新，请先同步最新数据后再修改主口令".into(),
+                                    i18n::tr(
+                                        "云端已被其他设备更新，请先同步最新数据后再修改主口令",
+                                        "Cloud vault was updated by another device. Sync first before changing your passphrase.",
+                                    )
+                                    .into(),
                                 );
                                 window.focus(&this.dialog_focus, cx);
                                 cx.notify();
@@ -1798,7 +1994,11 @@ impl AppView {
                                 modal.busy = None;
                                 modal.abort = None;
                                 modal.error = Some(
-                                    "云端已存在其他设备上传的加密仓库，请先输入原主口令解锁或重建".into(),
+                                    i18n::tr(
+                                        "云端已存在其他设备上传的加密仓库，请先输入原主口令解锁或重建",
+                                        "An encrypted vault already exists on the server. Unlock with your existing passphrase or rebuild.",
+                                    )
+                                    .into(),
                                 );
                                 modal.view = AccountView::Unlock(uf);
                                 cx.notify();
@@ -1817,7 +2017,13 @@ impl AppView {
                             modal.busy = None;
                             modal.abort = None;
                             modal.view = AccountView::Overview;
-                            modal.info = Some("云端仓库已被清空，请重试设置同步主口令".into());
+                            modal.info = Some(
+                                i18n::tr(
+                                    "云端仓库已被清空，请重试设置同步主口令",
+                                    "Cloud vault was cleared. Please try setting your passphrase again.",
+                                )
+                                .into(),
+                            );
                             window.focus(&this.dialog_focus, cx);
                             cx.notify();
                         }
@@ -1857,11 +2063,20 @@ impl AppView {
                             modal.view = AccountView::Overview;
                             modal.info = Some(
                                 if force_rebuild {
-                                    format!("已用新主口令重建云端仓库（版本 v{ver}）")
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("已用新主口令重建云端仓库（版本 v{ver}）"),
+                                        Lang::En => format!("Cloud vault rebuilt with new passphrase (v{ver})"),
+                                    }
                                 } else if changing {
-                                    format!("主口令已更新并重新加密上传（版本 v{ver}）")
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("主口令已更新并重新加密上传（版本 v{ver}）"),
+                                        Lang::En => format!("Passphrase updated and vault re-encrypted (v{ver})"),
+                                    }
                                 } else {
-                                    format!("端到端加密已启用，首次同步完成（版本 v{ver}）")
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("端到端加密已启用，首次同步完成（版本 v{ver}）"),
+                                        Lang::En => format!("End-to-end encryption enabled; initial sync complete (v{ver})"),
+                                    }
                                 }
                                 .into(),
                             );
@@ -1898,7 +2113,10 @@ impl AppView {
             _ => return,
         };
         if pw.is_empty() {
-            return self.set_account_error("请输入同步主口令", cx);
+            return self.set_account_error(
+                i18n::tr("请输入同步主口令", "Enter your sync passphrase"),
+                cx,
+            );
         }
 
         let url = self.settings.sync.server_url.clone();
@@ -1918,7 +2136,13 @@ impl AppView {
             Some(Dialog::Account(modal)) => {
                 modal.cancel_inflight();
                 modal.error = None;
-                modal.busy = Some("正在验证主口令并解密云端数据…".into());
+                modal.busy = Some(
+                    i18n::tr(
+                        "正在验证主口令并解密云端数据…",
+                        "Verifying passphrase and decrypting…",
+                    )
+                    .into(),
+                );
                 modal.op_gen
             }
             _ => return,
@@ -1933,7 +2157,14 @@ impl AppView {
                         Ok(Ok(Some(t))) if !t.is_empty() => Zeroizing::new(t),
                         _ => {
                             let _ = this.update_in(cx, |this, window, cx| {
-                                this.handle_sync_unauthorized("登录已失效，请重新登录", window, cx);
+                                this.handle_sync_unauthorized(
+                                    i18n::tr(
+                                        "登录已失效，请重新登录",
+                                        "Session expired. Please sign in again.",
+                                    ),
+                                    window,
+                                    cx,
+                                );
                             });
                             return;
                         }
@@ -1972,7 +2203,9 @@ impl AppView {
                     sync_crypto::derive_key(&pw_bg, &salt, &kdf)
                 })
                 .await
-                .map_err(|_| "派生解密密钥失败".to_string())??;
+                .map_err(|_| {
+                    i18n::tr("派生解密密钥失败", "Failed to derive decryption key").to_string()
+                })??;
 
                 let d_dec = derived.clone();
                 let nonce = remote_bg.nonce_b64.clone();
@@ -1982,7 +2215,7 @@ impl AppView {
                     sync_crypto::decrypt_payload(&d_dec, &email_bg, &nonce, &cipher, inc_sec)
                 })
                 .await
-                .map_err(|_| "解密任务中断".to_string())??;
+                .map_err(|_| i18n::tr("解密任务中断", "Decryption task was interrupted").to_string())??;
                 Ok::<_, String>((derived, remote_payload))
             });
 
@@ -2058,7 +2291,13 @@ impl AppView {
                         modal.busy = None;
                         modal.abort = None;
                         modal.view = AccountView::Overview;
-                        modal.info = Some("已解锁，本机数据与云端一致".into());
+                        modal.info = Some(
+                            i18n::tr(
+                                "已解锁，本机数据与云端一致",
+                                "Unlocked. Local data matches the cloud vault.",
+                            )
+                            .into(),
+                        );
                         window.focus(&this.dialog_focus, cx);
                     }
                 } else if !local_dirty {
@@ -2080,7 +2319,13 @@ impl AppView {
                             modal.busy = None;
                             modal.abort = None;
                             modal.view = AccountView::Overview;
-                            modal.info = Some(format!("解锁成功，已同步云端版本 v{ver}").into());
+                            modal.info = Some(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("解锁成功，已同步云端版本 v{ver}"),
+                                    Lang::En => format!("Unlocked and synced cloud version v{ver}"),
+                                }
+                                .into(),
+                            );
                             window.focus(&this.dialog_focus, cx);
                         }
                     }
@@ -2171,7 +2416,10 @@ impl AppView {
         };
         if choice != ConflictChoice::Cloud && self.broken.is_some() {
             return self.set_account_error(
-                "本机主机列表文件损坏，当前只允许选择「以云端为准」进行恢复",
+                i18n::tr(
+                    "本机主机列表文件损坏，当前只允许选择「以云端为准」进行恢复",
+                    "Local host list is corrupted. Choose \"Use Cloud\" to recover.",
+                ),
                 cx,
             );
         }
@@ -2202,7 +2450,15 @@ impl AppView {
                 modal.view = AccountView::Overview;
                 modal.error = None;
                 modal.info = Some(
-                    format!("已按云端版本 v{ver} 更新本机（原配置已自动备份在 sync-backups）").into(),
+                    match i18n::live() {
+                        Lang::ZhCn => format!(
+                            "已按云端版本 v{ver} 更新本机（原配置已自动备份在 sync-backups）"
+                        ),
+                        Lang::En => format!(
+                            "Updated local config to cloud v{ver} (backup saved in sync-backups)"
+                        ),
+                    }
+                    .into(),
                 );
             }
             cx.notify();
@@ -2229,7 +2485,9 @@ impl AppView {
             Some(Dialog::Account(modal)) => {
                 modal.cancel_inflight();
                 modal.error = None;
-                modal.busy = Some("正在加密并推送到云端…".into());
+                modal.busy = Some(
+                    i18n::tr("正在加密并推送到云端…", "Encrypting and uploading to cloud…").into(),
+                );
                 modal.op_gen
             }
             _ => return,
@@ -2254,7 +2512,11 @@ impl AppView {
                 )
             })
             .await
-            .map_err(|_| SyncError::Message("加密任务中断".into()))?
+            .map_err(|_| {
+                SyncError::Message(
+                    i18n::tr("加密任务中断", "Encryption task was interrupted").into(),
+                )
+            })?
             .map_err(SyncError::Message)?;
             let body = PutVaultBody {
                 base_version: remote_ver,
@@ -2297,7 +2559,13 @@ impl AppView {
                         modal.busy = None;
                         modal.abort = None;
                         modal.view = AccountView::Overview;
-                        modal.error = Some("云端仓库已被清空，请返回重新同步".into());
+                        modal.error = Some(
+                            i18n::tr(
+                                "云端仓库已被清空，请返回重新同步",
+                                "Cloud vault was cleared. Return and sync again.",
+                            )
+                            .into(),
+                        );
                         cx.notify();
                     }
                 }
@@ -2307,7 +2575,13 @@ impl AppView {
                     {
                         modal.busy = None;
                         modal.abort = None;
-                        modal.error = Some("刚才又有其他设备更新了云端，请返回再点一次「立即同步」".into());
+                        modal.error = Some(
+                            i18n::tr(
+                                "刚才又有其他设备更新了云端，请返回再点一次「立即同步」",
+                                "Another device just updated the cloud vault. Go back and click \"Sync Now\" again.",
+                            )
+                            .into(),
+                        );
                         cx.notify();
                     }
                 }
@@ -2340,9 +2614,15 @@ impl AppView {
                         modal.view = AccountView::Overview;
                         modal.info = Some(
                             if choice == ConflictChoice::Merge {
-                                format!("已完成智能合并并上传至版本 v{ver}")
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("已完成智能合并并上传至版本 v{ver}"),
+                                    Lang::En => format!("Smart merge completed and uploaded (v{ver})"),
+                                }
                             } else {
-                                format!("已用本机配置覆盖云端（版本 v{ver}）")
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("已用本机配置覆盖云端（版本 v{ver}）"),
+                                    Lang::En => format!("Cloud vault overwritten with local config (v{ver})"),
+                                }
                             }
                             .into(),
                         );
@@ -2377,7 +2657,13 @@ impl AppView {
             let _ = secret::enqueue(move || pslot.delete());
         }
         if let Some(Dialog::Account(modal)) = &mut self.dialog {
-            modal.info = Some("已锁定本机同步密钥，下次同步需重新输入主口令".into());
+            modal.info = Some(
+                i18n::tr(
+                    "已锁定本机同步密钥，下次同步需重新输入主口令",
+                    "Local sync key locked. Enter your passphrase next time you sync.",
+                )
+                .into(),
+            );
             modal.error = None;
         }
         let _ = window;
@@ -2433,10 +2719,16 @@ impl AppView {
             modal.cancel_inflight();
             modal.view = AccountView::Auth(form);
             modal.error = None;
-            modal.info = Some("已退出登录，本机保存的主机和配置不受影响".into());
+            modal.info = Some(
+                i18n::tr(
+                    "已退出登录，本机保存的主机和配置不受影响",
+                    "Signed out. Your local hosts and settings remain intact.",
+                )
+                .into(),
+            );
         }
         let note = Notification::new()
-            .message("已退出云同步账号")
+            .message(i18n::tr("已退出云同步账号", "Signed out of sync account"))
             .with_type(NotificationType::Info);
         window.push_notification(note, cx);
         cx.notify();
@@ -2454,9 +2746,15 @@ impl AppView {
         if let Some(Dialog::Account(modal)) = &mut self.dialog {
             modal.info = Some(
                 if on {
-                    "已开启加密同步密码与密钥库，点「立即同步」生效"
+                    i18n::tr(
+                        "已开启加密同步密码与密钥库，点「立即同步」生效",
+                        "Encrypted password & key sync enabled. Click \"Sync Now\" to apply.",
+                    )
                 } else {
-                    "已关闭同步密码与密钥库，下次同步将不再上传密码"
+                    i18n::tr(
+                        "已关闭同步密码与密钥库，下次同步将不再上传密码",
+                        "Password & key sync disabled. Future syncs will exclude secrets.",
+                    )
                 }
                 .into(),
             );
@@ -2478,7 +2776,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         match &modal.view {
-            AccountView::Auth(form) => self.render_auth_modal(modal, form, cx),
+            AccountView::Auth(form) => self.render_auth_modal(modal, form, window, cx),
             AccountView::Overview => self.render_overview_modal(modal, window, cx),
             AccountView::SetPassphrase(form) => self.render_set_passphrase_modal(modal, form, cx),
             AccountView::Unlock(form) => self.render_unlock_modal(modal, form, cx),
@@ -2493,6 +2791,7 @@ impl AppView {
         &self,
         modal: &AccountModal,
         form: &AuthForm,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::current(cx);
@@ -2518,7 +2817,7 @@ impl AppView {
                 row()
                     .gap(px(5.))
                     .child(Spinner::new().small())
-                    .child(text("检测中…", 11.5, p.text_3))
+                    .child(text(i18n::tr("检测中…", "Checking…"), 11.5, p.text_3))
                     .into_any_element(),
             ),
             Some(HealthState::Online {
@@ -2527,9 +2826,13 @@ impl AppView {
                 ..
             }) => {
                 let msg = if form.is_register && !allow_register {
-                    "服务在线（已关闭公开注册）".to_string()
+                    i18n::tr("服务在线（已关闭公开注册）", "Online (registration closed)")
+                        .to_string()
                 } else {
-                    format!("服务在线 · {latency_ms} ms")
+                    match i18n::live() {
+                        Lang::ZhCn => format!("服务在线 · {latency_ms} ms"),
+                        Lang::En => format!("Online · {latency_ms} ms"),
+                    }
                 };
                 let fg = if form.is_register && !allow_register {
                     p.warn_text
@@ -2562,13 +2865,19 @@ impl AppView {
             None => None,
         };
         let busy = modal.is_busy();
-        let height = if form.is_register {
+        let base_height = if form.is_register {
             if show_invite { 564. } else { 520. }
         } else {
             476.
         };
-        dialog(p, 700.)
-            .h(px(height))
+        let height = if i18n::is_en() {
+            base_height + 24.
+        } else {
+            base_height
+        };
+        let max_h = (window.viewport_size().height - px(48.)).max(px(420.));
+        dialog(p, if i18n::is_en() { 724. } else { 700. })
+            .h(px(height).min(max_h))
             .flex_row()
             .overflow_hidden()
             .child(
@@ -2587,7 +2896,11 @@ impl AppView {
                                 col()
                                     .gap(px(1.))
                                     .child(text(copy::APP_NAME, 16., p.text).font_weight(FontWeight::BOLD))
-                                    .child(text("个人中心与云同步", 11.5, p.text_3)),
+                                    .child(text(
+                                        i18n::tr("个人中心与云同步", "Account & Cloud Sync"),
+                                        11.5,
+                                        p.text_3,
+                                    )),
                             ),
                     )
                     .child(
@@ -2600,15 +2913,39 @@ impl AppView {
                     .child(
                         col()
                             .gap(px(9.))
-                            .child(bullet("shield-check", p.ok, "端到端零知识加密，主口令仅留本机，服务器只存密文"))
-                            .child(bullet("server", p.primary, "支持开源自建服务端（单程序 + SQLite，零外部数据库）"))
-                            .child(bullet("hard-drive", p.text_2, "不登录、断网时全部本地功能 100% 正常可用")),
+                            .child(bullet(
+                                "shield-check",
+                                p.ok,
+                                i18n::tr(
+                                    "端到端零知识加密，主口令仅留本机，服务器只存密文",
+                                    "Zero-knowledge E2E encryption — passphrase never leaves your device",
+                                ),
+                            ))
+                            .child(bullet(
+                                "server",
+                                p.primary,
+                                i18n::tr(
+                                    "支持开源自建服务端（单程序 + SQLite，零外部数据库）",
+                                    "Self-hostable open-source server (single binary + SQLite)",
+                                ),
+                            ))
+                            .child(bullet(
+                                "hard-drive",
+                                p.text_2,
+                                i18n::tr(
+                                    "不登录、断网时全部本地功能 100% 正常可用",
+                                    "Works 100% offline with all local features available",
+                                ),
+                            )),
                     ),
             )
             .child(
                 col()
+                    .id("auth-form-scroll")
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(28.))
                     .pt(px(16.))
                     .pb(px(20.))
@@ -2621,7 +2958,11 @@ impl AppView {
                                     .gap(px(12.))
                                     .child(
                                         text(
-                                            if form.is_register { "注册新账号" } else { "账号登录" },
+                                            if form.is_register {
+                                                i18n::tr("注册新账号", "Create Account")
+                                            } else {
+                                                i18n::tr("账号登录", "Sign In")
+                                            },
                                             17.,
                                             p.text,
                                         )
@@ -2643,9 +2984,9 @@ impl AppView {
                                             .child(
                                                 text(
                                                     if form.is_register {
-                                                        "已有账号？去登录"
+                                                        i18n::tr("已有账号？去登录", "Sign in instead")
                                                     } else {
-                                                        "注册新账号"
+                                                        i18n::tr("注册新账号", "Create account")
                                                     },
                                                     12.5,
                                                     p.primary,
@@ -2671,7 +3012,11 @@ impl AppView {
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(text("同步服务器地址", 12.5, p.text))
+                                    .child(text(
+                                        i18n::tr("同步服务器地址", "Sync Server URL"),
+                                        12.5,
+                                        p.text,
+                                    ))
                                     .children(health_badge),
                             )
                             .child(
@@ -2684,7 +3029,7 @@ impl AppView {
                                         ),
                                     )
                                     .child(
-                                        button("check-sync-health", "测连通")
+                                        button("check-sync-health", i18n::tr("测连通", "Test"))
                                             .icon("refresh-cw")
                                             .height(36.)
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2695,17 +3040,26 @@ impl AppView {
                             )
                             .when(http_warn, |this| {
                                 this.child(text(
-                                    "提示：当前为非本机 HTTP 明文地址，公网部署强烈建议使用 HTTPS。",
+                                    i18n::tr(
+                                        "提示：当前为非本机 HTTP 明文地址，公网部署强烈建议使用 HTTPS。",
+                                        "Warning: plain HTTP to a non-local host. Use HTTPS for public deployments.",
+                                    ),
                                     11.5,
                                     p.warn_text,
                                 ))
                             }),
                     )
-                    .child(dialogs::field(p, "邮箱", &form.email, false).flex_none())
-                    .child(dialogs::field(p, "登录密码", &form.password, true).flex_none())
+                    .child(dialogs::field(p, i18n::tr("邮箱", "Email"), &form.email, false).flex_none())
+                    .child(dialogs::field(p, i18n::tr("登录密码", "Password"), &form.password, true).flex_none())
                     .when(form.is_register, |this| {
                         this.child(
-                            dialogs::field(p, "确认密码", &form.confirm_password, true).flex_none(),
+                            dialogs::field(
+                                p,
+                                i18n::tr("确认密码", "Confirm Password"),
+                                &form.confirm_password,
+                                true,
+                            )
+                            .flex_none(),
                         )
                     })
                     .when(show_invite, |this| {
@@ -2713,9 +3067,9 @@ impl AppView {
                             dialogs::field(
                                 p,
                                 if invite_required {
-                                    "注册邀请码"
+                                    i18n::tr("注册邀请码", "Invite Code")
                                 } else {
-                                    "注册邀请码（可选）"
+                                    i18n::tr("注册邀请码（可选）", "Invite Code (optional)")
                                 },
                                 &form.invite_code,
                                 false,
@@ -2725,9 +3079,21 @@ impl AppView {
                     })
                     .child(
                         row()
+                            .items_start()
                             .gap(px(6.))
-                            .child(icon("key-round", 13., p.ok))
-                            .child(text("登录令牌仅存进系统钥匙串，绝不写进配置文件。", 11.5, p.text_3)),
+                            .child(icon("key-round", 13., p.ok).mt(px(1.)))
+                            .child(
+                                text(
+                                    i18n::tr(
+                                        "登录令牌仅存进系统钥匙串，绝不写进配置文件。",
+                                        "Session token is stored in your OS keychain, never in config files.",
+                                    ),
+                                    11.5,
+                                    p.text_3,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            ),
                     )
                     .children(dialogs::problem(p, &modal.error))
                     .when_some(modal.info.clone(), |this, info| {
@@ -2735,7 +3101,7 @@ impl AppView {
                             row()
                                 .gap(px(6.))
                                 .child(icon("circle-check", 14., p.ok))
-                                .child(text(info, 12., p.ok_text)),
+                                .child(text(info, 12., p.ok_text).flex_1().min_w_0()),
                         )
                     })
                     .child(div().flex_1())
@@ -2755,9 +3121,9 @@ impl AppView {
                                 text(
                                     modal.busy.clone().unwrap_or_else(|| {
                                         if form.is_register {
-                                            "注册并登录".into()
+                                            i18n::tr("注册并登录", "Sign Up & Sign In").into()
                                         } else {
-                                            "登录".into()
+                                            i18n::tr("登录", "Sign In").into()
                                         }
                                     }),
                                     13.5,
@@ -2773,7 +3139,10 @@ impl AppView {
                         row()
                             .justify_center()
                             .child(text(
-                                "开源用户可部署仓库内 server/ 并在上方填入自己的域名",
+                                i18n::tr(
+                                    "开源用户可部署仓库内 server/ 并在上方填入自己的域名",
+                                    "Self-host server/ from this repo and enter your domain above",
+                                ),
                                 11.5,
                                 p.text_3,
                             )),
@@ -2811,51 +3180,98 @@ impl AppView {
             .to_string();
 
         let (hdr_icon, hdr_label, hdr_bg, hdr_fg) = if unlocked && has_vault {
-            ("shield-check", "端到端加密已启用", p.ok_soft, p.ok_text)
+            (
+                "shield-check",
+                i18n::tr("端到端加密已启用", "E2E Encrypted"),
+                p.ok_soft,
+                p.ok_text,
+            )
         } else if has_vault {
-            ("lock", "主口令已锁定", p.warn_soft, p.warn_text)
+            (
+                "lock",
+                i18n::tr("主口令已锁定", "Locked"),
+                p.warn_soft,
+                p.warn_text,
+            )
         } else {
-            ("cloud", "尚未启用同步", p.badge, p.text_2)
+            (
+                "cloud",
+                i18n::tr("尚未启用同步", "Sync Off"),
+                p.badge,
+                p.text_2,
+            )
         };
 
         let (status_icon, status_color, status_title, primary_label) = if let Some(b) = &modal.busy {
-            ("refresh-cw", p.primary, b.to_string(), "同步中…")
+            (
+                "refresh-cw",
+                p.primary,
+                b.to_string(),
+                i18n::tr("同步中…", "Syncing…"),
+            )
         } else if !has_vault {
-            ("cloud-upload", p.primary, "尚未开启云端加密同步".into(), "开启云同步")
+            (
+                "cloud-upload",
+                p.primary,
+                i18n::tr("尚未开启云端加密同步", "Cloud sync not enabled yet").into(),
+                i18n::tr("开启云同步", "Enable Sync"),
+            )
         } else if !unlocked {
             (
                 "lock",
                 p.warn_text,
-                format!("云端已有加密备份 v{remote_ver}（待解锁）"),
-                "输入主口令解锁",
+                match i18n::live() {
+                    Lang::ZhCn => format!("云端已有加密备份 v{remote_ver}（待解锁）"),
+                    Lang::En => format!("Encrypted cloud backup v{remote_ver} (locked)"),
+                },
+                i18n::tr("输入主口令解锁", "Unlock"),
             )
         } else if remote_ver != sync_cfg.base_version {
             (
                 "cloud-download",
                 p.primary,
-                format!("云端有新版本 v{remote_ver}（本机 v{}）", sync_cfg.base_version),
-                "立即同步",
+                match i18n::live() {
+                    Lang::ZhCn => format!("云端有新版本 v{remote_ver}（本机 v{}）", sync_cfg.base_version),
+                    Lang::En => format!("Newer cloud version v{remote_ver} (local v{})", sync_cfg.base_version),
+                },
+                i18n::tr("立即同步", "Sync Now"),
             )
         } else if dirty {
-            ("refresh-cw", p.primary, "本机有未同步改动".into(), "立即同步")
+            (
+                "refresh-cw",
+                p.primary,
+                i18n::tr("本机有未同步改动", "Local changes pending sync").into(),
+                i18n::tr("立即同步", "Sync Now"),
+            )
         } else {
-            ("circle-check", p.ok, "本机数据与云端一致".into(), "立即同步")
+            (
+                "circle-check",
+                p.ok,
+                i18n::tr("本机数据与云端一致", "Local data matches cloud").into(),
+                i18n::tr("立即同步", "Sync Now"),
+            )
         };
 
         let sub_status = if let Some(ts) = sync_cfg.last_sync_at {
-            format!(
-                "上次同步：{} · 密文大小 {}",
-                format_sync_time(ts),
-                format_bytes(sync_cfg.last_cipher_bytes)
-            )
+            let t = format_sync_time(ts);
+            let sz = format_bytes(sync_cfg.last_cipher_bytes);
+            match i18n::live() {
+                Lang::ZhCn => format!("上次同步：{t} · 密文大小 {sz}"),
+                Lang::En => format!("Last synced: {t} · Ciphertext {sz}"),
+            }
         } else if let Some(meta) = self.sync_session.as_ref().and_then(|s| s.remote_meta.as_ref()) {
-            format!(
-                "云端更新于：{} · 密文大小 {}",
-                format_sync_time(meta.updated_at.max(0) as u64),
-                format_bytes(meta.size_bytes)
-            )
+            let t = format_sync_time(meta.updated_at.max(0) as u64);
+            let sz = format_bytes(meta.size_bytes);
+            match i18n::live() {
+                Lang::ZhCn => format!("云端更新于：{t} · 密文大小 {sz}"),
+                Lang::En => format!("Cloud updated: {t} · Ciphertext {sz}"),
+            }
         } else {
-            "开启后将在本机加密主机、分组、快捷命令、代理与转发规则".into()
+            i18n::tr(
+                "开启后将在本机加密主机、分组、快捷命令、代理与转发规则",
+                "Encrypts hosts, groups, snippets, proxies, and port forwards locally before upload",
+            )
+            .into()
         };
 
         let host_n = self.hosts.hosts().len();
@@ -2889,7 +3305,7 @@ impl AppView {
                         .flex_1()
                         .min_w_0()
                         .gap(px(1.))
-                        .child(text(title_s, 12.5, p.text).font_weight(FontWeight::MEDIUM))
+                        .child(text(title_s, 12.5, p.text).font_weight(FontWeight::MEDIUM).truncate())
                         .child(text(sub_s, 11.5, p.text_3).truncate()),
                 )
                 .child(icon("check", 15., p.ok))
@@ -2897,7 +3313,7 @@ impl AppView {
 
         let busy = modal.is_busy();
         let max_h = (f32::from(window.viewport_size().height) - 48.0).max(400.0);
-        dialog(p, 680.)
+        dialog(p, if i18n::is_en() { 704. } else { 680. })
             .max_h(px(max_h))
             .overflow_hidden()
             .child(
@@ -2912,7 +3328,7 @@ impl AppView {
                         row()
                             .gap(px(9.))
                             .child(icon("cloud", 18., p.primary))
-                            .child(dialogs::title(p, "个人中心"))
+                            .child(dialogs::title(p, i18n::tr("个人中心", "Account")))
                             .child(pill(p, Some(hdr_icon), hdr_label, hdr_bg, hdr_fg)),
                     )
                     .child(
@@ -2966,18 +3382,29 @@ impl AppView {
                                             .child(pill(
                                                 p,
                                                 None,
-                                                if unlocked { "已解锁" } else { "待解锁" },
+                                                if unlocked {
+                                                    i18n::tr("已解锁", "Unlocked")
+                                                } else {
+                                                    i18n::tr("待解锁", "Locked")
+                                                },
                                                 if unlocked { p.active } else { p.badge },
                                                 if unlocked { p.primary } else { p.text_2 },
                                             )),
                                     )
                                     .child(
-                                        text(format!("同步服务器：{}", sync_cfg.server_url), 12., p.text_3)
-                                            .truncate(),
+                                        text(
+                                            match i18n::live() {
+                                                Lang::ZhCn => format!("同步服务器：{}", sync_cfg.server_url),
+                                                Lang::En => format!("Sync server: {}", sync_cfg.server_url),
+                                            },
+                                            12.,
+                                            p.text_3,
+                                        )
+                                        .truncate(),
                                     ),
                             )
                             .child(
-                                button("logout-account", "退出登录")
+                                button("logout-account", i18n::tr("退出登录", "Sign Out"))
                                     .icon("log-out")
                                     .height(32.)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -3034,13 +3461,16 @@ impl AppView {
                                             .gap(px(8.))
                                             .when(unlocked && has_vault, |this| {
                                                 this.child(
-                                                    button("lock-passphrase", "锁定口令")
-                                                        .icon("lock")
-                                                        .height(32.)
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.lock_sync_passphrase(window, cx)
-                                                        }))
-                                                        .build(p),
+                                                    button(
+                                                        "lock-passphrase",
+                                                        i18n::tr("锁定口令", "Lock"),
+                                                    )
+                                                    .icon("lock")
+                                                    .height(32.)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.lock_sync_passphrase(window, cx)
+                                                    }))
+                                                    .build(p),
                                                 )
                                             })
                                             .child(
@@ -3057,6 +3487,7 @@ impl AppView {
                             )
                             .child(
                                 row()
+                                    .items_start()
                                     .px(px(10.))
                                     .py(px(7.))
                                     .gap(px(7.))
@@ -3064,10 +3495,13 @@ impl AppView {
                                     .bg(rgb(p.card))
                                     .border_1()
                                     .border_color(rgb(p.line))
-                                    .child(icon("shield-check", 14., p.primary))
+                                    .child(icon("shield-check", 14., p.primary).mt(px(1.)))
                                     .child(
                                         text(
-                                            "配置先在本机用主口令加密（Argon2id + AES-256-GCM）再上传，服务器看不到明文，也无法找回主口令。",
+                                            i18n::tr(
+                                                "配置先在本机用主口令加密（Argon2id + AES-256-GCM）再上传，服务器看不到明文，也无法找回主口令。",
+                                                "Encrypted locally with Argon2id + AES-256-GCM before upload. The server never sees plaintext and cannot recover your passphrase.",
+                                            ),
                                             11.5,
                                             p.text_2,
                                         )
@@ -3089,11 +3523,15 @@ impl AppView {
                                 };
                                 let model = q.active_model(&self.settings.ai.cloud_model);
                                 let (bt, bbg, bfg) = if q.quota_remaining == 0 {
-                                    ("额度已用完", p.danger_soft, p.danger_text)
+                                    (
+                                        i18n::tr("额度已用完", "Exhausted"),
+                                        p.danger_soft,
+                                        p.danger_text,
+                                    )
                                 } else if cloud_active {
-                                    ("使用中", p.ok_soft, p.ok_text)
+                                    (i18n::tr("使用中", "Active"), p.ok_soft, p.ok_text)
                                 } else {
-                                    ("已开通", p.active, p.primary)
+                                    (i18n::tr("已开通", "Available"), p.active, p.primary)
                                 };
                                 let bc = if q.quota_remaining == 0 {
                                     p.danger
@@ -3106,24 +3544,41 @@ impl AppView {
                                     bt,
                                     bbg,
                                     bfg,
-                                    format!("剩余 {} / {} 次 · 当前模型 {model}", q.quota_remaining, q.quota_limit),
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!(
+                                            "剩余 {} / {} 次 · 当前模型 {model}",
+                                            q.quota_remaining, q.quota_limit
+                                        ),
+                                        Lang::En => format!(
+                                            "{} / {} left · Model: {model}",
+                                            q.quota_remaining, q.quota_limit
+                                        ),
+                                    },
                                     ratio,
                                     bc,
                                 )
                             }
                             Some(_) => (
-                                "未开启",
+                                i18n::tr("未开启", "Disabled"),
                                 p.badge,
                                 p.text_3,
-                                "当前同步服务器暂未开启云端 AI 中转，可使用本地指南或自定义模型".into(),
+                                i18n::tr(
+                                    "当前同步服务器暂未开启云端 AI 中转，可使用本地指南或自定义模型",
+                                    "Cloud AI relay is not enabled on this server. Use Local Guide or a custom model.",
+                                )
+                                .into(),
                                 0.0,
                                 p.line,
                             ),
                             None => (
-                                "读取中",
+                                i18n::tr("读取中", "Loading"),
                                 p.badge,
                                 p.text_3,
-                                "正在向服务端查询当前账号的云端 AI 额度…".into(),
+                                i18n::tr(
+                                    "正在向服务端查询当前账号的云端 AI 额度…",
+                                    "Checking Cloud AI quota on server…",
+                                )
+                                .into(),
                                 0.0,
                                 p.line,
                             ),
@@ -3164,8 +3619,15 @@ impl AppView {
                                                         row()
                                                             .gap(px(7.))
                                                             .child(
-                                                                text("云端 AI 额度", 13., p.text)
-                                                                    .font_weight(FontWeight::SEMIBOLD),
+                                                                text(
+                                                                    i18n::tr(
+                                                                        "云端 AI 额度",
+                                                                        "Cloud AI Quota",
+                                                                    ),
+                                                                    13.,
+                                                                    p.text,
+                                                                )
+                                                                .font_weight(FontWeight::SEMIBOLD),
                                                             )
                                                             .child(pill(p, None, badge_txt, badge_bg, badge_fg)),
                                                     )
@@ -3173,18 +3635,21 @@ impl AppView {
                                             ),
                                     )
                                     .child(
-                                        button("account-open-ai", "查看明细与设置")
-                                            .icon("sliders-horizontal")
-                                            .height(30.)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.dialog = None;
-                                                this.open_ai_settings(
-                                                    Some(ai::AiSettingsTab::Cloud),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .build(p),
+                                        button(
+                                            "account-open-ai",
+                                            i18n::tr("查看明细与设置", "Usage & Settings"),
+                                        )
+                                        .icon("sliders-horizontal")
+                                        .height(30.)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dialog = None;
+                                            this.open_ai_settings(
+                                                Some(ai::AiSettingsTab::Cloud),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .build(p),
                                     ),
                             )
                             .when(ai_q.is_some_and(|q| q.enabled), |this| {
@@ -3212,8 +3677,22 @@ impl AppView {
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(text("已纳入同步的配置", 12.5, p.text).font_weight(FontWeight::SEMIBOLD))
-                                    .child(text("默认仅同步配置，不含密码", 11.5, p.text_3)),
+                                    .child(
+                                        text(
+                                            i18n::tr("已纳入同步的配置", "Synced Data"),
+                                            12.5,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(text(
+                                        i18n::tr(
+                                            "默认仅同步配置，不含密码",
+                                            "Config only by default — passwords excluded",
+                                        ),
+                                        11.5,
+                                        p.text_3,
+                                    )),
                             )
                             .child(
                                 row()
@@ -3221,14 +3700,32 @@ impl AppView {
                                     .child(item_tile(
                                         "server",
                                         p.tint_blue,
-                                        "主机与分组",
-                                        format!("{host_n} 台主机 · {group_n} 个分组"),
+                                        i18n::tr("主机与分组", "Hosts & Groups"),
+                                        match i18n::live() {
+                                            Lang::ZhCn => {
+                                                format!("{host_n} 台主机 · {group_n} 个分组")
+                                            }
+                                            Lang::En => format!(
+                                                "{} · {group_n} {}",
+                                                i18n::count_hosts_word(host_n),
+                                                if group_n == 1 { "group" } else { "groups" }
+                                            ),
+                                        },
                                     ))
                                     .child(item_tile(
                                         "terminal",
                                         p.tint_green,
-                                        "快捷命令",
-                                        format!("{sc_n} 条常用命令"),
+                                        i18n::tr("快捷命令", "Snippets"),
+                                        match i18n::live() {
+                                            Lang::ZhCn => format!("{sc_n} 条常用命令"),
+                                            Lang::En => {
+                                                if sc_n == 1 {
+                                                    "1 snippet".into()
+                                                } else {
+                                                    format!("{sc_n} snippets")
+                                                }
+                                            }
+                                        },
                                     )),
                             )
                             .child(
@@ -3237,14 +3734,27 @@ impl AppView {
                                     .child(item_tile(
                                         "waypoints",
                                         p.tint_purple,
-                                        "代理与端口转发",
-                                        format!("{proxy_n} 个代理 · {fwd_n} 条规则"),
+                                        i18n::tr("代理与端口转发", "Proxies & Forwards"),
+                                        match i18n::live() {
+                                            Lang::ZhCn => {
+                                                format!("{proxy_n} 个代理 · {fwd_n} 条规则")
+                                            }
+                                            Lang::En => format!(
+                                                "{proxy_n} {} · {fwd_n} {}",
+                                                if proxy_n == 1 { "proxy" } else { "proxies" },
+                                                if fwd_n == 1 { "rule" } else { "rules" }
+                                            ),
+                                        },
                                     ))
                                     .child(item_tile(
                                         "settings",
                                         p.tint_orange,
-                                        "偏好设置",
-                                        "主题、跟随系统与字号".into(),
+                                        i18n::tr("偏好设置", "Preferences"),
+                                        i18n::tr(
+                                            "主题、跟随系统与字号",
+                                            "Theme, system mode & font size",
+                                        )
+                                        .into(),
                                     )),
                             ),
                     )
@@ -3268,19 +3778,33 @@ impl AppView {
                                         row()
                                             .gap(px(7.))
                                             .child(
-                                                text("同时加密同步密码与密钥库", 13., p.text)
-                                                    .font_weight(FontWeight::SEMIBOLD),
+                                                text(
+                                                    i18n::tr(
+                                                        "同时加密同步密码与密钥库",
+                                                        "Encrypt & Sync Passwords and Keys",
+                                                    ),
+                                                    13.,
+                                                    p.text,
+                                                )
+                                                .font_weight(FontWeight::SEMIBOLD),
                                             )
                                             .child(pill(
                                                 p,
                                                 None,
-                                                if sync_cfg.sync_secrets { "已开启" } else { "默认关闭" },
+                                                if sync_cfg.sync_secrets {
+                                                    i18n::tr("已开启", "Enabled")
+                                                } else {
+                                                    i18n::tr("默认关闭", "Off by default")
+                                                },
                                                 if sync_cfg.sync_secrets { p.ok_soft } else { p.badge },
                                                 if sync_cfg.sync_secrets { p.ok_text } else { p.warn_text },
                                             )),
                                     )
                                     .child(text(
-                                        "包含已记住的 SSH / RDP / 代理密码与 AI 接口密钥。仅建议设好强主口令后开启；开启后同样在本机端到端加密，绝不明文上传。",
+                                        i18n::tr(
+                                            "包含已记住的 SSH / RDP / 代理密码与 AI 接口密钥。仅建议设好强主口令后开启；开启后同样在本机端到端加密，绝不明文上传。",
+                                            "Includes saved SSH/RDP/proxy passwords and AI API keys. Only enable with a strong passphrase — encrypted locally and never uploaded in plaintext.",
+                                        ),
                                         11.5,
                                         p.text_2,
                                     )),
@@ -3299,18 +3823,21 @@ impl AppView {
                             row()
                                 .gap(px(6.))
                                 .child(icon("circle-check", 14., p.ok))
-                                .child(text(info, 12., p.ok_text)),
+                                .child(text(info, 12., p.ok_text).flex_1().min_w_0()),
                         )
                     })
                     // 底部辅助行
                     .child(
                         row()
                             .pt(px(10.))
+                            .gap(px(12.))
                             .border_t_1()
                             .border_color(rgb(p.line))
                             .justify_between()
                             .child(
                                 row()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap(px(9.))
                                     .child(
                                         Switch::new("sync-auto-toggle")
@@ -3319,16 +3846,24 @@ impl AppView {
                                                 this.toggle_auto_sync(*on, cx)
                                             })),
                                     )
-                                    .child(text(
-                                        "启动软件时自动检查同步（仅在钥匙串记住主口令时生效）",
-                                        12.,
-                                        p.text_2,
-                                    )),
+                                    .child(
+                                        text(
+                                            i18n::tr(
+                                                "启动软件时自动检查同步（仅在钥匙串记住主口令时生效）",
+                                                "Auto-check sync on startup (requires saved passphrase)",
+                                            ),
+                                            12.,
+                                            p.text_2,
+                                        )
+                                        .flex_1()
+                                        .min_w_0(),
+                                    ),
                             )
                             .when(unlocked && has_vault, |this| {
                                 this.child(
                                     row()
                                         .id("change-passphrase")
+                                        .flex_none()
                                         .px(px(8.))
                                         .py(px(3.))
                                         .rounded(px(6.))
@@ -3338,8 +3873,13 @@ impl AppView {
                                             move |s| s.bg(rgb(hover))
                                         })
                                         .child(
-                                            text("修改主口令", 12.5, p.primary)
-                                                .font_weight(FontWeight::MEDIUM),
+                                            text(
+                                                i18n::tr("修改主口令", "Change Passphrase"),
+                                                12.5,
+                                                p.primary,
+                                            )
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .whitespace_nowrap(),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_change_passphrase(window, cx)
@@ -3374,23 +3914,23 @@ impl AppView {
             PassphraseStrength::Weak => p.danger_text,
         };
         let title_str = if form.force_rebuild {
-            "设置新主口令并重建云端"
+            i18n::tr("设置新主口令并重建云端", "Set New Passphrase & Rebuild Cloud")
         } else if form.changing {
-            "修改同步主口令"
+            i18n::tr("修改同步主口令", "Change Sync Passphrase")
         } else {
-            "设置端到端加密主口令"
+            i18n::tr("设置端到端加密主口令", "Set Encryption Passphrase")
         };
         let submit_str = if modal.is_busy() {
-            "正在加密上传…"
+            i18n::tr("正在加密上传…", "Encrypting & uploading…")
         } else if form.force_rebuild {
-            "加密覆盖并重建云端"
+            i18n::tr("加密覆盖并重建云端", "Encrypt & Rebuild")
         } else if form.changing {
-            "更新主口令并重新加密"
+            i18n::tr("更新主口令并重新加密", "Update & Re-encrypt")
         } else {
-            "启用加密并首次上传"
+            i18n::tr("启用加密并首次上传", "Enable & Upload")
         };
 
-        dialog(p, 476.)
+        dialog(p, if i18n::is_en() { 510. } else { 476. })
             .p(px(24.))
             .gap(px(14.))
             .child(
@@ -3417,38 +3957,60 @@ impl AppView {
                     ),
             )
             .child(text(
-                "主口令只留在你本机，绝不会发给服务器。以后在新电脑登录时，需要输入同一个主口令来解密云端数据。",
+                i18n::tr(
+                    "主口令只留在你本机，绝不会发给服务器。以后在新电脑登录时，需要输入同一个主口令来解密云端数据。",
+                    "Your passphrase stays on this device and is never sent to the server. You will need the same passphrase to decrypt your data on other devices.",
+                ),
                 12.,
                 p.text_2,
             ))
             .child(
-                dialogs::field(p, "同步主口令（至少 10 位）", &form.passphrase, true)
-                    .flex_none()
-                    .child(
-                        row()
-                            .mt(px(4.))
-                            .gap(px(5.))
-                            .child(bar_fill(0))
-                            .child(bar_fill(1))
-                            .child(bar_fill(2))
-                            .child(
-                                text(
-                                    if raw_pw.is_empty() {
-                                        "未输入".into()
-                                    } else {
-                                        format!("强度：{}", strength.label())
-                                    },
-                                    11.5,
-                                    if raw_pw.is_empty() { p.text_3 } else { strength_color },
-                                )
-                                .ml(px(4.)),
-                            ),
-                    ),
+                dialogs::field(
+                    p,
+                    i18n::tr("同步主口令（至少 10 位）", "Sync Passphrase (min 10 characters)"),
+                    &form.passphrase,
+                    true,
+                )
+                .flex_none()
+                .child(
+                    row()
+                        .mt(px(4.))
+                        .gap(px(5.))
+                        .child(bar_fill(0))
+                        .child(bar_fill(1))
+                        .child(bar_fill(2))
+                        .child(
+                            text(
+                                if raw_pw.is_empty() {
+                                    i18n::tr("未输入", "Empty").into()
+                                } else {
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("强度：{}", strength.label()),
+                                        Lang::En => format!("Strength: {}", strength.label()),
+                                    }
+                                },
+                                11.5,
+                                if raw_pw.is_empty() { p.text_3 } else { strength_color },
+                            )
+                            .ml(px(4.)),
+                        ),
+                ),
             )
-            .child(dialogs::field(p, "再次输入主口令", &form.confirm, true).flex_none())
+            .child(
+                dialogs::field(
+                    p,
+                    i18n::tr("再次输入主口令", "Confirm Passphrase"),
+                    &form.confirm,
+                    true,
+                )
+                .flex_none(),
+            )
             .child(
                 Checkbox::new("sync-remember-pw")
-                    .label("在本机系统钥匙串里记住主口令，免去每次解锁")
+                    .label(i18n::tr(
+                        "在本机系统钥匙串里记住主口令，免去每次解锁",
+                        "Save passphrase in OS keychain to skip unlocking",
+                    ))
                     .checked(form.remember_in_keychain)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         if let Some(Dialog::Account(modal)) = &mut this.dialog
@@ -3470,7 +4032,10 @@ impl AppView {
                     .child(icon("triangle-alert", 15., p.warn_text).mt(px(1.)))
                     .child(
                         text(
-                            "主口令一旦遗忘，任何人都无法恢复云端密文（但你本机配置不会丢失）。请妥善保管。",
+                            i18n::tr(
+                                "主口令一旦遗忘，任何人都无法恢复云端密文（但你本机配置不会丢失）。请妥善保管。",
+                                "If you forget this passphrase, nobody can recover your cloud backup (local data is unaffected). Keep it safe.",
+                            ),
                             11.5,
                             p.warn_text,
                         )
@@ -3485,7 +4050,7 @@ impl AppView {
                     .gap(px(10.))
                     .mt(px(4.))
                     .child(
-                        button("cancel-passphrase", "取消")
+                        button("cancel-passphrase", i18n::tr("取消", "Cancel"))
                             .height(36.)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(Dialog::Account(modal)) = &mut this.dialog {
@@ -3520,7 +4085,7 @@ impl AppView {
         let p = theme::current(cx);
         let remote_ver = form.remote.version;
         let updated = format_sync_time(form.remote.updated_at.max(0) as u64);
-        dialog(p, 476.)
+        dialog(p, if i18n::is_en() { 520. } else { 476. })
             .p(px(24.))
             .gap(px(14.))
             .child(
@@ -3530,7 +4095,10 @@ impl AppView {
                         row()
                             .gap(px(8.))
                             .child(icon("lock", 18., p.primary))
-                            .child(dialogs::title(p, "输入主口令以解密云端数据")),
+                            .child(dialogs::title(
+                                p,
+                                i18n::tr("输入主口令以解密云端数据", "Enter Passphrase to Decrypt"),
+                            )),
                     )
                     .child(
                         clickable(p, icon_button(p, "close-unlock", "x", 16.)).on_click(
@@ -3558,23 +4126,48 @@ impl AppView {
                     .child(icon("cloud-download", 18., p.primary))
                     .child(
                         col()
+                            .flex_1()
+                            .min_w_0()
                             .gap(px(1.))
                             .child(
-                                text(format!("云端已有加密备份 · 版本 v{remote_ver}"), 12.5, p.text)
-                                    .font_weight(FontWeight::SEMIBOLD),
+                                text(
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("云端已有加密备份 · 版本 v{remote_ver}"),
+                                        Lang::En => format!("Encrypted cloud backup · v{remote_ver}"),
+                                    },
+                                    12.5,
+                                    p.text,
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(text(
-                                format!("最近更新于 {updated} · {}", self.settings.sync.email),
-                                11.5,
-                                p.text_3,
-                            )),
+                            .child(
+                                text(
+                                    match i18n::live() {
+                                        Lang::ZhCn => {
+                                            format!("最近更新于 {updated} · {}", self.settings.sync.email)
+                                        }
+                                        Lang::En => {
+                                            format!("Updated {updated} · {}", self.settings.sync.email)
+                                        }
+                                    },
+                                    11.5,
+                                    p.text_3,
+                                )
+                                .truncate(),
+                            ),
                     ),
             )
-            .child(dialogs::field(p, "同步主口令", &form.passphrase, true).flex_none())
+            .child(
+                dialogs::field(p, i18n::tr("同步主口令", "Sync Passphrase"), &form.passphrase, true)
+                    .flex_none(),
+            )
             .children(dialogs::problem(p, &modal.error))
             .child(
                 Checkbox::new("unlock-remember-pw")
-                    .label("在本机系统钥匙串里记住主口令")
+                    .label(i18n::tr(
+                        "在本机系统钥匙串里记住主口令",
+                        "Save passphrase in OS keychain",
+                    ))
                     .checked(form.remember_in_keychain)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                         if let Some(Dialog::Account(modal)) = &mut this.dialog
@@ -3588,12 +4181,14 @@ impl AppView {
             .child(
                 row()
                     .pt(px(10.))
+                    .gap(px(10.))
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .justify_between()
                     .child(
                         row()
                             .id("forgot-passphrase")
+                            .flex_none()
                             .px(px(6.))
                             .py(px(3.))
                             .rounded(px(6.))
@@ -3602,7 +4197,17 @@ impl AppView {
                                 let hover = p.danger_soft;
                                 move |s| s.bg(rgb(hover))
                             })
-                            .child(text("忘记主口令？用本机重建云端…", 12., p.danger_text))
+                            .child(
+                                text(
+                                    i18n::tr(
+                                        "忘记主口令？用本机重建云端…",
+                                        "Forgot passphrase? Rebuild…",
+                                    ),
+                                    12.,
+                                    p.danger_text,
+                                )
+                                .whitespace_nowrap(),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(Dialog::Account(modal)) = &mut this.dialog {
                                     modal.cancel_inflight();
@@ -3617,9 +4222,10 @@ impl AppView {
                     )
                     .child(
                         row()
+                            .flex_none()
                             .gap(px(8.))
                             .child(
-                                button("skip-unlock", "暂不同步")
+                                button("skip-unlock", i18n::tr("暂不同步", "Later"))
                                     .height(36.)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(Dialog::Account(modal)) = &mut this.dialog {
@@ -3635,7 +4241,11 @@ impl AppView {
                             .child(
                                 button(
                                     "submit-unlock",
-                                    if modal.is_busy() { "解密中…" } else { "解锁并同步" },
+                                    if modal.is_busy() {
+                                        i18n::tr("解密中…", "Decrypting…")
+                                    } else {
+                                        i18n::tr("解锁并同步", "Unlock & Sync")
+                                    },
                                 )
                                 .icon("cloud-download")
                                 .height(36.)
@@ -3656,19 +4266,30 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::current(cx);
-        dialog(p, 460.)
+        dialog(p, if i18n::is_en() { 490. } else { 460. })
             .p(px(24.))
             .gap(px(14.))
             .child(
                 row()
                     .gap(px(10.))
                     .child(icon("triangle-alert", 20., p.danger))
-                    .child(dialogs::title(p, "确认用本机数据重建云端仓库？")),
+                    .child(dialogs::title(
+                        p,
+                        i18n::tr(
+                            "确认用本机数据重建云端仓库？",
+                            "Rebuild cloud vault from this device?",
+                        ),
+                    )),
             )
             .child(text(
-                format!(
-                    "云端现有加密备份（版本 v{remote_version}）将被丢弃并用你当前本机的配置重新加密覆盖。本机已保存的主机、分组和快捷命令不会受到任何影响。"
-                ),
+                match i18n::live() {
+                    Lang::ZhCn => format!(
+                        "云端现有加密备份（版本 v{remote_version}）将被丢弃并用你当前本机的配置重新加密覆盖。本机已保存的主机、分组和快捷命令不会受到任何影响。"
+                    ),
+                    Lang::En => format!(
+                        "The existing cloud backup (v{remote_version}) will be discarded and replaced with a new encrypted copy of your local settings. Your local hosts, groups, and snippets will not be affected."
+                    ),
+                },
                 12.5,
                 p.text_2,
             ))
@@ -3678,7 +4299,7 @@ impl AppView {
                     .gap(px(10.))
                     .mt(px(4.))
                     .child(
-                        button("cancel-rebuild", "返回")
+                        button("cancel-rebuild", i18n::tr("返回", "Back"))
                             .height(36.)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(Dialog::Account(modal)) = &mut this.dialog {
@@ -3690,18 +4311,24 @@ impl AppView {
                             .build(p),
                     )
                     .child(
-                        button("confirm-rebuild", "设置新主口令并覆盖云端")
-                            .height(36.)
-                            .danger()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let pf = this.build_passphrase_form(false, true, window, cx);
-                                if let Some(Dialog::Account(modal)) = &mut this.dialog {
-                                    modal.view = AccountView::SetPassphrase(pf);
-                                    modal.error = None;
-                                    cx.notify();
-                                }
-                            }))
-                            .build(p),
+                        button(
+                            "confirm-rebuild",
+                            i18n::tr(
+                                "设置新主口令并覆盖云端",
+                                "Set New Passphrase & Overwrite",
+                            ),
+                        )
+                        .height(36.)
+                        .danger()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let pf = this.build_passphrase_form(false, true, window, cx);
+                            if let Some(Dialog::Account(modal)) = &mut this.dialog {
+                                modal.view = AccountView::SetPassphrase(pf);
+                                modal.error = None;
+                                cx.notify();
+                            }
+                        }))
+                        .build(p),
                     ),
             )
     }
@@ -3721,13 +4348,18 @@ impl AppView {
 
         let stat_row = |label: &'static str, count: usize, other: usize, unit: &'static str| {
             let plus = count.saturating_sub(other);
+            let value_text = if unit.is_empty() {
+                count.to_string()
+            } else {
+                format!("{count} {unit}")
+            };
             row()
                 .justify_between()
                 .child(text(label, 12., p.text_2))
                 .child(
                     row()
                         .gap(px(5.))
-                        .child(text(format!("{count} {unit}"), 12., p.text).font_weight(FontWeight::SEMIBOLD))
+                        .child(text(value_text, 12., p.text).font_weight(FontWeight::SEMIBOLD))
                         .when(plus > 0, |this| {
                             this.child(
                                 row()
@@ -3800,7 +4432,7 @@ impl AppView {
         let l_groups = l.groups.len() + 1;
         let r_groups = r.groups.len() + 1;
 
-        dialog(p, 592.)
+        dialog(p, if i18n::is_en() { 620. } else { 592. })
             .p(px(24.))
             .gap(px(14.))
             .child(
@@ -3810,7 +4442,13 @@ impl AppView {
                         row()
                             .gap(px(9.))
                             .child(icon("git-merge", 19., p.warn_text))
-                            .child(dialogs::title(p, "发现云端与本机都有新改动")),
+                            .child(dialogs::title(
+                                p,
+                                i18n::tr(
+                                    "发现云端与本机都有新改动",
+                                    "Both local and cloud have changes",
+                                ),
+                            )),
                     )
                     .child(
                         clickable(p, icon_button(p, "close-conflict", "x", 17.)).on_click(
@@ -3826,10 +4464,16 @@ impl AppView {
                     ),
             )
             .child(text(
-                format!(
-                    "本机基于版本 v{} 做了修改，但另一台设备已把云端更新到 v{r_ver}。为防止数据被静默覆盖，请选择处理方式：",
-                    form.base_version
-                ),
+                match i18n::live() {
+                    Lang::ZhCn => format!(
+                        "本机基于版本 v{} 做了修改，但另一台设备已把云端更新到 v{r_ver}。为防止数据被静默覆盖，请选择处理方式：",
+                        form.base_version
+                    ),
+                    Lang::En => format!(
+                        "Local config was modified from v{}, while another device updated the cloud vault to v{r_ver}. Choose how to resolve this conflict:",
+                        form.base_version
+                    ),
+                },
                 12.5,
                 p.text_2,
             ))
@@ -3851,16 +4495,38 @@ impl AppView {
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(text("本机版本", 12.5, p.text).font_weight(FontWeight::SEMIBOLD))
-                                    .child(text("当前修改", 11.5, p.text_3)),
+                                    .child(
+                                        text(i18n::tr("本机版本", "Local"), 12.5, p.text)
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(text(i18n::tr("当前修改", "Modified"), 11.5, p.text_3)),
                             )
-                            .child(stat_row("已保存主机", l.hosts.len(), r.hosts.len(), "台"))
-                            .child(stat_row("主机分组", l_groups, r_groups, "个"))
-                            .child(stat_row("快捷命令", l.shortcuts.len(), r.shortcuts.len(), "条"))
+                            .child(stat_row(
+                                i18n::tr("已保存主机", "Saved Hosts"),
+                                l.hosts.len(),
+                                r.hosts.len(),
+                                i18n::tr("台", ""),
+                            ))
+                            .child(stat_row(
+                                i18n::tr("主机分组", "Groups"),
+                                l_groups,
+                                r_groups,
+                                i18n::tr("个", ""),
+                            ))
+                            .child(stat_row(
+                                i18n::tr("快捷命令", "Snippets"),
+                                l.shortcuts.len(),
+                                r.shortcuts.len(),
+                                i18n::tr("条", ""),
+                            ))
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(text("代理 / 端口转发", 12., p.text_2))
+                                    .child(text(
+                                        i18n::tr("代理 / 端口转发", "Proxies / Forwards"),
+                                        12.,
+                                        p.text_2,
+                                    ))
                                     .child(
                                         text(format!("{} / {}", l.proxies.len(), l.forwards.len()), 12., p.text)
                                             .font_weight(FontWeight::SEMIBOLD),
@@ -3882,18 +4548,44 @@ impl AppView {
                                 row()
                                     .justify_between()
                                     .child(
-                                        text(format!("云端版本（v{r_ver}）"), 12.5, p.text)
-                                            .font_weight(FontWeight::SEMIBOLD),
+                                        text(
+                                            match i18n::live() {
+                                                Lang::ZhCn => format!("云端版本（v{r_ver}）"),
+                                                Lang::En => format!("Cloud (v{r_ver})"),
+                                            },
+                                            12.5,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
                                     )
                                     .child(text(r_time, 11.5, p.text_3)),
                             )
-                            .child(stat_row("已保存主机", r.hosts.len(), l.hosts.len(), "台"))
-                            .child(stat_row("主机分组", r_groups, l_groups, "个"))
-                            .child(stat_row("快捷命令", r.shortcuts.len(), l.shortcuts.len(), "条"))
+                            .child(stat_row(
+                                i18n::tr("已保存主机", "Saved Hosts"),
+                                r.hosts.len(),
+                                l.hosts.len(),
+                                i18n::tr("台", ""),
+                            ))
+                            .child(stat_row(
+                                i18n::tr("主机分组", "Groups"),
+                                r_groups,
+                                l_groups,
+                                i18n::tr("个", ""),
+                            ))
+                            .child(stat_row(
+                                i18n::tr("快捷命令", "Snippets"),
+                                r.shortcuts.len(),
+                                l.shortcuts.len(),
+                                i18n::tr("条", ""),
+                            ))
                             .child(
                                 row()
                                     .justify_between()
-                                    .child(text("代理 / 端口转发", 12., p.text_2))
+                                    .child(text(
+                                        i18n::tr("代理 / 端口转发", "Proxies / Forwards"),
+                                        12.,
+                                        p.text_2,
+                                    ))
                                     .child(
                                         text(format!("{} / {}", r.proxies.len(), r.forwards.len()), 12., p.text)
                                             .font_weight(FontWeight::SEMIBOLD),
@@ -3907,25 +4599,44 @@ impl AppView {
                     .child(radio(
                         "conflict-merge",
                         ConflictChoice::Merge,
-                        "智能合并（推荐）",
-                        Some("两边新增都保留"),
-                        format!(
-                            "合并两边新增的主机、分组、快捷命令和转发规则；同一条目发生改动时以较新的为准，并推送为 v{next_ver}。"
-                        ),
+                        i18n::tr("智能合并（推荐）", "Smart Merge (Recommended)"),
+                        Some(i18n::tr("两边新增都保留", "Keeps both sides")),
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "合并两边新增的主机、分组、快捷命令和转发规则；同一条目发生改动时以较新的为准，并推送为 v{next_ver}。"
+                            ),
+                            Lang::En => format!(
+                                "Keeps new hosts, groups, snippets, and forwards from both sides; newer edits win on matching items, then uploads as v{next_ver}."
+                            ),
+                        },
                     ))
                     .child(radio(
                         "conflict-cloud",
                         ConflictChoice::Cloud,
-                        "以云端为准（下载覆盖本机）",
+                        i18n::tr("以云端为准（下载覆盖本机）", "Use Cloud (Overwrite Local)"),
                         None,
-                        format!("放弃本机未同步改动，完全与云端 v{r_ver} 一致；覆盖前会在本机自动留一份备份文件。"),
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "放弃本机未同步改动，完全与云端 v{r_ver} 一致；覆盖前会在本机自动留一份备份文件。"
+                            ),
+                            Lang::En => format!(
+                                "Discard unsynced local changes and adopt cloud v{r_ver}. A local backup is saved automatically first."
+                            ),
+                        },
                     ))
                     .child(radio(
                         "conflict-local",
                         ConflictChoice::Local,
-                        "以本机为准（上传覆盖云端）",
+                        i18n::tr("以本机为准（上传覆盖云端）", "Use Local (Overwrite Cloud)"),
                         None,
-                        format!("保留本机当前配置，直接作为新版本 v{next_ver} 覆盖云端记录。"),
+                        match i18n::live() {
+                            Lang::ZhCn => format!(
+                                "保留本机当前配置，直接作为新版本 v{next_ver} 覆盖云端记录。"
+                            ),
+                            Lang::En => format!(
+                                "Keep your current local configuration and overwrite the cloud vault as v{next_ver}."
+                            ),
+                        },
                     )),
             )
             .when(
@@ -3933,17 +4644,25 @@ impl AppView {
                 |this| {
                     this.child(
                         row()
+                            .items_start()
                             .px(px(10.))
                             .py(px(7.))
                             .gap(px(6.))
                             .rounded(px(8.))
                             .bg(rgb(p.tile))
-                            .child(icon("key-round", 14., p.primary))
-                            .child(text(
-                                "云端包含加密密钥库：选择智能合并时将原样保留云端密钥，不会写入本机钥匙串。",
-                                11.5,
-                                p.text_2,
-                            )),
+                            .child(icon("key-round", 14., p.primary).mt(px(1.)))
+                            .child(
+                                text(
+                                    i18n::tr(
+                                        "云端包含加密密钥库：选择智能合并时将原样保留云端密钥，不会写入本机钥匙串。",
+                                        "Cloud vault contains encrypted secrets. Smart Merge preserves them in the cloud without writing to your local keychain.",
+                                    ),
+                                    11.5,
+                                    p.text_2,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            ),
                     )
                 },
             )
@@ -3956,7 +4675,7 @@ impl AppView {
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        button("cancel-conflict", "稍后处理")
+                        button("cancel-conflict", i18n::tr("稍后处理", "Decide Later"))
                             .height(36.)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(Dialog::Account(modal)) = &mut this.dialog {
@@ -3971,7 +4690,11 @@ impl AppView {
                     .child(
                         button(
                             "submit-conflict",
-                            if modal.is_busy() { "正在处理…" } else { "按所选方案完成同步" },
+                            if modal.is_busy() {
+                                i18n::tr("正在处理…", "Applying…")
+                            } else {
+                                i18n::tr("按所选方案完成同步", "Apply & Sync")
+                            },
                         )
                         .icon("check")
                         .height(36.)

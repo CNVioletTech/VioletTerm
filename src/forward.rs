@@ -2,6 +2,7 @@
 //! 直接基于现有 tokio + russh 通道，不引入外部依赖；带并发上限、立即取消、退出收尾同步和防竞态计数。
 
 use crate::{
+    i18n::{self, Lang},
     ssh::{self, Link},
     store::{Auth, ForwardKind, ForwardRule, Host, normalize_addr},
 };
@@ -155,14 +156,36 @@ pub fn start(
     TunnelHandle { stop_tx, conns }
 }
 
+fn ssh_closed_err() -> String {
+    i18n::tr("SSH 连接已断开，转发已停止。", "SSH connection closed; port forward stopped.").into()
+}
+
 fn explain_bind_error(addr: &str, port: u16, err: std::io::Error) -> String {
-    match err.kind() {
-        ErrorKind::AddrInUse => format!("本地端口 {port} 已被其它程序占用，请换一个本地端口后再试。"),
-        ErrorKind::PermissionDenied => {
+    match (err.kind(), i18n::live()) {
+        (ErrorKind::AddrInUse, Lang::ZhCn) => {
+            format!("本地端口 {port} 已被其它程序占用，请换一个本地端口后再试。")
+        }
+        (ErrorKind::AddrInUse, Lang::En) => {
+            format!("Local port {port} is already in use. Choose another local port and try again.")
+        }
+        (ErrorKind::PermissionDenied, Lang::ZhCn) => {
             format!("没有权限监听端口 {port}（1024 以下端口通常需要管理员权限）。")
         }
-        ErrorKind::AddrNotAvailable => format!("本机没有监听地址 {addr}，请改成 127.0.0.1 或 0.0.0.0。"),
-        _ => format!("本机监听 {addr}:{port} 失败：{err}"),
+        (ErrorKind::PermissionDenied, Lang::En) => {
+            format!(
+                "Permission denied binding port {port} (ports below 1024 usually require administrator privileges)."
+            )
+        }
+        (ErrorKind::AddrNotAvailable, Lang::ZhCn) => {
+            format!("本机没有监听地址 {addr}，请改成 127.0.0.1 或 0.0.0.0。")
+        }
+        (ErrorKind::AddrNotAvailable, Lang::En) => {
+            format!(
+                "Local address {addr} is not available on this machine. Use 127.0.0.1 or 0.0.0.0."
+            )
+        }
+        (_, Lang::ZhCn) => format!("本机监听 {addr}:{port} 失败：{err}"),
+        (_, Lang::En) => format!("Failed to listen on {addr}:{port}: {err}"),
     }
 }
 
@@ -185,7 +208,7 @@ async fn run_local(
     ui: ui_mpsc::UnboundedSender<ForwardEvent>,
 ) -> Result<(), String> {
     if link.is_closed() {
-        return Err("SSH 连接已断开，转发已停止。".into());
+        return Err(ssh_closed_err());
     }
     let bind_addr = if rule.bind_addr.trim().is_empty() {
         "127.0.0.1".to_string()
@@ -206,7 +229,7 @@ async fn run_local(
         let permit = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                return Err("SSH 连接已断开，转发已停止。".into());
+                return Err(ssh_closed_err());
             }
             p = permits.clone().acquire_owned() => match p {
                 Ok(p) => p,
@@ -216,7 +239,7 @@ async fn run_local(
         let accepted = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                return Err("SSH 连接已断开，转发已停止。".into());
+                return Err(ssh_closed_err());
             }
             accepted = listener.accept() => accepted,
         };
@@ -227,7 +250,12 @@ async fn run_local(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
-            Err(err) => return Err(format!("接收本地连接失败：{err}")),
+            Err(err) => {
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("接收本地连接失败：{err}"),
+                    Lang::En => format!("Failed to accept local connection: {err}"),
+                });
+            }
         };
         let _ = local_stream.set_nodelay(true);
         let link = link.clone();
@@ -272,7 +300,7 @@ async fn run_remote(
     ui: ui_mpsc::UnboundedSender<ForwardEvent>,
 ) -> Result<(), String> {
     if link.is_closed() {
-        return Err("SSH 连接已断开，转发已停止。".into());
+        return Err(ssh_closed_err());
     }
     let bind_addr = if rule.bind_addr.trim().is_empty() {
         "127.0.0.1".to_string()
@@ -283,18 +311,33 @@ async fn run_remote(
     let started = tokio::select! {
         _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(()),
         _ = closed.wait_for(|v| v.is_some()) => {
-            return Err("SSH 连接已断开，转发已停止。".into());
+            return Err(ssh_closed_err());
         }
         res = tokio::time::timeout(DIAL_TIMEOUT, link.start_remote_forward(&bind_addr, rule.bind_port)) => res,
     };
     let mut lease = started
-        .map_err(|_| "向服务器申请远程端口转发超时，请检查网络连接。".to_string())?
+        .map_err(|_| {
+            i18n::tr(
+                "向服务器申请远程端口转发超时，请检查网络连接。",
+                "Timed out requesting remote port forward from server. Check your network connection.",
+            )
+            .to_string()
+        })?
         .map_err(|err| match err {
-            russh::Error::RequestDenied => format!(
-                "服务器拒绝了远程端口 {} 的转发（端口可能已被占用、同端口规则重复，或服务器未开启 AllowTcpForwarding / GatewayPorts）。",
-                rule.bind_port
-            ),
-            other => format!("开启远程端口转发失败：{other}"),
+            russh::Error::RequestDenied => match i18n::live() {
+                Lang::ZhCn => format!(
+                    "服务器拒绝了远程端口 {} 的转发（端口可能已被占用、同端口规则重复，或服务器未开启 AllowTcpForwarding / GatewayPorts）。",
+                    rule.bind_port
+                ),
+                Lang::En => format!(
+                    "Server denied remote port {} forward (port may already be in use, duplicated by another rule, or AllowTcpForwarding / GatewayPorts is disabled).",
+                    rule.bind_port
+                ),
+            },
+            other => match i18n::live() {
+                Lang::ZhCn => format!("开启远程端口转发失败：{other}"),
+                Lang::En => format!("Failed to start remote port forward: {other}"),
+            },
         })?;
 
     let _ = ui.unbounded_send(ForwardEvent::Started);
@@ -306,7 +349,7 @@ async fn run_remote(
         let permit = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => break Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                break Err("SSH 连接已断开，转发已停止。".into());
+                break Err(ssh_closed_err());
             }
             p = permits.clone().acquire_owned() => match p {
                 Ok(p) => p,
@@ -316,7 +359,7 @@ async fn run_remote(
         let maybe_item = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => break Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                break Err("SSH 连接已断开，转发已停止。".into());
+                break Err(ssh_closed_err());
             }
             item = lease.incoming.recv() => item,
         };
@@ -366,7 +409,7 @@ async fn run_dynamic(
     ui: ui_mpsc::UnboundedSender<ForwardEvent>,
 ) -> Result<(), String> {
     if link.is_closed() {
-        return Err("SSH 连接已断开，转发已停止。".into());
+        return Err(ssh_closed_err());
     }
     let bind_addr = if rule.bind_addr.trim().is_empty() {
         "127.0.0.1".to_string()
@@ -385,7 +428,7 @@ async fn run_dynamic(
         let permit = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                return Err("SSH 连接已断开，转发已停止。".into());
+                return Err(ssh_closed_err());
             }
             p = permits.clone().acquire_owned() => match p {
                 Ok(p) => p,
@@ -395,7 +438,7 @@ async fn run_dynamic(
         let accepted = tokio::select! {
             _ = stop_rx.wait_for(|&stopped| stopped) => return Ok(()),
             _ = closed.wait_for(|v| v.is_some()) => {
-                return Err("SSH 连接已断开，转发已停止。".into());
+                return Err(ssh_closed_err());
             }
             accepted = listener.accept() => accepted,
         };
@@ -406,7 +449,12 @@ async fn run_dynamic(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
-            Err(err) => return Err(format!("接收本地 SOCKS5 连接失败：{err}")),
+            Err(err) => {
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("接收本地 SOCKS5 连接失败：{err}"),
+                    Lang::En => format!("Failed to accept local SOCKS5 connection: {err}"),
+                });
+            }
         };
         let _ = client_stream.set_nodelay(true);
         let link = link.clone();

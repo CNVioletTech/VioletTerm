@@ -27,7 +27,7 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "..\..\assets\icon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE_NAME}"
-!define MUI_FINISHPAGE_RUN_TEXT "启动 ${APP_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FinishRunText)"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
@@ -39,9 +39,25 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
+!insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-Section "${APP_NAME}（必选）" SecCore
+LangString FinishRunText ${LANG_ENGLISH} "Launch ${APP_NAME}"
+LangString FinishRunText ${LANG_SIMPCHINESE} "启动 ${APP_NAME}"
+
+LangString SecCoreName ${LANG_ENGLISH} "${APP_NAME} (Required)"
+LangString SecCoreName ${LANG_SIMPCHINESE} "${APP_NAME}（必选）"
+
+LangString SecDesktopName ${LANG_ENGLISH} "Desktop Shortcut"
+LangString SecDesktopName ${LANG_SIMPCHINESE} "桌面快捷方式"
+
+LangString UninstallShortcutName ${LANG_ENGLISH} "Uninstall ${APP_NAME}"
+LangString UninstallShortcutName ${LANG_SIMPCHINESE} "卸载 ${APP_NAME}"
+
+LangString UninstallRunningMsg ${LANG_ENGLISH} "Please quit ${APP_NAME} before uninstalling."
+LangString UninstallRunningMsg ${LANG_SIMPCHINESE} "请先退出 ${APP_NAME} 后再卸载。"
+
+Section "$(SecCoreName)" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
   File "/oname=${EXE_NAME}" "${EXE_PATH}"
@@ -50,7 +66,10 @@ Section "${APP_NAME}（必选）" SecCore
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" "" "$INSTDIR\${EXE_NAME}" 0
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
+  ; Clean up any opposite-language uninstall shortcut left from a previous install.
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\$(UninstallShortcutName).lnk" "$INSTDIR\Uninstall.exe"
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
@@ -62,7 +81,7 @@ Section "${APP_NAME}（必选）" SecCore
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-Section "桌面快捷方式" SecDesktop
+Section "$(SecDesktopName)" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" "" "$INSTDIR\${EXE_NAME}" 0
 SectionEnd
 
@@ -70,10 +89,12 @@ Section "Uninstall"
   ClearErrors
   Delete "$INSTDIR\${EXE_NAME}"
   IfErrors 0 +3
-    MessageBox MB_OK|MB_ICONEXCLAMATION "请先退出 ${APP_NAME} 后再卸载。" /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(UninstallRunningMsg)" /SD IDOK
     Abort
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\$(UninstallShortcutName).lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$INSTDIR\LICENSE"

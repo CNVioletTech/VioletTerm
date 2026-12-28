@@ -1,7 +1,10 @@
 //! 解析 OpenSSH 配置文件（~/.ssh/config 这种格式）。
 //! 只读取用户自己选的文件里的文本，绝不读取或复制密钥文件内容，也不自动展开 Include 外部文件。
 
-use crate::store::{Auth, Host, Protocol};
+use crate::{
+    i18n::{self, Lang},
+    store::{Auth, Host, Protocol},
+};
 use anyhow::{Context as _, Result, bail};
 use std::{
     collections::HashSet,
@@ -60,20 +63,45 @@ pub struct ParseOutcome {
 
 /// 从磁盘读取并解析用户选中的 OpenSSH 配置文件。
 pub fn load_file(path: &Path, existing: &[Host]) -> Result<ParseOutcome> {
-    let meta = fs::metadata(path).with_context(|| format!("打不开文件：{}", path.display()))?;
+    let meta = fs::metadata(path).with_context(|| match i18n::live() {
+        Lang::ZhCn => format!("打不开文件：{}", path.display()),
+        Lang::En => format!("Cannot open file: {}", path.display()),
+    })?;
     if !meta.is_file() {
-        bail!("选中的不是普通文件");
+        bail!(
+            "{}",
+            i18n::tr("选中的不是普通文件", "Selected item is not a regular file")
+        );
     }
-    let file = File::open(path).with_context(|| format!("读不了文件：{}", path.display()))?;
+    let file = File::open(path).with_context(|| match i18n::live() {
+        Lang::ZhCn => format!("读不了文件：{}", path.display()),
+        Lang::En => format!("Cannot read file: {}", path.display()),
+    })?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .with_context(|| format!("读不了文件：{}", path.display()))?;
+        .with_context(|| match i18n::live() {
+            Lang::ZhCn => format!("读不了文件：{}", path.display()),
+            Lang::En => format!("Cannot read file: {}", path.display()),
+        })?;
     if bytes.len() as u64 > MAX_BYTES {
-        bail!("文件超过 2 MB，不像 OpenSSH 配置文件");
+        bail!(
+            "{}",
+            i18n::tr(
+                "文件超过 2 MB，不像 OpenSSH 配置文件",
+                "File exceeds 2 MB and does not look like an OpenSSH config file",
+            )
+        );
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow::anyhow!("这个文件不是文本配置，请选 OpenSSH 配置文件"))?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "{}",
+            i18n::tr(
+                "这个文件不是文本配置，请选 OpenSSH 配置文件",
+                "This file is not a valid text config. Please select an OpenSSH config file.",
+            )
+        )
+    })?;
     Ok(parse(&text, existing, &default_user()))
 }
 

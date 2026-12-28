@@ -4,7 +4,7 @@ use super::{
     dialogs::{field, problem, title},
     *,
 };
-use crate::{copy, store::Shortcut, theme};
+use crate::{copy, i18n::{self, Lang}, store::Shortcut, theme};
 use gpui::{ClickEvent, Div, MouseButton, MouseDownEvent, point};
 use gpui_component::tooltip::Tooltip;
 
@@ -27,8 +27,9 @@ impl AppView {
     ) {
         let (id, name, command) =
             old.map_or_else(Default::default, |old| (old.id, old.name, old.command));
-        let name = Self::input(copy::SHORTCUT_NAME, &name, false, window, cx);
-        let command = Self::input("比如 df -h", &command, false, window, cx);
+        let c = copy::get();
+        let name = Self::input(c.shortcut_name, &name, false, window, cx);
+        let command = Self::input(i18n::tr("比如 df -h", "e.g. df -h"), &command, false, window, cx);
         name.update(cx, |input, cx| input.focus(window, cx));
         let _enter = [&name, &command].map(|input| {
             cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
@@ -48,13 +49,16 @@ impl AppView {
         let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let (name, command) = (read(&ask.name), read(&ask.command));
         let problem = if command.is_empty() {
-            "命令没填".to_string()
+            i18n::tr("命令没填", "Command is required").to_string()
         } else if command.contains(char::is_control) {
-            "命令只能写一行".to_string()
+            i18n::tr("命令只能写一行", "Command must be a single line").to_string()
         } else {
             match self.shortcuts.put(Shortcut { id: ask.id, name, command }) {
                 Ok(()) => return self.close_dialog(window, cx),
-                Err(err) => format!("没存下来：{err:#}"),
+                Err(err) => match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err:#}"),
+                    Lang::En => format!("Failed to save: {err:#}"),
+                },
             }
         };
         ask.error = Some(problem.into());
@@ -63,20 +67,28 @@ impl AppView {
 
     pub(super) fn shortcut_dialog(&self, ask: &AskShortcut, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         dialog(p, 460.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(p, if ask.id == 0 { "新建快捷命令" } else { "编辑快捷命令" }))
-            .child(field(p, "名称", &ask.name, false).flex_none())
-            .child(field(p, "命令", &ask.command, false).flex_none())
+            .child(title(
+                p,
+                if ask.id == 0 {
+                    i18n::tr("新建快捷命令", "New Snippet")
+                } else {
+                    i18n::tr("编辑快捷命令", "Edit Snippet")
+                },
+            ))
+            .child(field(p, i18n::tr("名称", "Name"), &ask.name, false).flex_none())
+            .child(field(p, i18n::tr("命令", "Command"), &ask.command, false).flex_none())
             .child(
                 col()
                     .gap(px(2.))
-                    .child(text(copy::SHORTCUT_NOTE, 12., p.text_3))
-                    .child(text(copy::SHORTCUT_PLAIN, 12., p.text_3)),
+                    .child(text(c.shortcut_note, 12., p.text_3))
+                    .child(text(c.shortcut_plain, 12., p.text_3)),
             )
             .children(problem(p, &ask.error))
-            .child(self.answers(button("go", "保存").primary(), cx, Self::submit_shortcut))
+            .child(self.answers(button("go", i18n::tr("保存", "Save")).primary(), cx, Self::submit_shortcut))
     }
 
     /// 填进这个会话的终端，光标也跟过去，看一眼就能按回车。
@@ -89,7 +101,7 @@ impl AppView {
             let filled = view.update(cx, |view, cx| view.fill_shortcut(&line, cx));
             window.focus(&view.focus_handle(cx), cx);
             if !filled {
-                self.warn(copy::SHORTCUT_BUSY, window, cx);
+                self.warn(copy::get().shortcut_busy, window, cx);
             }
         }
     }
@@ -97,7 +109,7 @@ impl AppView {
     pub(super) fn shortcut_bar(&self, session: usize, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let all = clickable(p, row().id("shortcuts").flex_none().h(px(26.)).px(px(6.)).gap(px(4.)).rounded(px(6.)))
-            .child(text("快捷命令", 12., p.text_3))
+            .child(text(i18n::tr("快捷命令", "Snippets"), 12., p.text_3))
             .child(icon("chevron-down", 13., p.text_3))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let at = At::Above(event.position() - point(px(12.), px(16.)));
@@ -119,7 +131,7 @@ impl AppView {
                                 .max_w(px(420.))
                                 .gap(px(2.))
                                 .child(text(whole.clone(), 12., p.text).font_family(MONO))
-                                .child(text(copy::SHORTCUT_HINT, 11.5, p.text_3))
+                                .child(text(copy::get().shortcut_hint, 11.5, p.text_3))
                         })
                         .build(window, cx)
                     })

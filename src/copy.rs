@@ -1,122 +1,403 @@
-//! 界面上的成句文案，都放在这里，方便以后改字和翻译。
+//! 界面上的成句文案，集中存放并由编译器保证中英文词条一一对应。
+
+use crate::i18n::{self, Lang};
 
 pub const APP_NAME: &str = "SSH Tool";
 
-pub const BANNER_TITLE: &str = "连服务器，不用折腾";
-pub const BANNER_SUB: &str = "管好常用连接，按分组就能很快找到主机。";
-pub const BANNER_NOTE: &str = "密码存进系统钥匙串，连接前会核对服务器指纹";
-pub const BTN_CONNECT: &str = "连接服务器";
-pub const BTN_LOCAL: &str = "打开本地终端";
-pub const EMPTY_TITLE: &str = "还没连过服务器";
-pub const EMPTY_SUB: &str = "先新建一个连接，连过后会显示在这里。";
-pub const QUICK_NEW: &str = "添加一台服务器";
-pub const QUICK_FILES: &str = "上传和下载文件";
-pub const QUICK_FORWARD: &str = "本地、远程和动态转发";
-pub const QUICK_SETTINGS: &str = "调整终端和外观";
-pub const GROUP_ADD: &str = "给服务器分个类";
-pub const COMING: &str = "还在开发中";
-pub const KEY_NEW_TITLE: &str = "第一次连接，核对服务器指纹";
-pub const KEY_NEW_BODY: &str = "指纹用来确认连对了服务器，防止被冒充。请和管理员给的或服务器本身的指纹比对，一致再继续。";
-pub const KEY_CHANGED_TITLE: &str = "服务器指纹变了，已拦下连接";
-pub const KEY_CHANGED_BODY: &str = "这台服务器的指纹和上次记的不一样。可能是重装过系统，也可能有人在冒充。请先找管理员核实，确认没问题后再连接。";
-pub const AUTH_FAILED: &str = "用户名或密码不对，请检查后再试。";
-pub const CONNECT_FAILED: &str = "连不上服务器，请检查地址、端口和网络。";
+pub struct Copy {
+    pub banner_title: &'static str,
+    pub banner_sub: &'static str,
+    pub banner_note: &'static str,
+    pub btn_connect: &'static str,
+    pub btn_local: &'static str,
+    pub empty_title: &'static str,
+    pub empty_sub: &'static str,
+    pub quick_new: &'static str,
+    pub quick_files: &'static str,
+    pub quick_forward: &'static str,
+    pub quick_settings: &'static str,
+    pub group_add: &'static str,
+    pub coming: &'static str,
+    pub key_new_title: &'static str,
+    pub key_new_body: &'static str,
+    pub key_changed_title: &'static str,
+    pub key_changed_body: &'static str,
+    pub auth_failed: &'static str,
+    pub connect_failed: &'static str,
 
-pub const REMEMBER_NOTE: &str = "密码存进系统钥匙串，不会写进配置文件";
-pub const REMEMBER_KEY_NOTE: &str = "口令会存进系统钥匙串，不会写进配置文件";
-pub const KEY_FILE_NOTE: &str = "只记住文件位置，不会复制密钥内容";
-pub const PASSPHRASE_NEEDED: &str = "这个密钥文件设了口令，输入口令才能继续。";
-pub const PASSPHRASE_WRONG: &str = "密钥口令不对，重新输入后再试";
-pub const KEY_FILE_UNREADABLE: &str = "文件读不了，请检查它还在不在、有没有读取权限。";
-pub const NOT_A_KEY: &str = "这不是可用私钥，请换一个，别选 .pub 公钥。";
-pub const KEY_REJECTED: &str = "服务器不认这把密钥，换一把或检查公钥配置";
-pub const KEYCHAIN_FAILED: &str = "登录成功，但密码没存进系统钥匙串，下次还要输。";
-pub const KEYCHAIN_SAVE_FAILED: &str = "配置已保存，但密码没存进系统钥匙串，下次连接可能还要重新输入。";
-pub const TEST_PASSED: &str = "连接成功";
-pub const DELETE_HOST: &str = "只从软件里删掉这台主机的记录，不影响服务器。";
-pub const DELETE_GROUP: &str = "删除分组后，组里的主机会移到「默认分组」，不会被删。";
-pub const NOT_FOUND: &str = "没找到匹配内容";
-pub const DELETE_REMOTE: &str = "服务器没有回收站，删了找不回来。文件夹里的东西也会一起删掉。";
-#[cfg(not(windows))]
-pub const DELETE_LOCAL: &str = "会移到系统废纸篓，还能从里面找回来。";
-#[cfg(windows)]
-pub const DELETE_LOCAL: &str = "会移到系统回收站，还能从里面找回来。";
-pub const SAME_FOR_ALL: &str = "后面遇到同名文件都这样处理";
-pub const FOLDER_EMPTY: &str = "这个文件夹是空的";
-pub const REMOTE_UNWRITABLE: &str = "服务器上没有写入权限，换个文件夹或检查权限";
-pub const REMOTE_UNREADABLE: &str = "服务器上没有读取权限，不能打开或下载，检查权限后再试";
-pub const REMOTE_MISSING: &str = "服务器上找不到文件或文件夹，可能被删或改名，刷新看看";
-pub const REMOTE_REFUSED: &str = "服务器拒绝了操作，检查是不是磁盘满了或不允许这样改";
-pub const LOCAL_DENIED: &str = "本地没有读写权限，检查权限或换个文件夹";
-pub const LOCAL_MISSING: &str = "本地找不到文件或文件夹，可能被删或改名，刷新看看";
-pub const LOCAL_FULL: &str = "本地磁盘满了，存不下，清理空间后再试";
-pub const NAME_TAKEN: &str = "这个名字已经有了，换一个再试";
-pub const NAME_CLASH: &str = "目标位置有同名的，文件和文件夹没法互相覆盖，先改名";
-pub const NAME_BAD: &str = "名字里有不能用的符号，改掉后再试";
-pub const FILE_ODD: &str = "设备、管道这类特殊文件没法传，改选普通文件再传";
-pub const FILE_SHORT: &str = "传完大小对不上，没保存，可能被别的程序改了，再传一次";
-pub const FILES_ODD: &str = "传完了，{n} 个管道、设备等特殊文件传不了，已跳过";
-pub const NO_SFTP: &str = "这台服务器没开文件传输（SFTP），联系管理员开启";
-pub const TRANSFER_LOST: &str = "连接断开，传到一半的文件已删掉，重连后再传";
-pub const TRANSFER_LEFT: &str = "上传断线，没传完的 .part 文件重连后会自动删掉";
-pub const TRANSFER_ASIDE: &str = "覆盖服务器文件时断线，旧文件没丢，暂时改名叫 {name}，重连后会自动放回原处";
-pub const FOLDER_HUGE: &str = "文件夹内容太多或层级太深，已停止处理，分开传或分开删";
-pub const MONITOR_NOTE: &str = "数据每 3 秒刷新一次，只在本机显示，不会保存";
-pub const MONITOR_STALE: &str = "服务器暂时没回应，图上还是旧数据，正在自动重试";
-pub const MONITOR_NEEDS_HOST: &str = "服务器连接已断开，重新连上才能看监控";
-pub const NOT_LINUX_TITLE: &str = "这台服务器不是 Linux，看不了监控";
-pub const NOT_LINUX_BODY: &str = "监控目前只支持 Linux，终端和文件管理照常能用。";
-pub const MONITOR_SILENT_TITLE: &str = "没读到监控数据";
-pub const MONITOR_SILENT_BODY: &str = "服务器可能不让运行查询命令，或者太久没回应。\n终端和文件管理照常能用，可以点重试。";
-pub const SHORTCUT_NOTE: &str = "点一下只填进终端，不会自动运行，确认后再按回车";
-pub const SHORTCUT_PLAIN: &str = "命令保存在这台电脑上，不加密，别把密码、密钥写进去";
-pub const SHORTCUT_NAME: &str = "可不填，默认用命令当名字";
-pub const SHORTCUT_HINT: &str = "点右键可以修改或删除";
-pub const SHORTCUT_BUSY: &str = "当前有程序占满整个终端，没有填入命令，先退出这个程序再点";
-pub const DELETE_SHORTCUT: &str = "只从快捷命令栏里删掉，不影响服务器。";
-pub const CLOSE_BUSY_TITLE: &str = "还有 {n} 项没传完，要关掉标签吗？";
-pub const CLOSE_BUSY_BODY: &str = "现在关掉会停止传输，没传完的文件不会保留，下次要从头传。";
-pub const CLOSE_OVER_TITLE: &str = "已经没有文件在传了，还要关掉标签吗？";
-pub const QUIT_BUSY_TITLE: &str = "还有 {n} 项没传完，要退出吗？";
-pub const QUIT_BUSY_BODY: &str = "现在退出会停止传输，没传完的文件不会保留，下次要从头传。";
-pub const QUIT_OVER_TITLE: &str = "后台任务都已经结束了，还要退出吗？";
-pub const QUIT_STOPPING: &str = "正在停止传输并清理半截文件，请稍等…";
-pub const FOLLOW_SYSTEM_NOTE: &str = "系统切到深色模式时，自动换成你选好的深色主题";
-pub const FILES_NEED_HOST: &str = "还没连上任何服务器，先连一台再管理文件";
-pub const RECENT_EMPTY: &str = "还没连接过服务器，连过的会显示在这里";
-pub const GROUP_EMPTY: &str = "这个分组里还没有主机，添加后会显示在这里";
-pub const LOCAL_TITLE: &str = "本地终端";
-pub const LOCAL_ENDED: &str = "本地终端已经结束。";
-pub const LOCAL_NO_FILES: &str = "本地终端不需要远程文件管理";
-pub const LOCAL_NO_MONITOR: &str = "本地终端暂不支持服务器监控";
-pub const IMPORT_NOTE: &str = "读取 OpenSSH 配置里的 Host、HostName、Port、User 和 IdentityFile。不会读取或复制密钥内容。";
-pub const IMPORT_EMPTY: &str = "这个文件里没有找到可以导入的主机配置";
-pub const IMPORT_TRUNCATED: &str = "配置文件里的主机较多，先显示前 500 台";
-pub const MANAGE_GROUPS_NOTE: &str = "删除分组不会删掉主机，组里的主机会自动移回「默认分组」。";
-pub const SFTP_NO_TERM: &str = "SFTP 连接只管传文件，不开终端";
-pub const SFTP_NO_MONITOR: &str = "SFTP 连接不支持服务器监控";
-pub const PROXY_NOTE: &str = "代理配置保存在本机，密码只存进系统钥匙串，不会写进配置文件。";
-pub const PROXY_AUTH_FAILED: &str = "代理需要认证，或者代理用户名和密码不对，请在高级设置里检查代理配置。";
-pub const FORWARD_BG_NOTE: &str = "关闭此窗口后，已启动的转发会在后台继续运行；已连上的主机直接复用现有连接，未连上的会自动在后台建立隧道。";
-pub const FORWARD_LAN_WARN: &str = "注意：监听 0.0.0.0 后，同一局域网里的其它设备无需密码即可连上这个端口。";
-pub const FORWARD_QUIT_BODY: &str = "退出软件会立刻断开所有正在运行的端口转发，通过这些端口连上的数据库、网页或代理也会一起中断。";
-pub const AI_SAFETY_NOTE: &str = "命令只提供「复制」和「填入终端」，绝不自动运行";
-pub const AI_CMD_NOTE: &str = "只填进终端，不会自动运行";
-pub const AI_OFFLINE_NOTE: &str = "离线模式 · 不联网，不上传任何终端数据";
-pub const AI_KEY_NOTE: &str = "API Key 只存进系统钥匙串，不会写进配置文件。";
-pub const AI_CTX_DESC: &str = "默认关闭。开启后只发送主机系统类型和你主动选中的终端片段，绝不发送密码、私钥或钥匙串内容。";
-pub const AI_HTTP_WARN: &str = "当前使用的是明文 HTTP，仅建议用于本机或可信内网服务。";
-pub const AI_V3_DESC: &str = "使用你自建同步服务器中转的大模型，界面实时查看剩余额度与消耗明细，无需在每台电脑重复填 API Key。";
-pub const AI_SFTP_NO_FILL: &str = "SFTP 连接没有终端，请先复制命令";
-pub const TELNET_WARN: &str = "Telnet 使用明文传输，仅建议在可信内网中使用。连接后请在终端按设备提示输入账号和密码。";
-pub const TELNET_NO_FILES: &str = "Telnet 连接不支持远程文件管理";
-pub const TELNET_NO_MONITOR: &str = "Telnet 连接不支持服务器监控";
-pub const SERIAL_HINT: &str = "交换机 Console 常用参数：9600 bps、8 数据位、无校验、1 停止位。请先接好 USB 转串口线，并确认没有被其他软件占用。";
-#[cfg(target_os = "macos")]
-pub const RDP_NOTE: &str = "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用 Microsoft Windows App 打开远程桌面，若客户端弹出凭据提示，请按提示登录。";
-#[cfg(not(target_os = "macos"))]
-pub const RDP_NOTE: &str = "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用系统自带远程桌面（mstsc.exe），已保存密码会以本机加密凭据传入。";
-pub const RDP_MAC_MISSING: &str = "未检测到 Microsoft Windows App（原 Microsoft Remote Desktop）。请先前往 Mac App Store 免费安装「Windows App」，装好后再点连接。";
-pub const RDP_WIN_MISSING: &str = "找不到系统自带远程桌面程序（mstsc.exe），请确认系统已启用远程桌面客户端。";
-pub const SERIAL_NO_FILES: &str = "串口连接不支持远程文件管理";
-pub const SERIAL_NO_MONITOR: &str = "串口连接不支持服务器监控";
+    pub remember_note: &'static str,
+    pub remember_key_note: &'static str,
+    pub key_file_note: &'static str,
+    pub passphrase_needed: &'static str,
+    pub passphrase_wrong: &'static str,
+    pub key_file_unreadable: &'static str,
+    pub not_a_key: &'static str,
+    pub key_rejected: &'static str,
+    pub keychain_failed: &'static str,
+    pub keychain_save_failed: &'static str,
+    pub test_passed: &'static str,
+    pub delete_host: &'static str,
+    pub delete_group: &'static str,
+    pub not_found: &'static str,
+    pub delete_remote: &'static str,
+    pub delete_local: &'static str,
+    pub same_for_all: &'static str,
+    pub folder_empty: &'static str,
+    pub remote_unwritable: &'static str,
+    pub remote_unreadable: &'static str,
+    pub remote_missing: &'static str,
+    pub remote_refused: &'static str,
+    pub local_denied: &'static str,
+    pub local_missing: &'static str,
+    pub local_full: &'static str,
+    pub name_taken: &'static str,
+    pub name_clash: &'static str,
+    pub name_bad: &'static str,
+    pub file_odd: &'static str,
+    pub file_short: &'static str,
+    pub files_odd: &'static str,
+    pub no_sftp: &'static str,
+    pub transfer_lost: &'static str,
+    pub transfer_left: &'static str,
+    pub transfer_aside: &'static str,
+    pub folder_huge: &'static str,
+    pub monitor_note: &'static str,
+    pub monitor_stale: &'static str,
+    pub monitor_needs_host: &'static str,
+    pub not_linux_title: &'static str,
+    pub not_linux_body: &'static str,
+    pub monitor_silent_title: &'static str,
+    pub monitor_silent_body: &'static str,
+    pub shortcut_note: &'static str,
+    pub shortcut_plain: &'static str,
+    pub shortcut_name: &'static str,
+    pub shortcut_hint: &'static str,
+    pub shortcut_busy: &'static str,
+    pub delete_shortcut: &'static str,
+    pub close_busy_title: &'static str,
+    pub close_busy_body: &'static str,
+    pub close_over_title: &'static str,
+    pub quit_busy_title: &'static str,
+    pub quit_busy_body: &'static str,
+    pub quit_over_title: &'static str,
+    pub quit_stopping: &'static str,
+    pub follow_system_note: &'static str,
+    pub files_need_host: &'static str,
+    pub recent_empty: &'static str,
+    pub group_empty: &'static str,
+    pub local_title: &'static str,
+    pub local_ended: &'static str,
+    pub local_no_files: &'static str,
+    pub local_no_monitor: &'static str,
+    pub import_note: &'static str,
+    pub import_empty: &'static str,
+    pub import_truncated: &'static str,
+    pub manage_groups_note: &'static str,
+    pub sftp_no_term: &'static str,
+    pub sftp_no_monitor: &'static str,
+    pub proxy_note: &'static str,
+    pub proxy_auth_failed: &'static str,
+    pub forward_bg_note: &'static str,
+    pub forward_lan_warn: &'static str,
+    pub forward_quit_body: &'static str,
+    pub ai_safety_note: &'static str,
+    pub ai_cmd_note: &'static str,
+    pub ai_offline_note: &'static str,
+    pub ai_key_note: &'static str,
+    pub ai_ctx_desc: &'static str,
+    pub ai_http_warn: &'static str,
+    pub ai_v3_desc: &'static str,
+    pub ai_sftp_no_fill: &'static str,
+    pub telnet_warn: &'static str,
+    pub telnet_no_files: &'static str,
+    pub telnet_no_monitor: &'static str,
+    pub serial_hint: &'static str,
+    pub rdp_note: &'static str,
+    pub rdp_mac_missing: &'static str,
+    pub rdp_win_missing: &'static str,
+    pub serial_no_files: &'static str,
+    pub serial_no_monitor: &'static str,
+}
+
+static ZH: Copy = Copy {
+    banner_title: "连服务器，不用折腾",
+    banner_sub: "管好常用连接，按分组就能很快找到主机。",
+    banner_note: "密码存进系统钥匙串，连接前会核对服务器指纹",
+    btn_connect: "连接服务器",
+    btn_local: "打开本地终端",
+    empty_title: "还没连过服务器",
+    empty_sub: "先新建一个连接，连过后会显示在这里。",
+    quick_new: "添加一台服务器",
+    quick_files: "上传和下载文件",
+    quick_forward: "本地、远程和动态转发",
+    quick_settings: "调整终端、主题和语言",
+    group_add: "给服务器分个类",
+    coming: "还在开发中",
+    key_new_title: "第一次连接，核对服务器指纹",
+    key_new_body: "指纹用来确认连对了服务器，防止被冒充。请和管理员给的或服务器本身的指纹比对，一致再继续。",
+    key_changed_title: "服务器指纹变了，已拦下连接",
+    key_changed_body: "这台服务器的指纹和上次记的不一样。可能是重装过系统，也可能有人在冒充。请先找管理员核实，确认没问题后再连接。",
+    auth_failed: "用户名或密码不对，请检查后再试。",
+    connect_failed: "连不上服务器，请检查地址、端口和网络。",
+
+    remember_note: "密码存进系统钥匙串，不会写进配置文件",
+    remember_key_note: "口令会存进系统钥匙串，不会写进配置文件",
+    key_file_note: "只记住文件位置，不会复制密钥内容",
+    passphrase_needed: "这个密钥文件设了口令，输入口令才能继续。",
+    passphrase_wrong: "密钥口令不对，重新输入后再试",
+    key_file_unreadable: "文件读不了，请检查它还在不在、有没有读取权限。",
+    not_a_key: "这不是可用私钥，请换一个，别选 .pub 公钥。",
+    key_rejected: "服务器不认这把密钥，换一把或检查公钥配置",
+    keychain_failed: "登录成功，但密码没存进系统钥匙串，下次还要输。",
+    keychain_save_failed: "配置已保存，但密码没存进系统钥匙串，下次连接可能还要重新输入。",
+    test_passed: "连接成功",
+    delete_host: "只从软件里删掉这台主机的记录，不影响服务器。",
+    delete_group: "删除分组后，组里的主机会移到「默认分组」，不会被删。",
+    not_found: "没找到匹配内容",
+    delete_remote: "服务器没有回收站，删了找不回来。文件夹里的东西也会一起删掉。",
+    #[cfg(not(windows))]
+    delete_local: "会移到系统废纸篓，还能从里面找回来。",
+    #[cfg(windows)]
+    delete_local: "会移到系统回收站，还能从里面找回来。",
+    same_for_all: "后面遇到同名文件都这样处理",
+    folder_empty: "这个文件夹是空的",
+    remote_unwritable: "服务器上没有写入权限，换个文件夹或检查权限",
+    remote_unreadable: "服务器上没有读取权限，不能打开或下载，检查权限后再试",
+    remote_missing: "服务器上找不到文件或文件夹，可能被删或改名，刷新看看",
+    remote_refused: "服务器拒绝了操作，检查是不是磁盘满了或不允许这样改",
+    local_denied: "本地没有读写权限，检查权限或换个文件夹",
+    local_missing: "本地找不到文件或文件夹，可能被删或改名，刷新看看",
+    local_full: "本地磁盘满了，存不下，清理空间后再试",
+    name_taken: "这个名字已经有了，换一个再试",
+    name_clash: "目标位置有同名的，文件和文件夹没法互相覆盖，先改名",
+    name_bad: "名字里有不能用的符号，改掉后再试",
+    file_odd: "设备、管道这类特殊文件没法传，改选普通文件再传",
+    file_short: "传完大小对不上，没保存，可能被别的程序改了，再传一次",
+    files_odd: "传完了，{n} 个管道、设备等特殊文件传不了，已跳过",
+    no_sftp: "这台服务器没开文件传输（SFTP），联系管理员开启",
+    transfer_lost: "连接断开，传到一半的文件已删掉，重连后再传",
+    transfer_left: "上传断线，没传完的 .part 文件重连后会自动删掉",
+    transfer_aside: "覆盖服务器文件时断线，旧文件没丢，暂时改名叫 {name}，重连后会自动放回原处",
+    folder_huge: "文件夹内容太多或层级太深，已停止处理，分开传或分开删",
+    monitor_note: "数据每 3 秒刷新一次，只在本机显示，不会保存",
+    monitor_stale: "服务器暂时没回应，图上还是旧数据，正在自动重试",
+    monitor_needs_host: "服务器连接已断开，重新连上才能看监控",
+    not_linux_title: "这台服务器不是 Linux，看不了监控",
+    not_linux_body: "监控目前只支持 Linux，终端和文件管理照常能用。",
+    monitor_silent_title: "没读到监控数据",
+    monitor_silent_body: "服务器可能不让运行查询命令，或者太久没回应。\n终端和文件管理照常能用，可以点重试。",
+    shortcut_note: "点一下只填进终端，不会自动运行，确认后再按回车",
+    shortcut_plain: "命令保存在这台电脑上，不加密，别把密码、密钥写进去",
+    shortcut_name: "可不填，默认用命令当名字",
+    shortcut_hint: "点右键可以修改或删除",
+    shortcut_busy: "当前有程序占满整个终端，没有填入命令，先退出这个程序再点",
+    delete_shortcut: "只从快捷命令栏里删掉，不影响服务器。",
+    close_busy_title: "还有 {n} 项没传完，要关掉标签吗？",
+    close_busy_body: "现在关掉会停止传输，没传完的文件不会保留，下次要从头传。",
+    close_over_title: "已经没有文件在传了，还要关掉标签吗？",
+    quit_busy_title: "还有 {n} 项没传完，要退出吗？",
+    quit_busy_body: "现在退出会停止传输，没传完的文件不会保留，下次要从头传。",
+    quit_over_title: "后台任务都已经结束了，还要退出吗？",
+    quit_stopping: "正在停止传输并清理半截文件，请稍等…",
+    follow_system_note: "系统切到深色模式时，自动换成你选好的深色主题",
+    files_need_host: "还没连上任何服务器，先连一台再管理文件",
+    recent_empty: "还没连接过服务器，连过的会显示在这里",
+    group_empty: "这个分组里还没有主机，添加后会显示在这里",
+    local_title: "本地终端",
+    local_ended: "本地终端已经结束。",
+    local_no_files: "本地终端不需要远程文件管理",
+    local_no_monitor: "本地终端暂不支持服务器监控",
+    import_note: "读取 OpenSSH 配置里的 Host、HostName、Port、User 和 IdentityFile。不会读取或复制密钥内容。",
+    import_empty: "这个文件里没有找到可以导入的主机配置",
+    import_truncated: "配置文件里的主机较多，先显示前 500 台",
+    manage_groups_note: "删除分组不会删掉主机，组里的主机会自动移回「默认分组」。",
+    sftp_no_term: "SFTP 连接只管传文件，不开终端",
+    sftp_no_monitor: "SFTP 连接不支持服务器监控",
+    proxy_note: "代理配置保存在本机，密码只存进系统钥匙串，不会写进配置文件。",
+    proxy_auth_failed: "代理需要认证，或者代理用户名和密码不对，请在高级设置里检查代理配置。",
+    forward_bg_note: "关闭此窗口后，已启动的转发会在后台继续运行；已连上的主机直接复用现有连接，未连上的会自动在后台建立隧道。",
+    forward_lan_warn: "注意：监听 0.0.0.0 后，同一局域网里的其它设备无需密码即可连上这个端口。",
+    forward_quit_body: "退出软件会立刻断开所有正在运行的端口转发，通过这些端口连上的数据库、网页或代理也会一起中断。",
+    ai_safety_note: "命令只提供「复制」和「填入终端」，绝不自动运行",
+    ai_cmd_note: "只填进终端，不会自动运行",
+    ai_offline_note: "离线模式 · 不联网，不上传任何终端数据",
+    ai_key_note: "API Key 只存进系统钥匙串，不会写进配置文件。",
+    ai_ctx_desc: "默认关闭。开启后只发送主机系统类型和你主动选中的终端片段，绝不发送密码、私钥或钥匙串内容。",
+    ai_http_warn: "当前使用的是明文 HTTP，仅建议用于本机或可信内网服务。",
+    ai_v3_desc: "使用你自建同步服务器中转的大模型，界面实时查看剩余额度与消耗明细，无需在每台电脑重复填 API Key。",
+    ai_sftp_no_fill: "SFTP 连接没有终端，请先复制命令",
+    telnet_warn: "Telnet 使用明文传输，仅建议在可信内网中使用。连接后请在终端按设备提示输入账号和密码。",
+    telnet_no_files: "Telnet 连接不支持远程文件管理",
+    telnet_no_monitor: "Telnet 连接不支持服务器监控",
+    serial_hint: "交换机 Console 常用参数：9600 bps、8 数据位、无校验、1 停止位。请先接好 USB 转串口线，并确认没有被其他软件占用。",
+    #[cfg(target_os = "macos")]
+    rdp_note: "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用 Microsoft Windows App 打开远程桌面，若客户端弹出凭据提示，请按提示登录。",
+    #[cfg(not(target_os = "macos"))]
+    rdp_note: "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用系统自带远程桌面（mstsc.exe），已保存密码会以本机加密凭据传入。",
+    rdp_mac_missing: "未检测到 Microsoft Windows App（原 Microsoft Remote Desktop）。请先前往 Mac App Store 免费安装「Windows App」，装好后再点连接。",
+    rdp_win_missing: "找不到系统自带远程桌面程序（mstsc.exe），请确认系统已启用远程桌面客户端。",
+    serial_no_files: "串口连接不支持远程文件管理",
+    serial_no_monitor: "串口连接不支持服务器监控",
+};
+
+static EN: Copy = Copy {
+    banner_title: "Connect servers, hassle-free",
+    banner_sub: "Organize hosts by group and jump into any terminal in seconds.",
+    banner_note: "Passwords stay in your OS keychain; host fingerprints are verified before connecting",
+    btn_connect: "Connect Server",
+    btn_local: "Local Terminal",
+    empty_title: "No servers yet",
+    empty_sub: "Add your first connection and it will appear here.",
+    quick_new: "Add a server",
+    quick_files: "Upload & download",
+    quick_forward: "SSH port tunnels",
+    quick_settings: "Theme & terminal",
+    group_add: "Organize your servers",
+    coming: "Coming soon",
+    key_new_title: "First connection — verify host fingerprint",
+    key_new_body: "Fingerprints confirm you're reaching the real server and prevent spoofing. Compare with the administrator's fingerprint before continuing.",
+    key_changed_title: "Host fingerprint changed — connection blocked",
+    key_changed_body: "This server's fingerprint differs from the one saved previously. It may have been reinstalled, or someone may be intercepting the connection. Verify with your administrator before connecting.",
+    auth_failed: "Incorrect username or password. Please check and try again.",
+    connect_failed: "Cannot reach server. Check the host address, port, and network.",
+
+    remember_note: "Stored in your OS keychain, never written to config files",
+    remember_key_note: "Passphrase is stored in your OS keychain, never written to config files",
+    key_file_note: "Only the file path is saved; key contents are never copied",
+    passphrase_needed: "This private key is encrypted. Enter its passphrase to continue.",
+    passphrase_wrong: "Incorrect key passphrase. Please try again.",
+    key_file_unreadable: "Cannot read the key file. Check that it exists and is readable.",
+    not_a_key: "Not a valid private key. Choose a private key file, not a .pub file.",
+    key_rejected: "Server rejected this key. Try another key or check authorized_keys.",
+    keychain_failed: "Signed in, but failed to save password to the OS keychain.",
+    keychain_save_failed: "Settings saved, but password could not be stored in the OS keychain.",
+    test_passed: "Connection succeeded",
+    delete_host: "Removes this host from SSH Tool only. The remote server is unaffected.",
+    delete_group: "Hosts in this group will move to \"Default\" and will not be deleted.",
+    not_found: "No matches",
+    delete_remote: "Remote servers have no trash — deleted files cannot be recovered. Folders are deleted recursively.",
+    #[cfg(not(windows))]
+    delete_local: "Items will be moved to Trash and can be restored from there.",
+    #[cfg(windows)]
+    delete_local: "Items will be moved to the Recycle Bin and can be restored from there.",
+    same_for_all: "Apply to all remaining conflicts",
+    folder_empty: "This folder is empty",
+    remote_unwritable: "No write permission on the server. Choose another folder or check permissions.",
+    remote_unreadable: "No read permission on the server. Check permissions and try again.",
+    remote_missing: "File or folder not found on server. It may have been moved or deleted — try refreshing.",
+    remote_refused: "Operation refused by server. Check disk space or file permissions.",
+    local_denied: "No local read/write permission. Check permissions or choose another folder.",
+    local_missing: "Local file or folder not found. It may have been moved or deleted — try refreshing.",
+    local_full: "Local disk is full. Free up some space and try again.",
+    name_taken: "That name already exists. Try another name.",
+    name_clash: "A conflicting file or folder exists at the target. Rename it first.",
+    name_bad: "Name contains invalid characters. Please change it and try again.",
+    file_odd: "Special files (devices, pipes, etc.) cannot be transferred. Select regular files instead.",
+    file_short: "Transferred size mismatch; file was not saved. It may have changed during transfer — try again.",
+    files_odd: "Done. Skipped {n} special file(s) (pipes, devices, etc.).",
+    no_sftp: "SFTP is not enabled on this server. Contact your administrator.",
+    transfer_lost: "Connection lost. Incomplete files were removed — reconnect to retry.",
+    transfer_left: "Upload interrupted. Partial .part files will be cleaned up automatically after reconnecting.",
+    transfer_aside: "Disconnected while overwriting. Original file was preserved as {name} and will be restored after reconnecting.",
+    folder_huge: "Folder has too many entries or is nested too deeply. Split the transfer or deletion into smaller parts.",
+    monitor_note: "Refreshes every 3 seconds; displayed locally only and never saved",
+    monitor_stale: "Server not responding yet — showing cached data while retrying",
+    monitor_needs_host: "Disconnected from server. Reconnect to view live metrics.",
+    not_linux_title: "Monitoring requires a Linux server",
+    not_linux_body: "Live metrics currently support Linux only. Terminal and File Manager still work normally.",
+    monitor_silent_title: "No monitoring data received",
+    monitor_silent_body: "The server may restrict metric commands or timed out.\nTerminal and File Manager still work normally — click Retry to try again.",
+    shortcut_note: "Clicks insert into the terminal without running — press Enter when ready",
+    shortcut_plain: "Stored locally in plaintext — never put passwords or private keys here",
+    shortcut_name: "Optional — defaults to the command text",
+    shortcut_hint: "Right-click to edit or delete",
+    shortcut_busy: "A full-screen program is active in the terminal. Exit it before inserting commands.",
+    delete_shortcut: "Removes this snippet from the toolbar only.",
+    close_busy_title: "{n} transfer(s) still running. Close this tab?",
+    close_busy_body: "Closing now cancels active transfers and discards incomplete files.",
+    close_over_title: "All transfers have finished. Still close this tab?",
+    quit_busy_title: "{n} transfer(s) still running. Quit anyway?",
+    quit_busy_body: "Quitting now cancels active transfers and discards incomplete files.",
+    quit_over_title: "All background tasks have finished. Still quit?",
+    quit_stopping: "Stopping transfers and cleaning up partial files…",
+    follow_system_note: "Automatically switch to your chosen dark theme in dark mode",
+    files_need_host: "No active server connection. Connect to a server first to manage files.",
+    recent_empty: "No recent connections yet. Servers you connect to will appear here.",
+    group_empty: "No hosts in this group yet. Add one and it will appear here.",
+    local_title: "Local Terminal",
+    local_ended: "Local terminal session ended.",
+    local_no_files: "Local terminal does not need remote file management",
+    local_no_monitor: "Server monitoring is not available for local terminals",
+    import_note: "Reads Host, HostName, Port, User, and IdentityFile from OpenSSH config. Key contents are never read or copied.",
+    import_empty: "No importable host entries found in this file",
+    import_truncated: "Large config file — showing the first 500 hosts",
+    manage_groups_note: "Deleting a group keeps its hosts and moves them back to \"Default\".",
+    sftp_no_term: "SFTP connections manage files only and do not open a terminal",
+    sftp_no_monitor: "Server monitoring is not available for SFTP connections",
+    proxy_note: "Proxy settings are saved locally. Passwords are stored in your OS keychain only.",
+    proxy_auth_failed: "Proxy authentication required or invalid credentials. Check proxy settings under Advanced.",
+    forward_bg_note: "Active forwards keep running in the background after closing this dialog. Connected hosts reuse their session; disconnected hosts connect automatically.",
+    forward_lan_warn: "Warning: binding to 0.0.0.0 lets any device on your LAN reach this port without a password.",
+    forward_quit_body: "Quitting immediately stops all active port forwards and drops any database, web, or proxy traffic using them.",
+    ai_safety_note: "Commands only support Copy or Insert — never auto-executed",
+    ai_cmd_note: "Inserts into terminal without running",
+    ai_offline_note: "Offline mode · No network or data uploaded",
+    ai_key_note: "API keys are stored in your OS keychain only, never in config files.",
+    ai_ctx_desc: "Off by default. When enabled, sends only the host OS type and terminal text you explicitly select — never passwords, keys, or keychain items.",
+    ai_http_warn: "Using plain HTTP. Recommended only for localhost or trusted private networks.",
+    ai_v3_desc: "Uses models relayed by your self-hosted sync server with live quota & usage history, without entering API keys on every machine.",
+    ai_sftp_no_fill: "SFTP connections have no terminal. Copy the command instead.",
+    telnet_warn: "Telnet transmits data in plaintext. Use on trusted private networks only, and log in directly in the terminal.",
+    telnet_no_files: "Remote file management is not available for Telnet",
+    telnet_no_monitor: "Server monitoring is not available for Telnet",
+    serial_hint: "Common switch Console defaults: 9600 bps, 8 data bits, No parity, 1 stop bit. Plug in your USB-to-serial adapter and ensure no other app holds the port.",
+    #[cfg(target_os = "macos")]
+    rdp_note: "Passwords stay in your OS keychain, never in config files or CLI args. Launches Microsoft Windows App for remote desktop; sign in if prompted.",
+    #[cfg(not(target_os = "macos"))]
+    rdp_note: "Passwords stay in your OS keychain, never in config files or CLI args. Launches Windows Remote Desktop (mstsc.exe) with locally encrypted credentials.",
+    rdp_mac_missing: "Microsoft Windows App (formerly Microsoft Remote Desktop) was not found. Install \"Windows App\" free from the Mac App Store, then try again.",
+    rdp_win_missing: "Windows Remote Desktop (mstsc.exe) was not found. Ensure the system RDP client is available.",
+    serial_no_files: "Remote file management is not available for Serial connections",
+    serial_no_monitor: "Server monitoring is not available for Serial connections",
+};
+
+#[inline]
+pub fn for_lang(lang: Lang) -> &'static Copy {
+    match lang {
+        Lang::ZhCn => &ZH,
+        Lang::En => &EN,
+    }
+}
+
+#[inline]
+pub fn get() -> &'static Copy {
+    for_lang(i18n::live())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_tables_have_matching_placeholders_and_non_empty_entries() {
+        let pairs: [(&str, &str, &str); 4] = [
+            ("files_odd", ZH.files_odd, EN.files_odd),
+            ("transfer_aside", ZH.transfer_aside, EN.transfer_aside),
+            ("close_busy_title", ZH.close_busy_title, EN.close_busy_title),
+            ("quit_busy_title", ZH.quit_busy_title, EN.quit_busy_title),
+        ];
+        for (name, zh, en) in pairs {
+            assert!(!zh.is_empty(), "{name} zh empty");
+            assert!(!en.is_empty(), "{name} en empty");
+            for ph in ["{n}", "{name}"] {
+                assert_eq!(
+                    zh.contains(ph),
+                    en.contains(ph),
+                    "placeholder {ph} mismatch in {name}"
+                );
+            }
+        }
+        assert!(!ZH.banner_title.is_empty() && !EN.banner_title.is_empty());
+        assert!(!ZH.rdp_note.is_empty() && !EN.rdp_note.is_empty());
+    }
+}

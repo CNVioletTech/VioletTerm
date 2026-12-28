@@ -4,6 +4,7 @@
 //! 零新增外部依赖，复用现有终端画面与快捷命令 / AI 助手。
 
 use crate::{
+    i18n::{self, Lang},
     ssh::{Command, Event, Failure, runtime},
     store::{SerialConfig, SerialFlow, SerialParity},
     term::Shared,
@@ -42,21 +43,33 @@ fn is_forbidden_unix_dev(path: &str) -> bool {
 pub fn validate_device_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("请选择或填写串口设备".into());
+        return Err(i18n::tr("请选择或填写串口设备", "Please select or enter a serial device").into());
     }
     if trimmed.chars().any(|c| c.is_control() || c == '\0') {
-        return Err("串口设备名不能包含控制字符".into());
+        return Err(i18n::tr(
+            "串口设备名不能包含控制字符",
+            "Serial device name cannot contain control characters",
+        )
+        .into());
     }
     if trimmed.contains("..") {
-        return Err("串口设备路径不合法".into());
+        return Err(i18n::tr("串口设备路径不合法", "Invalid serial device path").into());
     }
     #[cfg(unix)]
     {
         if !trimmed.starts_with("/dev/") || trimmed.len() <= 5 {
-            return Err("串口设备路径必须以 /dev/ 开头（如 /dev/cu.usbserial-1410）".into());
+            return Err(i18n::tr(
+                "串口设备路径必须以 /dev/ 开头（如 /dev/cu.usbserial-1410）",
+                "Serial device path must start with /dev/ (e.g. /dev/cu.usbserial-1410)",
+            )
+            .into());
         }
         if is_forbidden_unix_dev(trimmed) {
-            return Err("不允许打开这个系统终端设备，请选择真正的串口设备".into());
+            return Err(i18n::tr(
+                "不允许打开这个系统终端设备，请选择真正的串口设备",
+                "Cannot open this system terminal device; please choose a real serial port",
+            )
+            .into());
         }
         Ok(trimmed.to_string())
     }
@@ -70,7 +83,13 @@ pub fn validate_device_path(raw: &str) -> Result<String, String> {
             .strip_prefix("COM")
             .and_then(|rest| rest.parse::<u16>().ok())
             .filter(|&n| (1..=256).contains(&n))
-            .ok_or_else(|| "Windows 串口名格式应为 COM1 ~ COM256".to_string())?;
+            .ok_or_else(|| {
+                i18n::tr(
+                    "Windows 串口名格式应为 COM1 ~ COM256",
+                    "Windows serial port must be in the format COM1–COM256",
+                )
+                .to_string()
+            })?;
         Ok(format!("COM{num}"))
     }
 }
@@ -196,10 +215,25 @@ mod platform {
 
     fn map_open_error(err: io::Error) -> String {
         match err.raw_os_error() {
-            Some(libc::ENOENT) => "找不到这个串口设备，请检查串口线是否插好并点刷新".into(),
-            Some(libc::EACCES) | Some(libc::EPERM) => "没有权限打开这个串口设备".into(),
-            Some(libc::EBUSY) => "串口已被其他程序占用，请先关闭占用的软件".into(),
-            _ => format!("打不开串口：{err}"),
+            Some(libc::ENOENT) => i18n::tr(
+                "找不到这个串口设备，请检查串口线是否插好并点刷新",
+                "Serial device not found. Check the cable and click Refresh.",
+            )
+            .into(),
+            Some(libc::EACCES) | Some(libc::EPERM) => i18n::tr(
+                "没有权限打开这个串口设备",
+                "Permission denied opening serial device",
+            )
+            .into(),
+            Some(libc::EBUSY) => i18n::tr(
+                "串口已被其他程序占用，请先关闭占用的软件",
+                "Serial port is in use by another application. Close it and try again.",
+            )
+            .into(),
+            _ => match i18n::live() {
+                Lang::ZhCn => format!("打不开串口：{err}"),
+                Lang::En => format!("Failed to open serial port: {err}"),
+            },
         }
     }
 
@@ -224,12 +258,17 @@ mod platform {
         let resolved = fs::canonicalize(device).map_err(map_open_error)?;
         let resolved_str = resolved
             .to_str()
-            .ok_or_else(|| "串口设备路径不合法".to_string())?;
+            .ok_or_else(|| i18n::tr("串口设备路径不合法", "Invalid serial device path").to_string())?;
         if !resolved_str.starts_with("/dev/") || is_forbidden_unix_dev(resolved_str) {
-            return Err("这不是允许打开的串口设备".into());
+            return Err(i18n::tr(
+                "这不是允许打开的串口设备",
+                "This device is not an allowed serial port",
+            )
+            .into());
         }
 
-        let c_path = CString::new(resolved_str).map_err(|_| "串口设备路径不合法".to_string())?;
+        let c_path = CString::new(resolved_str)
+            .map_err(|_| i18n::tr("串口设备路径不合法", "Invalid serial device path").to_string())?;
         let raw = unsafe {
             libc::open(
                 c_path.as_ptr(),
@@ -247,7 +286,11 @@ mod platform {
             || (st.st_mode & libc::S_IFMT) != libc::S_IFCHR
             || unsafe { libc::isatty(fd.0) } != 1
         {
-            return Err("这不是可用的串口或终端设备".into());
+            return Err(i18n::tr(
+                "这不是可用的串口或终端设备",
+                "Not a valid serial or TTY device",
+            )
+            .into());
         }
 
         // 获取独占访问，防止两个会话/进程同时读写同一个串口。
@@ -257,7 +300,11 @@ mod platform {
 
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd.0, &mut tio) } != 0 {
-            return Err(format!("读取串口参数失败：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("读取串口参数失败：{err}"),
+                Lang::En => format!("Failed to read serial settings: {err}"),
+            });
         }
         unsafe { libc::cfmakeraw(&mut tio) };
         tio.c_cflag |= libc::CLOCAL | libc::CREAD;
@@ -299,7 +346,10 @@ mod platform {
 
         let need_custom_speed = if let Some(speed) = posix_baud(cfg.baud) {
             if unsafe { libc::cfsetspeed(&mut tio, speed) } != 0 {
-                return Err(format!("不支持波特率 {} bps", cfg.baud));
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("不支持波特率 {} bps", cfg.baud),
+                    Lang::En => format!("Unsupported baud rate: {} bps", cfg.baud),
+                });
             }
             false
         } else {
@@ -309,7 +359,11 @@ mod platform {
         };
 
         if unsafe { libc::tcsetattr(fd.0, libc::TCSANOW, &tio) } != 0 {
-            return Err(format!("设置串口参数失败：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("设置串口参数失败：{err}"),
+                Lang::En => format!("Failed to apply serial settings: {err}"),
+            });
         }
 
         if need_custom_speed {
@@ -317,16 +371,19 @@ mod platform {
             {
                 let speed: libc::speed_t = cfg.baud as libc::speed_t;
                 if unsafe { libc::ioctl(fd.0, IOSSIOSPEED, &speed) } != 0 {
-                    return Err(format!(
-                        "串口驱动不支持波特率 {} bps：{}",
-                        cfg.baud,
-                        io::Error::last_os_error()
-                    ));
+                    let err = io::Error::last_os_error();
+                    return Err(match i18n::live() {
+                        Lang::ZhCn => format!("串口驱动不支持波特率 {} bps：{err}", cfg.baud),
+                        Lang::En => format!("Serial driver does not support {} bps: {err}", cfg.baud),
+                    });
                 }
             }
             #[cfg(not(target_os = "macos"))]
             {
-                return Err(format!("当前系统不支持波特率 {} bps", cfg.baud));
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("当前系统不支持波特率 {} bps", cfg.baud),
+                    Lang::En => format!("Baud rate {} bps is not supported on this platform", cfg.baud),
+                });
             }
         }
 
@@ -368,9 +425,10 @@ mod platform {
             let (wake_r, wake_w) = match make_wake_pipe() {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let _ = ui.unbounded_send(Event::Failed(Failure::Serial(format!(
-                        "初始化串口事件通道失败：{err}"
-                    ))));
+                    let _ = ui.unbounded_send(Event::Failed(Failure::Serial(match i18n::live() {
+                        Lang::ZhCn => format!("初始化串口事件通道失败：{err}"),
+                        Lang::En => format!("Failed to initialize serial event pipe: {err}"),
+                    })));
                     return;
                 }
             };
@@ -463,9 +521,10 @@ mod platform {
                     if err.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
-                    let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                        "串口读写出错：{err}"
-                    ))));
+                    let _ = ui.unbounded_send(Event::Failed(Failure::Lost(match i18n::live() {
+                        Lang::ZhCn => format!("串口读写出错：{err}"),
+                        Lang::En => format!("Serial I/O error: {err}"),
+                    })));
                     break;
                 }
                 if ready == 0 {
@@ -490,16 +549,21 @@ mod platform {
                         }
                         shared.wake();
                     } else if n == 0 {
-                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost("串口已断开".into())));
+                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                            i18n::tr("串口已断开", "Serial port disconnected").into(),
+                        )));
                         break;
                     } else {
                         let err = io::Error::last_os_error();
                         if err.kind() != io::ErrorKind::WouldBlock
                             && err.kind() != io::ErrorKind::Interrupted
                         {
-                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                                "串口已断开：{err}"
-                            ))));
+                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("串口已断开：{err}"),
+                                    Lang::En => format!("Serial port disconnected: {err}"),
+                                },
+                            )));
                             break;
                         }
                     }
@@ -519,9 +583,12 @@ mod platform {
                         if err.kind() == io::ErrorKind::WouldBlock {
                             tx_backoff_until = Some(Instant::now() + Duration::from_millis(15));
                         } else if err.kind() != io::ErrorKind::Interrupted {
-                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                                "串口发送失败：{err}"
-                            ))));
+                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("串口发送失败：{err}"),
+                                    Lang::En => format!("Serial write failed: {err}"),
+                                },
+                            )));
                             break;
                         }
                     }
@@ -529,7 +596,11 @@ mod platform {
 
                 if pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
                     let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
-                        "串口设备已拔出或断开".into(),
+                        i18n::tr(
+                            "串口设备已拔出或断开",
+                            "Serial device was unplugged or disconnected",
+                        )
+                        .into(),
                     )));
                     break;
                 }
@@ -537,9 +608,10 @@ mod platform {
             bridge.abort();
         });
         if let Err(err) = spawned {
-            let _ = ui_err.unbounded_send(Event::Failed(Failure::Serial(format!(
-                "启动串口线程失败：{err}"
-            ))));
+            let _ = ui_err.unbounded_send(Event::Failed(Failure::Serial(match i18n::live() {
+                Lang::ZhCn => format!("启动串口线程失败：{err}"),
+                Lang::En => format!("Failed to start serial thread: {err}"),
+            })));
         }
     }
 }
@@ -661,7 +733,10 @@ mod platform {
                 let label = if short_dev.is_empty() {
                     com.clone()
                 } else {
-                    format!("{com}（{short_dev}）")
+                    match i18n::live() {
+                        Lang::ZhCn => format!("{com}（{short_dev}）"),
+                        Lang::En => format!("{com} ({short_dev})"),
+                    }
                 };
                 ports.push(SerialPortInfo { path: com, label });
             }
@@ -695,13 +770,22 @@ mod platform {
         if raw == INVALID_HANDLE_VALUE {
             let err = io::Error::last_os_error();
             let msg = match err.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_FILE_NOT_FOUND) => {
-                    format!("找不到串口 {com_name}，请检查串口线是否插好并点刷新")
-                }
-                Some(ERROR_ACCESS_DENIED) => {
-                    format!("串口 {com_name} 已被其他程序占用，或没有权限访问")
-                }
-                _ => format!("打不开串口 {com_name}：{err}"),
+                Some(ERROR_FILE_NOT_FOUND) => match i18n::live() {
+                    Lang::ZhCn => format!("找不到串口 {com_name}，请检查串口线是否插好并点刷新"),
+                    Lang::En => format!(
+                        "Serial port {com_name} not found. Check the cable and click Refresh."
+                    ),
+                },
+                Some(ERROR_ACCESS_DENIED) => match i18n::live() {
+                    Lang::ZhCn => format!("串口 {com_name} 已被其他程序占用，或没有权限访问"),
+                    Lang::En => format!(
+                        "Serial port {com_name} is in use by another application or access was denied"
+                    ),
+                },
+                _ => match i18n::live() {
+                    Lang::ZhCn => format!("打不开串口 {com_name}：{err}"),
+                    Lang::En => format!("Failed to open serial port {com_name}: {err}"),
+                },
             };
             return Err(msg);
         }
@@ -710,7 +794,11 @@ mod platform {
         let mut dcb: DCB = unsafe { std::mem::zeroed() };
         dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
         if unsafe { GetCommState(handle.0, &mut dcb) } == 0 {
-            return Err(format!("读取串口参数失败：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("读取串口参数失败：{err}"),
+                Lang::En => format!("Failed to read serial settings: {err}"),
+            });
         }
         dcb.BaudRate = cfg.baud;
         dcb.ByteSize = cfg.data_bits;
@@ -753,10 +841,13 @@ mod platform {
         dcb._bitfield = bits;
 
         if unsafe { SetCommState(handle.0, &dcb) } == 0 {
-            return Err(format!(
-                "应用串口参数失败（检查波特率是否受支持）：{}",
-                io::Error::last_os_error()
-            ));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("应用串口参数失败（检查波特率是否受支持）：{err}"),
+                Lang::En => {
+                    format!("Failed to apply serial settings (check if baud rate is supported): {err}")
+                }
+            });
         }
 
         // Overlapped 读：有字节立刻返回（MAXDWORD + 0 + 0）；写：不设 0 字节静默超时，改由事件并发处理。
@@ -768,7 +859,11 @@ mod platform {
             WriteTotalTimeoutConstant: 0,
         };
         if unsafe { SetCommTimeouts(handle.0, &timeouts) } == 0 {
-            return Err(format!("设置串口超时失败：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("设置串口超时失败：{err}"),
+                Lang::En => format!("Failed to configure serial timeouts: {err}"),
+            });
         }
         unsafe {
             PurgeComm(handle.0, PURGE_RXCLEAR | PURGE_TXCLEAR);
@@ -784,7 +879,11 @@ mod platform {
     fn make_event() -> Result<OwnedHandle, String> {
         let h = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if h.is_null() {
-            return Err(format!("创建事件句柄失败：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("创建事件句柄失败：{err}"),
+                Lang::En => format!("Failed to create event handle: {err}"),
+            });
         }
         Ok(OwnedHandle(h))
     }
@@ -947,9 +1046,12 @@ mod platform {
                         if err.raw_os_error().map(|c| c as u32) == Some(ERROR_IO_PENDING) {
                             read_pending = true;
                         } else {
-                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                                "串口设备已断开：{err}"
-                            ))));
+                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("串口设备已断开：{err}"),
+                                    Lang::En => format!("Serial device disconnected: {err}"),
+                                },
+                            )));
                             break;
                         }
                     } else {
@@ -957,9 +1059,12 @@ mod platform {
                         if err.raw_os_error().map(|c| c as u32) == Some(ERROR_IO_PENDING) {
                             read_pending = true;
                         } else {
-                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                                "串口设备已断开：{err}"
-                            ))));
+                            let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("串口设备已断开：{err}"),
+                                    Lang::En => format!("Serial device disconnected: {err}"),
+                                },
+                            )));
                             break;
                         }
                     }
@@ -998,9 +1103,10 @@ mod platform {
                     if err.raw_os_error().map(|c| c as u32) == Some(ERROR_IO_PENDING) {
                         write_pending = true;
                     } else {
-                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                            "串口发送失败：{err}"
-                        ))));
+                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(match i18n::live() {
+                            Lang::ZhCn => format!("串口发送失败：{err}"),
+                            Lang::En => format!("Serial write failed: {err}"),
+                        })));
                         break;
                     }
                 }
@@ -1039,9 +1145,10 @@ mod platform {
                     let ok = unsafe { GetOverlappedResult(handle.0, &read_ov, &mut got, 0) };
                     if ok == 0 {
                         let err = io::Error::last_os_error();
-                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                            "串口设备已断开：{err}"
-                        ))));
+                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(match i18n::live() {
+                            Lang::ZhCn => format!("串口设备已断开：{err}"),
+                            Lang::En => format!("Serial device disconnected: {err}"),
+                        })));
                         break;
                     }
                     if got > 0 {
@@ -1057,9 +1164,10 @@ mod platform {
                     let ok = unsafe { GetOverlappedResult(handle.0, &write_ov, &mut sent, 0) };
                     if ok == 0 {
                         let err = io::Error::last_os_error();
-                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(format!(
-                            "串口发送失败：{err}"
-                        ))));
+                        let _ = ui.unbounded_send(Event::Failed(Failure::Lost(match i18n::live() {
+                            Lang::ZhCn => format!("串口发送失败：{err}"),
+                            Lang::En => format!("Serial write failed: {err}"),
+                        })));
                         break;
                     }
                     if (sent as usize) < write_inflight.len() {
@@ -1069,7 +1177,9 @@ mod platform {
                     }
                     write_inflight.clear();
                 } else {
-                    let _ = ui.unbounded_send(Event::Failed(Failure::Lost("串口等待异常中断".into())));
+                    let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
+                        i18n::tr("串口等待异常中断", "Serial wait interrupted unexpectedly").into(),
+                    )));
                     break;
                 }
             }
@@ -1080,9 +1190,10 @@ mod platform {
             }
         });
         if let Err(err) = spawned {
-            let _ = ui_err.unbounded_send(Event::Failed(Failure::Serial(format!(
-                "启动串口线程失败：{err}"
-            ))));
+            let _ = ui_err.unbounded_send(Event::Failed(Failure::Serial(match i18n::live() {
+                Lang::ZhCn => format!("启动串口线程失败：{err}"),
+                Lang::En => format!("Failed to start serial thread: {err}"),
+            })));
         }
     }
 }

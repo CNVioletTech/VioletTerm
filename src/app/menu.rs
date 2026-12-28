@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     files::Side,
+    i18n::{self, Lang},
     secret::Slot,
     store::Shortcut,
     theme::{self, ThemeId},
@@ -100,18 +101,18 @@ impl AppView {
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let [connect, edit, doomed] = [(); 3].map(|_| host.clone());
                     let conn_icon = if host.protocol == Protocol::Rdp { "monitor" } else { "terminal" };
-                    menu.min_w(px(148.))
-                        .item(item(&app, conn_icon, "连接", false, move |this, window, cx| {
+                    menu.min_w(px(156.))
+                        .item(item(&app, conn_icon, i18n::tr("连接", "Connect"), false, move |this, window, cx| {
                             this.start(connect.clone(), window, cx)
                         }))
-                        .item(item(&app, "pencil", "编辑", false, move |this, window, cx| {
+                        .item(item(&app, "pencil", i18n::tr("编辑", "Edit"), false, move |this, window, cx| {
                             this.open_form(Some(edit.clone()), window, cx)
                         }))
-                        .item(item(&app, "copy-plus", "复制一份", false, move |this, window, cx| {
+                        .item(item(&app, "copy-plus", i18n::tr("复制一份", "Duplicate"), false, move |this, window, cx| {
                             this.copy_host(host.id, window, cx)
                         }))
                         .separator()
-                        .item(item(&app, "trash", "删除", true, move |this, window, cx| {
+                        .item(item(&app, "trash", i18n::tr("删除", "Delete"), true, move |this, window, cx| {
                             this.ask_delete(Doomed::Host(doomed.clone()), window, cx)
                         }))
                 })
@@ -121,12 +122,12 @@ impl AppView {
             Owner::Group(name) => {
                 let [old, doomed] = [(); 2].map(|_| name.clone());
                 PopupMenu::build(window, cx, |menu, _, _| {
-                    menu.min_w(px(138.))
-                        .item(item(&app, "pencil", "改名", false, move |this, window, cx| {
+                    menu.min_w(px(156.))
+                        .item(item(&app, "pencil", i18n::tr("改名", "Rename"), false, move |this, window, cx| {
                             this.ask_group(Some(old.clone()), window, cx)
                         }))
                         .separator()
-                        .item(item(&app, "trash", "删除分组", true, move |this, window, cx| {
+                        .item(item(&app, "trash", i18n::tr("删除分组", "Delete Group"), true, move |this, window, cx| {
                             this.ask_delete(Doomed::Group(doomed.clone()), window, cx)
                         }))
                 })
@@ -137,12 +138,12 @@ impl AppView {
                 };
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let doomed = shortcut.clone();
-                    menu.min_w(px(138.))
-                        .item(item(&app, "pencil", "编辑", false, move |this, window, cx| {
+                    menu.min_w(px(148.))
+                        .item(item(&app, "pencil", i18n::tr("编辑", "Edit"), false, move |this, window, cx| {
                             this.ask_shortcut(Some(shortcut.clone()), window, cx)
                         }))
                         .separator()
-                        .item(item(&app, "trash", "删除", true, move |this, window, cx| {
+                        .item(item(&app, "trash", i18n::tr("删除", "Delete"), true, move |this, window, cx| {
                             this.ask_delete(Doomed::Shortcut(doomed.clone()), window, cx)
                         }))
                 })
@@ -160,7 +161,7 @@ impl AppView {
                             }))
                         },
                     );
-                    menu.separator().item(item(&app, "plus", "新建快捷命令", false, |this, window, cx| {
+                    menu.separator().item(item(&app, "plus", i18n::tr("新建快捷命令", "New Snippet"), false, |this, window, cx| {
                         this.ask_shortcut(None, window, cx)
                     }))
                 })
@@ -170,6 +171,7 @@ impl AppView {
                 let active = self.settings.resolved_theme(self.system_dark);
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let follow_app = app.clone();
+                    let follow_label = i18n::tr("跟随系统", "Follow System");
                     let follow_item = PopupMenuItem::element(move |_, cx| {
                         let p = theme::current(cx);
                         row()
@@ -178,17 +180,18 @@ impl AppView {
                             .gap(px(10.))
                             .text_size(px(13.))
                             .child(Icon::empty().path("icons/monitor-cog.svg").with_size(px(15.)))
-                            .child(div().flex_1().child("跟随系统"))
+                            .child(div().flex_1().child(follow_label))
                             .when(follow, |this| this.child(icon("check", 14., p.primary)))
                     })
-                    .accessibility_label("跟随系统")
+                    .accessibility_label(follow_label)
                     .on_click(move |_, window, cx| {
                         let _ = follow_app.update(cx, |this, cx| this.quick_follow_system(window, cx));
                     });
-                    let mut menu = menu.min_w(px(184.)).item(follow_item).separator();
+                    let mut menu = menu.min_w(px(192.)).item(follow_item).separator();
                     for id in ThemeId::ALL {
                         let on = !follow && active == id;
                         let pick_app = app.clone();
+                        let label = id.label();
                         menu = menu.item(
                             PopupMenuItem::element(move |_, cx| {
                                 let p = theme::current(cx);
@@ -198,16 +201,16 @@ impl AppView {
                                     .gap(px(10.))
                                     .text_size(px(13.))
                                     .child(swatch(id, 24., 16.))
-                                    .child(div().flex_1().child(id.label()))
+                                    .child(div().flex_1().child(label))
                                     .when(on, |this| this.child(icon("check", 14., p.primary)))
                             })
-                            .accessibility_label(id.label())
+                            .accessibility_label(label)
                             .on_click(move |_, window, cx| {
                                 let _ = pick_app.update(cx, |this, cx| this.quick_theme(id, window, cx));
                             }),
                         );
                     }
-                    menu.separator().item(item(&app, "settings", "偏好设置…", false, |this, window, cx| {
+                    menu.separator().item(item(&app, "settings", i18n::tr("偏好设置…", "Preferences…"), false, |this, window, cx| {
                         this.open_settings(window, cx)
                     }))
                 })
@@ -222,7 +225,7 @@ impl AppView {
                 let custom_label = if custom_ready {
                     self.settings.ai.display_model()
                 } else {
-                    "配置自定义模型…".to_string()
+                    i18n::tr("配置自定义模型…", "Configure custom model…").to_string()
                 };
                 let logged_in = self.settings.sync.is_logged_in();
                 let cloud_quota = self.sync_session.as_ref().and_then(|s| s.ai_quota.as_ref());
@@ -233,15 +236,19 @@ impl AppView {
                         (!m.is_empty()).then(|| m.to_string())
                     });
                 let cloud_label = if !logged_in {
-                    "云端 AI（去登录）".to_string()
+                    i18n::tr("云端 AI（去登录）", "Cloud AI (Sign in)").to_string()
                 } else if let Some(m) = cloud_model {
-                    format!("云端 AI · {m}")
+                    format!("{} · {m}", i18n::tr("云端 AI", "Cloud AI"))
                 } else {
-                    "云端 AI（免配 Key）".to_string()
+                    i18n::tr("云端 AI（免配 Key）", "Cloud AI (No API key)").to_string()
                 };
                 let cloud_remain = cloud_quota
                     .filter(|q| q.enabled)
-                    .map(|q| format!("剩 {} 次", q.quota_remaining));
+                    .map(|q| match i18n::live() {
+                        Lang::ZhCn => format!("剩 {} 次", q.quota_remaining),
+                        Lang::En => format!("{} left", q.quota_remaining),
+                    });
+                let local_label = i18n::tr("本地指南（离线）", "Local Guide (Offline)");
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let local_app = app.clone();
                     let local_item = PopupMenuItem::element(move |_, cx| {
@@ -252,10 +259,10 @@ impl AppView {
                             .gap(px(10.))
                             .text_size(px(13.))
                             .child(Icon::empty().path("icons/book-open.svg").with_size(px(15.)))
-                            .child(div().flex_1().child("本地指南（离线）"))
+                            .child(div().flex_1().child(local_label))
                             .when(is_local, |this| this.child(icon("check", 14., p.primary)))
                     })
-                    .accessibility_label("本地指南（离线）")
+                    .accessibility_label(local_label)
                     .on_click(move |_, window, cx| {
                         let _ = local_app.update(cx, |this, cx| {
                             this.switch_ai_mode(crate::store::AiMode::Local, window, cx)
@@ -306,7 +313,7 @@ impl AppView {
                         });
                     });
 
-                    menu.min_w(px(280.))
+                    menu.min_w(px(288.))
                         .item(local_item)
                         .item(custom_item)
                         .item(cloud_item)
@@ -314,7 +321,7 @@ impl AppView {
                         .item(item(
                             &app,
                             "sliders-horizontal",
-                            "模型设置与额度…",
+                            i18n::tr("模型设置与额度…", "Model Settings & Quota…"),
                             false,
                             |this, window, cx| this.open_ai_settings(None, window, cx),
                         ))
@@ -326,8 +333,8 @@ impl AppView {
                 let chosen = state.pane(side).chosen().len();
                 let (some, one) = (state.can_send(side), chosen == 1);
                 let (send, sign) = match side {
-                    Side::Local => ("上传", "upload"),
-                    Side::Remote => ("下载", "download"),
+                    Side::Local => (i18n::tr("上传", "Upload"), "upload"),
+                    Side::Remote => (i18n::tr("下载", "Download"), "download"),
                 };
                 let ask = |icon, label, danger, wish: fn(Side) -> Wish| {
                     let files = files.clone();
@@ -339,10 +346,10 @@ impl AppView {
                 let sending = item(&app, sign, send, false, move |_, window, cx| {
                     sending.update(cx, |files, cx| files.send(side, window, cx))
                 });
-                let make = ask("folder-plus", "新建文件夹", false, Wish::NewFolder);
-                let rename = ask("pencil", "改名", false, Wish::Rename);
+                let make = ask("folder-plus", i18n::tr("新建文件夹", "New Folder"), false, Wish::NewFolder);
+                let rename = ask("pencil", i18n::tr("改名", "Rename"), false, Wish::Rename);
                 let usable = state.pane(side).is_usable();
-                let delete = ask("trash", "删除", chosen > 0 && usable, Wish::Delete);
+                let delete = ask("trash", i18n::tr("删除", "Delete"), chosen > 0 && usable, Wish::Delete);
                 PopupMenu::build(window, cx, move |menu, _, _| {
                     menu.min_w(px(166.))
                         .item(sending.disabled(!some))
@@ -399,12 +406,22 @@ impl AppView {
         match self.hosts.duplicate(id) {
             Ok(Some(copy)) => {
                 let note = Notification::new()
-                    .message(format!("已复制：{}", copy.name))
+                    .message(match i18n::live() {
+                        Lang::ZhCn => format!("已复制：{}", copy.name),
+                        Lang::En => format!("Duplicated: {}", copy.name),
+                    })
                     .with_type(NotificationType::Success);
                 window.push_notification(note, cx);
             }
             Ok(None) => {}
-            Err(err) => self.warn(format!("没存下来：{err}"), window, cx),
+            Err(err) => self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err}"),
+                    Lang::En => format!("Failed to save: {err}"),
+                },
+                window,
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -436,7 +453,14 @@ impl AppView {
             Doomed::Shortcut(shortcut) => self.shortcuts.remove(shortcut.id),
         };
         match (done, what) {
-            (Err(err), _) => self.warn(format!("没删掉：{err:#}"), window, cx),
+            (Err(err), _) => self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("没删掉：{err:#}"),
+                    Lang::En => format!("Failed to delete: {err:#}"),
+                },
+                window,
+                cx,
+            ),
             (Ok(()), Doomed::Shortcut(_)) => {}
             (Ok(()), Doomed::Host(host)) => {
                 for rule_id in doomed_host_forwards {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     copy,
+    i18n::{self, Lang},
     theme::{self, Palette},
 };
 use form::{Choice, Test, TestState};
@@ -61,7 +62,7 @@ impl AppView {
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
-            Dialog::Settings(prefs) => self.settings_dialog(prefs, cx),
+            Dialog::Settings(prefs) => self.settings_dialog(prefs, window, cx),
             Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, window, cx),
             Dialog::Account(modal) => self.account_dialog(modal, window, cx),
             Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
@@ -137,7 +138,7 @@ impl AppView {
             .justify_end()
             .gap(px(10.))
             .child(
-                button("cancel", "取消")
+                button("cancel", i18n::tr("取消", "Cancel"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_dialog(window, cx)))
                     .build(p),
             )
@@ -176,7 +177,14 @@ impl AppView {
                     .justify_between()
                     .border_b_1()
                     .border_color(rgb(p.line))
-                    .child(title(p, if form.editing() { "编辑连接" } else { "新建连接" }))
+                    .child(title(
+                        p,
+                        if form.editing() {
+                            i18n::tr("编辑连接", "Edit Connection")
+                        } else {
+                            i18n::tr("新建连接", "New Connection")
+                        },
+                    ))
                     .child(clickable(p, icon_button(p, "close-dialog", "x", 17.)).on_click(
                         cx.listener(|this, _, window, cx| this.close_dialog(window, cx)),
                     )),
@@ -197,7 +205,7 @@ impl AppView {
                             .border_r_1()
                             .border_color(rgb(p.line))
                             .child(
-                                clickable(p, kind("k-ssh", "hard-drive", "SSH 连接", is_ssh))
+                                clickable(p, kind("k-ssh", "hard-drive", i18n::tr("SSH 连接", "SSH"), is_ssh))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.switch_form_protocol(Protocol::Ssh, window, cx)
                                     })),
@@ -205,26 +213,26 @@ impl AppView {
                             .child(
                                 clickable(
                                     p,
-                                    kind("k-telnet", "square-terminal", "Telnet 连接", is_telnet),
+                                    kind("k-telnet", "square-terminal", i18n::tr("Telnet 连接", "Telnet"), is_telnet),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.switch_form_protocol(Protocol::Telnet, window, cx)
                                 })),
                             )
                             .child(
-                                clickable(p, kind("k-rdp", "monitor", "RDP 连接", is_rdp))
+                                clickable(p, kind("k-rdp", "monitor", i18n::tr("RDP 连接", "RDP"), is_rdp))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.switch_form_protocol(Protocol::Rdp, window, cx)
                                     })),
                             )
                             .child(
-                                clickable(p, kind("k-sftp", "folder", "SFTP 连接", is_sftp))
+                                clickable(p, kind("k-sftp", "folder", i18n::tr("SFTP 连接", "SFTP"), is_sftp))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.switch_form_protocol(Protocol::Sftp, window, cx)
                                     })),
                             )
                             .child(
-                                clickable(p, kind("k-serial", "cable", "串口连接", is_serial))
+                                clickable(p, kind("k-serial", "cable", i18n::tr("串口连接", "Serial"), is_serial))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.switch_form_protocol(Protocol::Serial, window, cx)
                                     })),
@@ -274,7 +282,7 @@ impl AppView {
                                     .justify_end()
                                     .gap(px(12.))
                                     .child(
-                                        button("cancel", "取消")
+                                        button("cancel", i18n::tr("取消", "Cancel"))
                                             .height(38.)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close_dialog(window, cx)
@@ -282,7 +290,7 @@ impl AppView {
                                             .build(p),
                                     )
                                     .child(
-                                        button("save", "仅保存")
+                                        button("save", i18n::tr("仅保存", "Save Only"))
                                             .height(38.)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit_form(false, window, cx)
@@ -290,7 +298,7 @@ impl AppView {
                                             .build(p),
                                     )
                                     .child(
-                                        button("save-connect", "保存并连接")
+                                        button("save-connect", i18n::tr("保存并连接", "Save & Connect"))
                                             .height(38.)
                                             .primary()
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -305,17 +313,18 @@ impl AppView {
 
     fn protocol_fields(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Div> {
         let p = theme::current(cx);
+        let c = copy::get();
         match form.protocol {
             Protocol::Ssh | Protocol::Sftp => {
                 let mut rows = vec![
-                    field(p, "服务器名称", &form.name, false).flex_none(),
-                    field(p, "服务器地址", &form.addr, false).flex_none(),
+                    field(p, i18n::tr("服务器名称", "Server Name"), &form.name, false).flex_none(),
+                    field(p, i18n::tr("服务器地址", "Host Address"), &form.addr, false).flex_none(),
                     row()
                         .flex_none()
                         .gap(px(18.))
-                        .child(field(p, "端口", &form.port, false))
-                        .child(choice(p, "所属分组", &form.group)),
-                    field(p, "用户名", &form.user, false).flex_none(),
+                        .child(field(p, i18n::tr("端口", "Port"), &form.port, false))
+                        .child(choice(p, i18n::tr("所属分组", "Group"), &form.group)),
+                    field(p, i18n::tr("用户名", "Username"), &form.user, false).flex_none(),
                 ];
                 rows.extend(self.secret_fields(form, cx));
                 rows
@@ -333,7 +342,7 @@ impl AppView {
                             let hover = p.danger_soft;
                             move |s| s.bg(rgb(hover))
                         })
-                        .child(text("清除已保存密码", 12., p.danger_text))
+                        .child(text(i18n::tr("清除已保存密码", "Clear saved password"), 12., p.danger_text))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.clear_rdp_saved_password(window, cx)
                         }))
@@ -344,7 +353,7 @@ impl AppView {
                     .gap(px(10.))
                     .child(
                         Checkbox::new("rdp-remember")
-                            .label("记住密码")
+                            .label(i18n::tr("记住密码", "Remember password"))
                             .checked(form.remember)
                             .on_click(cx.listener(|this, on: &bool, window, cx| {
                                 let on = *on;
@@ -359,7 +368,11 @@ impl AppView {
                     )
                     .children(clear_btn)
                     .when(form.rdp_clear_saved, |this| {
-                        this.child(text("保存后将从系统钥匙串清除旧密码", 12., p.danger_text))
+                        this.child(text(
+                            i18n::tr("保存后将从系统钥匙串清除旧密码", "Saved password will be removed on save"),
+                            12.,
+                            p.danger_text,
+                        ))
                     });
                 let client_status = if cfg!(target_os = "macos") {
                     match form.rdp_client_found {
@@ -367,14 +380,24 @@ impl AppView {
                             row()
                                 .gap(px(5.))
                                 .child(icon("circle-check", 13.5, p.ok))
-                                .child(text(format!("已检测到本机客户端：{name}"), 11.5, p.ok_text)),
+                                .child(text(
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("已检测到本机客户端：{name}"),
+                                        Lang::En => format!("Detected local client: {name}"),
+                                    },
+                                    11.5,
+                                    p.ok_text,
+                                )),
                         ),
                         None => Some(
                             row()
                                 .gap(px(5.))
                                 .child(icon("triangle-alert", 13.5, p.warn_text))
                                 .child(text(
-                                    "未检测到 Microsoft Windows App，连接前请先从 Mac App Store 安装",
+                                    i18n::tr(
+                                        "未检测到 Microsoft Windows App，连接前请先从 Mac App Store 安装",
+                                        "Microsoft Windows App not found — install it from the Mac App Store first",
+                                    ),
                                     11.5,
                                     p.warn_text,
                                 )),
@@ -384,15 +407,15 @@ impl AppView {
                     None
                 };
                 vec![
-                    field(p, "服务器名称", &form.name, false).flex_none(),
-                    field(p, "服务器地址", &form.addr, false).flex_none(),
+                    field(p, i18n::tr("服务器名称", "Server Name"), &form.name, false).flex_none(),
+                    field(p, i18n::tr("服务器地址", "Host Address"), &form.addr, false).flex_none(),
                     row()
                         .flex_none()
                         .gap(px(18.))
-                        .child(field(p, "端口", &form.port, false))
-                        .child(choice(p, "所属分组", &form.group)),
-                    field(p, "Windows 用户名（可选）", &form.rdp_user, false).flex_none(),
-                    field(p, "Windows 登录密码（可选）", &form.rdp_password, true)
+                        .child(field(p, i18n::tr("端口", "Port"), &form.port, false))
+                        .child(choice(p, i18n::tr("所属分组", "Group"), &form.group)),
+                    field(p, i18n::tr("Windows 用户名（可选）", "Windows Username (optional)"), &form.rdp_user, false).flex_none(),
+                    field(p, i18n::tr("Windows 登录密码（可选）", "Windows Password (optional)"), &form.rdp_password, true)
                         .flex_none()
                         .child(pw_bar),
                     row()
@@ -411,19 +434,19 @@ impl AppView {
                                 .flex_1()
                                 .min_w_0()
                                 .gap(px(6.))
-                                .child(text(copy::RDP_NOTE, 12., p.text_2))
+                                .child(text(c.rdp_note, 12., p.text_2))
                                 .children(client_status),
                         ),
                 ]
             }
             Protocol::Telnet => vec![
-                field(p, "设备名称", &form.name, false).flex_none(),
-                field(p, "服务器地址", &form.addr, false).flex_none(),
+                field(p, i18n::tr("设备名称", "Device Name"), &form.name, false).flex_none(),
+                field(p, i18n::tr("服务器地址", "Host Address"), &form.addr, false).flex_none(),
                 row()
                     .flex_none()
                     .gap(px(18.))
-                    .child(field(p, "端口", &form.port, false))
-                    .child(choice(p, "所属分组", &form.group)),
+                    .child(field(p, i18n::tr("端口", "Port"), &form.port, false))
+                    .child(choice(p, i18n::tr("所属分组", "Group"), &form.group)),
                 row()
                     .flex_none()
                     .items_start()
@@ -433,27 +456,27 @@ impl AppView {
                     .rounded(px(9.))
                     .bg(rgb(p.warn_soft))
                     .child(icon("triangle-alert", 16., p.warn_text).mt(px(1.)))
-                    .child(text(copy::TELNET_WARN, 12., p.warn_text).flex_1().min_w_0()),
+                    .child(text(c.telnet_warn, 12., p.warn_text).flex_1().min_w_0()),
             ],
             Protocol::Serial => vec![
-                field(p, "设备名称", &form.name, false).flex_none(),
+                field(p, i18n::tr("设备名称", "Device Name"), &form.name, false).flex_none(),
                 col()
                     .flex_none()
                     .gap(px(6.))
-                    .child(text("本机串口设备", 12.5, p.text))
+                    .child(text(i18n::tr("本机串口设备", "Local Serial Port"), 12.5, p.text))
                     .child(
                         row()
                             .gap(px(8.))
                             .child(
                                 div().flex_1().min_w_0().h(px(36.)).child(
                                     Select::new(&form.serial_port_select)
-                                        .placeholder("选择检测到的串口设备…")
+                                        .placeholder(i18n::tr("选择检测到的串口设备…", "Select detected serial port…"))
                                         .h(px(36.))
                                         .text_size(px(13.)),
                                 ),
                             )
                             .child(
-                                button("refresh-serial", "刷新")
+                                button("refresh-serial", i18n::tr("刷新", "Refresh"))
                                     .icon("refresh-cw")
                                     .height(36.)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -462,12 +485,12 @@ impl AppView {
                                     .build(p),
                             ),
                     ),
-                field(p, "串口路径 / 端口名", &form.serial_device, false).flex_none(),
+                field(p, i18n::tr("串口路径 / 端口名", "Device Path / Port Name"), &form.serial_device, false).flex_none(),
                 row()
                     .flex_none()
                     .gap(px(18.))
-                    .child(choice(p, "波特率", &form.serial_baud))
-                    .child(choice(p, "所属分组", &form.group)),
+                    .child(choice(p, i18n::tr("波特率", "Baud Rate"), &form.serial_baud))
+                    .child(choice(p, i18n::tr("所属分组", "Group"), &form.group)),
                 row()
                     .flex_none()
                     .items_start()
@@ -479,7 +502,7 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(p.tile_line))
                     .child(icon("cable", 16., p.primary).mt(px(1.)))
-                    .child(text(copy::SERIAL_HINT, 12., p.text_2).flex_1().min_w_0()),
+                    .child(text(c.serial_hint, 12., p.text_2).flex_1().min_w_0()),
             ],
         }
     }
@@ -487,6 +510,7 @@ impl AppView {
     /// 密码，或者密钥文件和它的口令；下面跟着“记住”。
     fn secret_fields(&self, form: &Form, cx: &mut Context<Self>) -> Vec<Div> {
         let p = theme::current(cx);
+        let c = copy::get();
         let key = form.uses_key(cx);
         let remember = remember(
             p,
@@ -504,7 +528,7 @@ impl AppView {
             }),
         );
         if !key {
-            return vec![field(p, "密码", &form.password, true).flex_none().child(remember)];
+            return vec![field(p, i18n::tr("密码", "Password"), &form.password, true).flex_none().child(remember)];
         }
         vec![
             col()
@@ -514,9 +538,9 @@ impl AppView {
                     row()
                         .items_end()
                         .gap(px(10.))
-                        .child(field(p, "密钥文件", &form.key_file, false))
+                        .child(field(p, i18n::tr("密钥文件", "Private Key"), &form.key_file, false))
                         .child(
-                            button("choose-key", "选择文件")
+                            button("choose-key", i18n::tr("选择文件", "Browse"))
                                 .icon("folder-open")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.choose_key_file(window, cx)
@@ -524,8 +548,8 @@ impl AppView {
                                 .build(p),
                         ),
                 )
-                .child(text(copy::KEY_FILE_NOTE, 12., p.text_3)),
-            field(p, "密钥口令", &form.passphrase, true).flex_none().child(remember),
+                .child(text(c.key_file_note, 12., p.text_3)),
+            field(p, i18n::tr("密钥口令", "Key Passphrase"), &form.passphrase, true).flex_none().child(remember),
         ]
     }
 
@@ -543,7 +567,7 @@ impl AppView {
                     .id("advanced")
                     .gap(px(6.))
                     .cursor_pointer()
-                    .child(text("高级设置", 12.5, p.text_2))
+                    .child(text(i18n::tr("高级设置", "Advanced"), 12.5, p.text_2))
                     .child(icon(arrow, 15., p.text_2))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.edit_form(cx, |form| {
@@ -559,12 +583,16 @@ impl AppView {
                 let has_proxy_opt = !is_serial && !is_rdp;
                 let picked_proxy = form.selected_proxy_id(cx);
                 let danger_hover = p.danger_soft;
-                let test_label = if is_serial { "测试串口" } else { "测试连接" };
+                let test_label = if is_serial {
+                    i18n::tr("测试串口", "Test Port")
+                } else {
+                    i18n::tr("测试连接", "Test Connection")
+                };
                 this.when(is_ssh_like, |this| {
                     this.child(
                         row()
                             .gap(px(18.))
-                            .child(choice(p, "认证方式", &form.auth))
+                            .child(choice(p, i18n::tr("认证方式", "Authentication"), &form.auth))
                             .child(div().flex_1()),
                     )
                 })
@@ -572,7 +600,7 @@ impl AppView {
                     this.child(
                         col()
                             .gap(px(6.))
-                            .child(text("代理", 12.5, p.text))
+                            .child(text(i18n::tr("代理", "Proxy"), 12.5, p.text))
                             .child(
                                 row()
                                     .gap(px(8.))
@@ -620,7 +648,7 @@ impl AppView {
                                         )
                                     })
                                     .child(
-                                        button("add-proxy", "添加代理")
+                                        button("add-proxy", i18n::tr("添加代理", "Add Proxy"))
                                             .icon("plus")
                                             .height(36.)
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -635,7 +663,7 @@ impl AppView {
                     this.child(
                         row()
                             .gap(px(18.))
-                            .child(choice(p, "显示尺寸", &form.rdp_display))
+                            .child(choice(p, i18n::tr("显示尺寸", "Resolution"), &form.rdp_display))
                             .child(div().flex_1()),
                     )
                     .child(
@@ -643,7 +671,7 @@ impl AppView {
                             .gap(px(22.))
                             .child(
                                 Checkbox::new("rdp-clipboard")
-                                    .label("共享本地剪贴板")
+                                    .label(i18n::tr("共享本地剪贴板", "Share local clipboard"))
                                     .checked(form.rdp_clipboard)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                                         let on = *on;
@@ -652,7 +680,7 @@ impl AppView {
                             )
                             .child(
                                 Checkbox::new("rdp-admin")
-                                    .label("管理员会话（Console）")
+                                    .label(i18n::tr("管理员会话（Console）", "Admin session (Console)"))
                                     .checked(form.rdp_admin)
                                     .on_click(cx.listener(|this, on: &bool, _, cx| {
                                         let on = *on;
@@ -665,14 +693,14 @@ impl AppView {
                     this.child(
                         row()
                             .gap(px(18.))
-                            .child(choice(p, "数据位", &form.serial_data_bits))
-                            .child(choice(p, "校验位", &form.serial_parity)),
+                            .child(choice(p, i18n::tr("数据位", "Data Bits"), &form.serial_data_bits))
+                            .child(choice(p, i18n::tr("校验位", "Parity"), &form.serial_parity)),
                     )
                     .child(
                         row()
                             .gap(px(18.))
-                            .child(choice(p, "停止位", &form.serial_stop_bits))
-                            .child(choice(p, "流控", &form.serial_flow)),
+                            .child(choice(p, i18n::tr("停止位", "Stop Bits"), &form.serial_stop_bits))
+                            .child(choice(p, i18n::tr("流控", "Flow Control"), &form.serial_flow)),
                     )
                 })
                 .child(
@@ -696,7 +724,11 @@ impl AppView {
         let p = theme::current(cx);
         let host = &ask.host;
         let key = matches!(host.auth, store::Auth::Key(_));
-        let label = if key { "密钥口令" } else { "密码" };
+        let label = if key {
+            i18n::tr("密钥口令", "Key Passphrase")
+        } else {
+            i18n::tr("密码", "Password")
+        };
         let remember = remember(
             p,
             "remember",
@@ -709,10 +741,16 @@ impl AppView {
                 cx.notify();
             }),
         );
-        dialog(p, 440.)
+        dialog(p, 460.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(p, format!("连接 {}", host.name)))
+            .child(title(
+                p,
+                match i18n::live() {
+                    Lang::ZhCn => format!("连接 {}", host.name),
+                    Lang::En => format!("Connect to {}", host.name),
+                },
+            ))
             .child(text(
                 format!("{}@{}:{}", host.user, host.addr, host.port),
                 12.5,
@@ -720,7 +758,7 @@ impl AppView {
             ))
             .child(field(p, label, &ask.secret, true).flex_none().child(remember))
             .children(problem(p, &ask.error))
-            .child(self.answers(button("go", "连接").primary(), cx, Self::submit_secret))
+            .child(self.answers(button("go", i18n::tr("连接", "Connect")).primary(), cx, Self::submit_secret))
     }
 
     fn group_dialog(&self, ask: &AskGroup, cx: &mut Context<Self>) -> Div {
@@ -728,30 +766,44 @@ impl AppView {
         dialog(p, 400.)
             .p(px(24.))
             .gap(px(14.))
-            .child(title(p, if ask.old.is_some() { "分组改名" } else { "新建分组" }))
-            .child(field(p, "分组名称", &ask.name, false).flex_none())
+            .child(title(
+                p,
+                if ask.old.is_some() {
+                    i18n::tr("分组改名", "Rename Group")
+                } else {
+                    i18n::tr("新建分组", "New Group")
+                },
+            ))
+            .child(field(p, i18n::tr("分组名称", "Group Name"), &ask.name, false).flex_none())
             .children(problem(p, &ask.error))
-            .child(self.answers(button("go", "确定").primary(), cx, Self::submit_group))
+            .child(self.answers(button("go", i18n::tr("确定", "OK")).primary(), cx, Self::submit_group))
     }
 
     fn delete_dialog(&self, what: &Doomed, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         let (sign, head, note, about) = match what {
             Doomed::Host(host) => {
                 let fwd_n = self.hosts.forwards_using_host(host.id);
                 let note = if fwd_n > 0 {
-                    format!(
-                        "{} 同时会停掉并删除绑定在这台主机上的 {fwd_n} 条端口转发规则。",
-                        copy::DELETE_HOST
-                    )
+                    match i18n::live() {
+                        Lang::ZhCn => format!(
+                            "{} 同时会停掉并删除绑定在这台主机上的 {fwd_n} 条端口转发规则。",
+                            c.delete_host
+                        ),
+                        Lang::En => format!(
+                            "{} Also stops and deletes {fwd_n} port forwarding rule(s) bound to this host.",
+                            c.delete_host
+                        ),
+                    }
                 } else {
-                    copy::DELETE_HOST.into()
+                    c.delete_host.into()
                 };
                 let about = match host.protocol {
                     Protocol::Telnet => format!("Telnet · {}:{}", host.addr, host.port),
                     Protocol::Serial => {
                         let cfg = host.serial.clone().unwrap_or_default();
-                        format!("串口 · {} · {}", host.addr, cfg.summary())
+                        format!("{} · {} · {}", Protocol::Serial.label(), host.addr, cfg.summary())
                     }
                     Protocol::Rdp => {
                         if host.user.is_empty() {
@@ -764,17 +816,28 @@ impl AppView {
                         format!("{}@{}:{}", host.user, host.addr, host.port)
                     }
                 };
-                ("trash", format!("删除「{}」？", host.name), note, about)
+                let head = match i18n::live() {
+                    Lang::ZhCn => format!("删除「{}」？", host.name),
+                    Lang::En => format!("Delete \"{}\"?", host.name),
+                };
+                ("trash", head, note, about)
             }
             Doomed::Group(name) => {
                 let inside = self.hosts.hosts().iter().filter(|host| host.group == *name);
                 let names: Vec<_> = inside.map(|host| host.name.as_str()).collect();
-                let head = format!("删除分组「{name}」？");
-                ("folder-x", head, copy::DELETE_GROUP.into(), names.join("、"))
+                let head = match i18n::live() {
+                    Lang::ZhCn => format!("删除分组「{name}」？"),
+                    Lang::En => format!("Delete group \"{name}\"?"),
+                };
+                let sep = i18n::tr("、", ", ");
+                ("folder-x", head, c.delete_group.into(), names.join(sep))
             }
             Doomed::Shortcut(shortcut) => {
-                let head = format!("删除「{}」？", shortcut.label());
-                ("trash", head, copy::DELETE_SHORTCUT.into(), shortcut.line())
+                let head = match i18n::live() {
+                    Lang::ZhCn => format!("删除「{}」？", shortcut.label()),
+                    Lang::En => format!("Delete \"{}\"?", shortcut.label()),
+                };
+                ("trash", head, c.delete_shortcut.into(), shortcut.line())
             }
         };
         dialog(p, 440.)
@@ -798,19 +861,20 @@ impl AppView {
                         .child(text(about, 12.5, p.text).line_clamp(4)),
                 )
             })
-            .child(self.answers(button("go", "删除").danger(), cx, Self::delete).mt(px(2.)))
+            .child(self.answers(button("go", i18n::tr("删除", "Delete")).danger(), cx, Self::delete).mt(px(2.)))
     }
 
     /// 关标签时还有东西在传。弹窗开着的时候数目会跟着变，
     /// 可能刚好都结束了，也许传完了，也许没传成，所以标题不说“传完了”。
     fn busy_tab_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         let left = self.session(id).map_or(0, |session| session.unfinished(cx));
         let head = match left {
-            0 => copy::CLOSE_OVER_TITLE.to_string(),
-            left => copy::CLOSE_BUSY_TITLE.replace("{n}", &left.to_string()),
+            0 => c.close_over_title.to_string(),
+            left => c.close_busy_title.replace("{n}", &left.to_string()),
         };
-        let close = button("go", "关掉标签");
+        let close = button("go", i18n::tr("关掉标签", "Close Tab"));
         dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))
@@ -820,7 +884,7 @@ impl AppView {
                     .child(icon("arrow-up-down", 20., p.primary))
                     .child(title(p, head).flex_1().min_w_0()),
             )
-            .when(left > 0, |this| this.child(text(copy::CLOSE_BUSY_BODY, 13., p.text_2)))
+            .when(left > 0, |this| this.child(text(c.close_busy_body, 13., p.text_2)))
             .child(self.answers(
                 if left > 0 { close.danger() } else { close.primary() },
                 cx,
@@ -831,6 +895,7 @@ impl AppView {
     /// 关整个窗口或退出软件时还有东西在传，或者正在等半截文件删完。
     fn busy_quit_dialog(&self, stopping: bool, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         if stopping {
             return dialog(p, 440.)
                 .p(px(24.))
@@ -839,12 +904,12 @@ impl AppView {
                     row()
                         .gap(px(10.))
                         .child(Spinner::new().small())
-                        .child(title(p, "正在退出").flex_1().min_w_0()),
+                        .child(title(p, i18n::tr("正在退出", "Quitting")).flex_1().min_w_0()),
                 )
-                .child(text(copy::QUIT_STOPPING, 13., p.text_2))
+                .child(text(c.quit_stopping, 13., p.text_2))
                 .child(
                     row().justify_end().child(
-                        button("quit-now", "立即退出")
+                        button("quit-now", i18n::tr("立即退出", "Force Quit"))
                             .danger()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.quit_now(true, window, cx)
@@ -859,36 +924,45 @@ impl AppView {
         let any_busy = left > 0 || fwd_n > 0;
         let (head, body, icon_name, icon_color, cancel_lbl, go_lbl) = match (left, fwd_n) {
             (0, 0) => (
-                copy::QUIT_OVER_TITLE.to_string(),
+                c.quit_over_title.to_string(),
                 None,
                 "arrow-up-down",
                 p.primary,
-                "取消",
-                "退出",
+                i18n::tr("取消", "Cancel"),
+                i18n::tr("退出", "Quit"),
             ),
             (n, 0) => (
-                copy::QUIT_BUSY_TITLE.replace("{n}", &n.to_string()),
-                Some(copy::QUIT_BUSY_BODY),
+                c.quit_busy_title.replace("{n}", &n.to_string()),
+                Some(c.quit_busy_body),
                 "arrow-up-down",
                 p.primary,
-                "取消",
-                "退出",
+                i18n::tr("取消", "Cancel"),
+                i18n::tr("退出", "Quit"),
             ),
             (0, f) => (
-                format!("还有 {f} 条端口转发正在运行"),
-                Some(copy::FORWARD_QUIT_BODY),
+                match i18n::live() {
+                    Lang::ZhCn => format!("还有 {f} 条端口转发正在运行"),
+                    Lang::En => format!("{f} active port forward(s) running"),
+                },
+                Some(c.forward_quit_body),
                 "triangle-alert",
                 p.warn_text,
-                "留着软件",
-                "停止转发并退出",
+                i18n::tr("留着软件", "Keep Running"),
+                i18n::tr("停止转发并退出", "Stop & Quit"),
             ),
             (n, f) => (
-                format!("还有 {n} 个文件正在传输、{f} 条转发正在运行"),
-                Some("退出软件会立刻停止未完成的传输并断开所有端口转发。"),
+                match i18n::live() {
+                    Lang::ZhCn => format!("还有 {n} 个文件正在传输、{f} 条转发正在运行"),
+                    Lang::En => format!("{n} active transfer(s) and {f} port forward(s) running"),
+                },
+                Some(i18n::tr(
+                    "退出软件会立刻停止未完成的传输并断开所有端口转发。",
+                    "Quitting cancels incomplete transfers and closes all active port forwards.",
+                )),
                 "triangle-alert",
                 p.warn_text,
-                "取消",
-                "全部停止并退出",
+                i18n::tr("取消", "Cancel"),
+                i18n::tr("全部停止并退出", "Stop All & Quit"),
             ),
         };
         let confirm = button("quit-confirm", go_lbl);
@@ -951,7 +1025,14 @@ impl AppView {
                                 )
                         }))
                         .when(fwd_n > 3, |this| {
-                            this.child(text(format!("以及另外 {} 条转发…", fwd_n - 3), 11.5, p.text_3))
+                            this.child(text(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("以及另外 {} 条转发…", fwd_n - 3),
+                                    Lang::En => format!("and {} more…", fwd_n - 3),
+                                },
+                                11.5,
+                                p.text_3,
+                            ))
                         }),
                 )
             })
@@ -984,47 +1065,48 @@ impl AppView {
         answer: impl Fn(&mut Self, bool, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
         let p = theme::current(cx);
+        let c = copy::get();
         let line = |label: &'static str, value: String| {
             row()
                 .items_start()
                 .gap(px(12.))
-                .child(text(label, 12.5, p.text_3).w(px(64.)).flex_none())
+                .child(text(label, 12.5, p.text_3).w(px(80.)).flex_none())
                 .child(text(value, 12.5, p.text).flex_1().min_w_0())
         };
         let no = answer.clone();
         overlay(
             p,
-            dialog(p, 500.)
+            dialog(p, 520.)
                 .p(px(24.))
                 .gap(px(14.))
                 .child(
                     row()
                         .gap(px(10.))
                         .child(icon("key-round", 20., p.primary))
-                        .child(title(p, copy::KEY_NEW_TITLE)),
+                        .child(title(p, c.key_new_title)),
                 )
-                .child(text(copy::KEY_NEW_BODY, 13., p.text_2))
+                .child(text(c.key_new_body, 13., p.text_2))
                 .child(
                     col()
                         .gap(px(6.))
                         .p(px(14.))
                         .rounded(px(9.))
                         .bg(rgb(p.tile))
-                        .child(line("服务器", server))
-                        .child(line("算法", pending.algorithm.clone()))
-                        .child(line("指纹", pending.fingerprint.clone())),
+                        .child(line(i18n::tr("服务器", "Server"), server))
+                        .child(line(i18n::tr("算法", "Algorithm"), pending.algorithm.clone()))
+                        .child(line(i18n::tr("指纹", "Fingerprint"), pending.fingerprint.clone())),
                 )
                 .child(
                     row()
                         .justify_end()
                         .gap(px(10.))
                         .child(
-                            button("key-no", "取消连接")
+                            button("key-no", i18n::tr("取消连接", "Cancel"))
                                 .on_click(cx.listener(move |this, _, _, cx| no(this, false, cx)))
                                 .build(p),
                         )
                         .child(
-                            button("key-yes", "指纹一致，继续")
+                            button("key-yes", i18n::tr("指纹一致，继续", "Trust & Connect"))
                                 .primary()
                                 .on_click(cx.listener(move |this, _, _, cx| answer(this, true, cx)))
                                 .build(p),
@@ -1042,9 +1124,10 @@ fn remember(
     on: bool,
     change: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let c = copy::get();
     let (label, note) = match key {
-        true => ("记住口令", copy::REMEMBER_KEY_NOTE),
-        false => ("记住密码", copy::REMEMBER_NOTE),
+        true => (i18n::tr("记住口令", "Remember passphrase"), c.remember_key_note),
+        false => (i18n::tr("记住密码", "Remember password"), c.remember_note),
     };
     row()
         .gap(px(10.))
@@ -1056,10 +1139,11 @@ fn remember(
                 .text_size(px(12.5))
                 .on_click(change),
         )
-        .child(text(note, 12., p.text_3))
+        .child(text(note, 12., p.text_3).flex_1().min_w_0())
 }
 
 fn test_result(p: &Palette, test: &Test) -> Div {
+    let c = copy::get();
     let line = |name: &str, content: SharedString, color: u32| {
         row()
             .flex_1()
@@ -1072,9 +1156,13 @@ fn test_result(p: &Palette, test: &Test) -> Div {
         TestState::Running => row()
             .gap(px(7.))
             .child(Spinner::new().small())
-            .child(text("正在测试", 12.5, p.text_2)),
+            .child(text(i18n::tr("正在测试", "Testing…"), 12.5, p.text_2)),
         TestState::Passed(took) => {
-            let took = format!("{}，耗时 {} 毫秒", copy::TEST_PASSED, took.as_millis());
+            let ms = took.as_millis();
+            let took = match i18n::live() {
+                Lang::ZhCn => format!("{}，耗时 {ms} 毫秒", c.test_passed),
+                Lang::En => format!("{} ({ms} ms)", c.test_passed),
+            };
             line("circle-check", took.into(), p.ok_text)
         }
         TestState::Failed(why) => line("triangle-alert", why.clone(), p.danger_text),

@@ -1,7 +1,7 @@
 //! 会话页：终端、文件管理、监控三个页签，右上角工具和状态栏。快捷命令那一排在 shortcuts 里。
 
 use super::*;
-use crate::{copy, monitor::Trouble, theme};
+use crate::{copy, i18n::{self, Lang}, monitor::Trouble, theme};
 use gpui::{AnyElement, Div, FontWeight, Stateful};
 use gpui_component::tooltip::Tooltip;
 
@@ -39,23 +39,24 @@ impl AppView {
         let sftp = session.is_sftp();
         let telnet = session.is_telnet();
         let serial = session.is_serial();
+        let c = copy::get();
         let files_tip = if local {
-            Some(copy::LOCAL_NO_FILES)
+            Some(c.local_no_files)
         } else if telnet {
-            Some(copy::TELNET_NO_FILES)
+            Some(c.telnet_no_files)
         } else if serial {
-            Some(copy::SERIAL_NO_FILES)
+            Some(c.serial_no_files)
         } else {
             None
         };
         let monitor_tip = if local {
-            Some(copy::LOCAL_NO_MONITOR)
+            Some(c.local_no_monitor)
         } else if sftp {
-            Some(copy::SFTP_NO_MONITOR)
+            Some(c.sftp_no_monitor)
         } else if telnet {
-            Some(copy::TELNET_NO_MONITOR)
+            Some(c.telnet_no_monitor)
         } else if serial {
-            Some(copy::SERIAL_NO_MONITOR)
+            Some(c.serial_no_monitor)
         } else {
             None
         };
@@ -69,26 +70,26 @@ impl AppView {
             .border_b_1()
             .border_color(rgb(p.line))
             .child(if sftp {
-                disabled_tab(tab("t-term", "square-terminal", "终端", false), copy::SFTP_NO_TERM)
+                disabled_tab(tab("t-term", "square-terminal", i18n::tr("终端", "Terminal"), false), c.sftp_no_term)
             } else {
-                clickable(p, tab("t-term", "square-terminal", "终端", in_terminal)).on_click(
+                clickable(p, tab("t-term", "square-terminal", i18n::tr("终端", "Terminal"), in_terminal)).on_click(
                     cx.listener(move |this, _, window, cx| {
                         this.switch(id, Tab::Terminal, window, cx)
                     }),
                 )
             })
             .child(if let Some(note) = files_tip {
-                disabled_tab(tab("t-files", "folder", "文件管理", false), note)
+                disabled_tab(tab("t-files", "folder", i18n::tr("文件管理", "Files"), false), note)
             } else {
-                clickable(p, tab("t-files", "folder", "文件管理", session.tab == Tab::Files))
+                clickable(p, tab("t-files", "folder", i18n::tr("文件管理", "Files"), session.tab == Tab::Files))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch(id, Tab::Files, window, cx)
                     }))
             })
             .child(if let Some(note) = monitor_tip {
-                disabled_tab(tab("t-monitor", "activity", "监控", false), note)
+                disabled_tab(tab("t-monitor", "activity", i18n::tr("监控", "Monitor"), false), note)
             } else {
-                clickable(p, tab("t-monitor", "activity", "监控", session.tab == Tab::Monitor))
+                clickable(p, tab("t-monitor", "activity", i18n::tr("监控", "Monitor"), session.tab == Tab::Monitor))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch(id, Tab::Monitor, window, cx)
                     }))
@@ -101,14 +102,14 @@ impl AppView {
                 let active_on = host_id.is_some_and(|hid| self.active_forwards_for_host(hid) > 0);
                 this.child(
                     clickable(p, icon_button_in(p, "t-forward", "waypoints", 16., active_on))
-                        .tooltip(|window, cx| Tooltip::new("端口转发").build(window, cx))
+                        .tooltip(|window, cx| Tooltip::new(i18n::tr("端口转发", "Port Forwarding")).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_forwards(host_id, window, cx)
                         })),
                 )
             })
             .child(
-                clickable(p, tab("ai", "sparkles", "AI 助手", session.ai.open)).on_click(
+                clickable(p, tab("ai", "sparkles", i18n::tr("AI 助手", "AI Assistant"), session.ai.open)).on_click(
                     cx.listener(move |this, _, window, cx| this.toggle_ai(id, window, cx)),
                 ),
             )
@@ -120,10 +121,26 @@ impl AppView {
             )));
 
         let (state, tone, back) = match &session.status {
-            Status::Connected => (if local { "运行中" } else { "已连接" }, p.ok_text, p.ok_soft),
-            Status::Connecting => (if local { "正在打开" } else { "正在连接" }, p.warn_text, p.warn_soft),
-            Status::Closed => (if local { "已结束" } else { "已断开" }, p.text_3, p.badge),
-            Status::Failed(_) => (if local { "打不开" } else { "没连上" }, p.danger_text, p.danger_soft),
+            Status::Connected => (
+                if local { i18n::tr("运行中", "Running") } else { i18n::tr("已连接", "Connected") },
+                p.ok_text,
+                p.ok_soft,
+            ),
+            Status::Connecting => (
+                if local { i18n::tr("正在打开", "Starting") } else { i18n::tr("正在连接", "Connecting") },
+                p.warn_text,
+                p.warn_soft,
+            ),
+            Status::Closed => (
+                if local { i18n::tr("已结束", "Exited") } else { i18n::tr("已断开", "Disconnected") },
+                p.text_3,
+                p.badge,
+            ),
+            Status::Failed(_) => (
+                if local { i18n::tr("打不开", "Failed") } else { i18n::tr("没连上", "Failed") },
+                p.danger_text,
+                p.danger_soft,
+            ),
         };
         let subtitle = session.subtitle();
         let size = view.read(cx).size();
@@ -199,16 +216,17 @@ impl AppView {
     /// 看不了监控时的说明。
     fn no_monitor(&self, session: &Session, why: Trouble, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
+        let c = copy::get();
         let id = session.id;
         let (title, detail) = match why {
-            Trouble::NotLinux => (copy::NOT_LINUX_TITLE, copy::NOT_LINUX_BODY),
-            _ => (copy::MONITOR_SILENT_TITLE, copy::MONITOR_SILENT_BODY),
+            Trouble::NotLinux => (c.not_linux_title, c.not_linux_body),
+            _ => (c.monitor_silent_title, c.monitor_silent_body),
         };
-        let back = button("back", "回到终端").icon("square-terminal").on_click(cx.listener(
+        let back = button("back", i18n::tr("回到终端", "Back to Terminal")).icon("square-terminal").on_click(cx.listener(
             move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx),
         ));
         let monitor = session.monitor.clone();
-        let again = button("again", "重试").icon("refresh-cw").on_click(move |_, _, cx| {
+        let again = button("again", i18n::tr("重试", "Retry")).icon("refresh-cw").on_click(move |_, _, cx| {
             if let Some(monitor) = &monitor {
                 monitor.update(cx, |monitor, cx| monitor.start(cx));
             }
@@ -265,9 +283,17 @@ impl AppView {
     /// 没连上或断开时，盖在终端上的说明。断开后的屏幕内容还看得见。
     fn notice(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = theme::current(cx);
+        let c = copy::get();
         let id = session.id;
         let local = session.is_local();
-        let retry = button("retry", if local { "重新打开" } else { "重新连接" })
+        let retry = button(
+            "retry",
+            if local {
+                i18n::tr("重新打开", "Reopen")
+            } else {
+                i18n::tr("重新连接", "Reconnect")
+            },
+        )
             .icon("terminal")
             .primary()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -296,15 +322,30 @@ impl AppView {
             Status::Connected => return None,
             Status::Closed => {
                 return Some(bottom(
-                    if local { copy::LOCAL_ENDED } else { "会话已经结束。" }.into(),
+                    if local {
+                        c.local_ended
+                    } else {
+                        i18n::tr("会话已经结束。", "Session ended.")
+                    }
+                    .into(),
                     retry,
                 ));
             }
             Status::Failed(Failure::Lost(why)) => {
-                return Some(bottom(format!("连接断开了：{why}"), retry));
+                return Some(bottom(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("连接断开了：{why}"),
+                        Lang::En => format!("Connection lost: {why}"),
+                    },
+                    retry,
+                ));
             }
             Status::Connecting => (
-                if local { "正在打开本地终端" } else { "正在连接" },
+                if local {
+                    i18n::tr("正在打开本地终端", "Starting Local Terminal")
+                } else {
+                    i18n::tr("正在连接", "Connecting")
+                },
                 session.host().map_or_else(|| "localhost".into(), |h| h.addr.clone()),
                 None,
             ),

@@ -2,6 +2,7 @@
 //! 传文件在 transfer.rs，画面在 app/files.rs。
 
 use crate::{
+    i18n::{self, Lang},
     ssh::{Link, runtime},
     trash,
 };
@@ -37,7 +38,16 @@ const ABREAST: usize = 16;
 const MOST_ENTRIES: usize = 500_000;
 pub const DEEPEST: usize = 128;
 /// Windows 上盘符的上一层。
-const DRIVES: &str = "此电脑";
+fn drives_label_for(lang: Lang) -> &'static str {
+    match lang {
+        Lang::ZhCn => "此电脑",
+        Lang::En => "This PC",
+    }
+}
+
+fn drives_label() -> &'static str {
+    drives_label_for(i18n::live())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -135,7 +145,7 @@ impl Place {
 
     pub fn shown(&self) -> String {
         match self {
-            Self::Local(path) if path.as_os_str().is_empty() => DRIVES.into(),
+            Self::Local(path) if path.as_os_str().is_empty() => drives_label().into(),
             Self::Local(path) => path.display().to_string(),
             Self::Remote(path) => path.to_string_lossy().into_owned(),
         }
@@ -174,7 +184,13 @@ impl Place {
             rest.is_empty() || rest.starts_with('/') || cfg!(windows) && rest.starts_with('\\')
         });
         match self {
-            Self::Local(_) if cfg!(windows) && text == DRIVES => Self::Local(PathBuf::new()),
+            Self::Local(_)
+                if cfg!(windows)
+                    && (text == drives_label_for(Lang::ZhCn)
+                        || text.eq_ignore_ascii_case(drives_label_for(Lang::En))) =>
+            {
+                Self::Local(PathBuf::new())
+            }
             Self::Local(now) => Self::Local(match (home, std::env::home_dir()) {
                 (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
                 _ => now.join(text),
@@ -496,7 +512,7 @@ pub fn move_new(from: &Path, to: &Path) -> Result<(), Trouble> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     if is_out_of_reach(from) || is_out_of_reach(to) {
-        return Err(Trouble::Other(crate::copy::NAME_BAD.into()));
+        return Err(Trouble::Other(crate::copy::get().name_bad.into()));
     }
     let wide = |path: &Path| -> io::Result<Vec<u16>> {
         let path = std::path::absolute(path)?;
@@ -708,7 +724,10 @@ impl Place {
     fn on_server(&self) -> &SftpString {
         match self {
             Self::Remote(path) => path,
-            Self::Local(_) => unreachable!("本地文件不该交给服务器"),
+            Self::Local(_) => unreachable!(
+                "{}",
+                i18n::tr("本地文件不该交给服务器", "local file should not be sent to server")
+            ),
         }
     }
 }
@@ -808,7 +827,11 @@ impl Flow {
     }
 
     pub async fn take(&self) -> Seat<'_> {
-        let permit = self.seats.acquire().await.expect("从来不关");
+        let permit = self
+            .seats
+            .acquire()
+            .await
+            .expect(i18n::tr("从来不关", "flow semaphore is never closed"));
         Seat { flow: self, permit, since: Instant::now() }
     }
 }
@@ -982,7 +1005,10 @@ impl Lane {
             (Place::Remote(from), Place::Remote(to)) => {
                 self.sftp().await?.rename(&from, &to).await?
             }
-            _ => unreachable!("改名不会换到另一边"),
+            _ => unreachable!(
+                "{}",
+                i18n::tr("改名不会换到另一边", "rename cannot cross local and remote sides")
+            ),
         }
         Ok(to)
     }

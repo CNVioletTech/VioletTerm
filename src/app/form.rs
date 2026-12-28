@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use crate::{
+    i18n::{self, Lang},
     rdp::{self, DISPLAY_OPTIONS},
     secret::Slot,
     serial::{self, BAUD_RATES, SerialPortInfo},
@@ -26,6 +27,7 @@ pub(super) struct Form {
     pub port: Entity<InputState>,
     pub port_edited: bool,
     pub group: Choice,
+    pub group_keys: Vec<String>,
     pub user: Entity<InputState>,
     pub auth: Choice,
     pub proxy: Choice,
@@ -155,9 +157,9 @@ impl Form {
 
     pub fn rdp_pw_placeholder(&self, cx: &App) -> &'static str {
         if self.rdp_slot_still_saved(cx) {
-            "留空则保留已保存的密码"
+            i18n::tr("留空则保留已保存的密码", "Leave blank to keep saved password")
         } else {
-            "可选，输入后仅存进系统钥匙串"
+            i18n::tr("可选，输入后仅存进系统钥匙串", "Optional, stored in OS keychain only")
         }
     }
 }
@@ -212,15 +214,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let groups: Vec<SharedString> =
-            self.hosts.groups().into_iter().map(|(name, _)| name.into()).collect();
+        let group_keys: Vec<String> =
+            self.hosts.groups().into_iter().map(|(name, _)| name).collect();
+        let groups: Vec<SharedString> = group_keys
+            .iter()
+            .map(|name| i18n::group_label(name).to_string().into())
+            .collect();
         // 新建时，正在看哪个分组就默认放进哪个分组。
         let group = match (&old, &self.filter) {
             (Some(host), _) => host.group.clone(),
             (None, Filter::Group(name)) => name.clone(),
             _ => DEFAULT_GROUP.into(),
         };
-        let group = groups.iter().position(|name| *name == group).unwrap_or(0);
+        let group = group_keys.iter().position(|name| *name == group).unwrap_or(0);
         let get = |read: fn(&Host) -> String| old.as_ref().map(read).unwrap_or_default();
         let key = get(|host| match &host.auth {
             Auth::Key(path) => path.clone(),
@@ -271,13 +277,20 @@ impl AppView {
             window,
             |this, _, _: &SelectEvent<_>, window, cx| this.pick_serial_port(window, cx),
         );
-        let serial_hint = if cfg!(windows) { "例如 COM3" } else { "例如 /dev/cu.usbserial-1410" };
+        let serial_hint = if cfg!(windows) {
+            i18n::tr("例如 COM3", "e.g. COM3")
+        } else {
+            i18n::tr("例如 /dev/cu.usbserial-1410", "e.g. /dev/cu.usbserial-1410")
+        };
         let serial_device = Self::input(serial_hint, &serial_initial_dev, false, window, cx);
         let baud_labels: Vec<SharedString> = BAUD_RATES.iter().map(|b| format!("{b} bps").into()).collect();
         let baud_sel = BAUD_RATES.iter().position(|&b| b == serial_cfg.baud).unwrap_or(0);
         let serial_baud = Self::choice(baud_labels, baud_sel, window, cx);
         let serial_data_bits = Self::choice(
-            vec!["8 位".into(), "7 位".into()],
+            vec![
+                i18n::tr("8 位", "8 bits").into(),
+                i18n::tr("7 位", "7 bits").into(),
+            ],
             usize::from(serial_cfg.data_bits == 7),
             window,
             cx,
@@ -297,7 +310,10 @@ impl AppView {
             cx,
         );
         let serial_stop_bits = Self::choice(
-            vec!["1 位".into(), "2 位".into()],
+            vec![
+                i18n::tr("1 位", "1 bit").into(),
+                i18n::tr("2 位", "2 bits").into(),
+            ],
             usize::from(serial_cfg.stop_bits == 2),
             window,
             cx,
@@ -332,16 +348,16 @@ impl AppView {
             String::new()
         };
         let rdp_user = Self::input(
-            r"例如 Administrator 或 域\用户名",
+            i18n::tr(r"例如 Administrator 或 域\用户名", r"e.g. Administrator or DOMAIN\User"),
             &rdp_user_initial,
             false,
             window,
             cx,
         );
         let rdp_pw_hint = if rdp_has_saved_pw {
-            "留空则保留已保存的密码"
+            i18n::tr("留空则保留已保存的密码", "Leave blank to keep saved password")
         } else {
-            "可选，输入后仅存进系统钥匙串"
+            i18n::tr("可选，输入后仅存进系统钥匙串", "Optional, stored in OS keychain only")
         };
         let rdp_password = Self::input(rdp_pw_hint, "", true, window, cx);
         let rdp_display_labels: Vec<SharedString> =
@@ -378,14 +394,24 @@ impl AppView {
         };
         let form = Form {
             protocol,
-            name: Self::input("给它起个名字", &get(|h| h.name.clone()), false, window, cx),
-            addr: Self::input("IP 或域名，比如 example.com", &addr_initial, false, window, cx),
+            name: Self::input(i18n::tr("给它起个名字", "Display name"), &get(|h| h.name.clone()), false, window, cx),
+            addr: Self::input(
+                i18n::tr("IP 或域名，比如 example.com", "IP or hostname, e.g. example.com"),
+                &addr_initial,
+                false,
+                window,
+                cx,
+            ),
             port: Self::input(port_placeholder, &port, false, window, cx),
             port_edited,
             group: Self::choice(groups, group, window, cx),
-            user: Self::input("登录用的用户名", &user_initial, false, window, cx),
+            group_keys,
+            user: Self::input(i18n::tr("登录用的用户名", "Login username"), &user_initial, false, window, cx),
             auth: Self::choice(
-                vec!["密码".into(), "密钥文件".into()],
+                vec![
+                    i18n::tr("密码", "Password").into(),
+                    i18n::tr("密钥文件", "Private Key").into(),
+                ],
                 !key.is_empty() as usize,
                 window,
                 cx,
@@ -394,8 +420,14 @@ impl AppView {
             proxy_ids,
             proxy_sub,
             proxy_modal: None,
-            password: Self::input("登录密码", "", true, window, cx),
-            passphrase: Self::input("没设口令就空着", "", true, window, cx),
+            password: Self::input(i18n::tr("登录密码", "Login password"), "", true, window, cx),
+            passphrase: Self::input(
+                i18n::tr("没设口令就空着", "Leave blank if unencrypted"),
+                "",
+                true,
+                window,
+                cx,
+            ),
             serial_ports,
             serial_port_select,
             serial_port_sub,
@@ -416,7 +448,7 @@ impl AppView {
             remember: old.as_ref().is_none_or(|host| host.remember),
             advanced: !key.is_empty() || has_proxy || serial_non_default || rdp_non_default,
             scroll: ScrollHandle::new(),
-            key_file: Self::input("私钥文件的位置", &key, false, window, cx),
+            key_file: Self::input(i18n::tr("私钥文件的位置", "Path to private key"), &key, false, window, cx),
             test: None,
             error: None,
             old,
@@ -627,8 +659,8 @@ impl AppView {
         let group = form
             .group
             .read(cx)
-            .selected_value()
-            .map(|name| name.to_string())
+            .selected_index(cx)
+            .and_then(|at| form.group_keys.get(at.row).cloned())
             .unwrap_or_else(|| DEFAULT_GROUP.into());
 
         if form.protocol == Protocol::Serial {
@@ -655,13 +687,15 @@ impl AppView {
 
         let addr = crate::store::normalize_addr(&read(&form.addr));
         if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("服务器地址没填对".into());
+            return Err(i18n::tr("服务器地址没填对", "Invalid host address").into());
         }
         let port = read(&form.port)
             .parse::<u16>()
             .ok()
             .filter(|port| *port > 0)
-            .ok_or_else(|| "端口要填 1 到 65535 的数字".to_string())?;
+            .ok_or_else(|| {
+                i18n::tr("端口要填 1 到 65535 的数字", "Port must be between 1 and 65535").to_string()
+            })?;
 
         if form.protocol == Protocol::Rdp {
             let (addr, user) = rdp::validate_rdp_fields(&addr, port, &read(&form.rdp_user))?;
@@ -706,12 +740,12 @@ impl AppView {
 
         let user = read(&form.user);
         if user.is_empty() {
-            return Err("用户名没填".into());
+            return Err(i18n::tr("用户名没填", "Username is required").into());
         }
         let (auth, secret) = if form.uses_key(cx) {
             let path = read(&form.key_file);
             if path.is_empty() {
-                return Err("密钥文件没选".into());
+                return Err(i18n::tr("密钥文件没选", "Please select a private key file").into());
             }
             (Auth::Key(path), &form.passphrase)
         } else {
@@ -756,12 +790,18 @@ impl AppView {
                 host.remember = same_slot && !clear_saved;
             }
             if connect && secret.is_empty() && needs_ssh_pw && !same_slot {
-                return Err("密码没填".into());
+                return Err(i18n::tr("密码没填", "Password is required").into());
             }
             if let Some(why) = &self.broken {
-                return Err(format!("现在不能保存：{why}"));
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("现在不能保存：{why}"),
+                    Lang::En => format!("Cannot save right now: {why}"),
+                });
             }
-            let host = self.hosts.put(host).map_err(|err| format!("没存下来：{err}"))?;
+            let host = self.hosts.put(host).map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("没存下来：{err}"),
+                Lang::En => format!("Failed to save: {err}"),
+            })?;
             Ok((host, secret))
         });
         let (host, secret) = match saved {
@@ -929,7 +969,9 @@ impl AppView {
             .map(Slot::of)
             .filter(|slot| *slot == Slot::of(&host));
         if secret.is_empty() && slot.is_none() && needs_ssh_pw {
-            return self.edit_form(cx, |form| form.error = Some("密码没填".into()));
+            return self.edit_form(cx, |form| {
+                form.error = Some(i18n::tr("密码没填", "Password is required").into())
+            });
         }
         let proxy_cfg = host.proxy_id.and_then(|pid| self.hosts.proxy(pid).cloned());
         let reading = cx.background_executor().spawn(async move {
@@ -949,7 +991,13 @@ impl AppView {
                         this.edit_form(cx, |form| {
                             if let Some(test) = &mut form.test {
                                 test.pending_key = None;
-                                test.state = TestState::Failed(format!("{title}：{detail}").into());
+                                test.state = TestState::Failed(
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("{title}：{detail}"),
+                                        Lang::En => format!("{title}: {detail}"),
+                                    }
+                                    .into(),
+                                );
                                 form.scroll.scroll_to_bottom();
                             }
                         })
@@ -989,7 +1037,13 @@ impl AppView {
                             Event::Failed(why) => {
                                 let (title, detail) = explain(&why);
                                 test.pending_key = None;
-                                test.state = TestState::Failed(format!("{title}：{detail}").into());
+                                test.state = TestState::Failed(
+                                    match i18n::live() {
+                                        Lang::ZhCn => format!("{title}：{detail}"),
+                                        Lang::En => format!("{title}: {detail}"),
+                                    }
+                                    .into(),
+                                );
                                 // 原因可能有好几行，滚下去才看得全。
                                 form.scroll.scroll_to_bottom();
                             }
@@ -1033,7 +1087,13 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = Self::input("分组名称", old.as_deref().unwrap_or(""), false, window, cx);
+        let name = Self::input(
+            i18n::tr("分组名称", "Group name"),
+            old.as_deref().unwrap_or(""),
+            false,
+            window,
+            cx,
+        );
         name.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -1054,11 +1114,16 @@ impl AppView {
         let name = ask.name.read(cx).value().trim().to_string();
         let old = ask.old.clone();
         let problem = if name.is_empty() {
-            Some("名称没填".to_string())
+            Some(i18n::tr("名称没填", "Group name is required").to_string())
         } else if old.as_ref() == Some(&name) {
             None
+        } else if i18n::is_reserved_default_group(&name) {
+            Some(i18n::tr("不能使用默认分组名称", "Cannot use the default group name").to_string())
         } else if let Some(why) = &self.broken {
-            Some(format!("现在不能保存：{why}"))
+            Some(match i18n::live() {
+                Lang::ZhCn => format!("现在不能保存：{why}"),
+                Lang::En => format!("Cannot save right now: {why}"),
+            })
         } else {
             let done = match &old {
                 Some(old) => self.hosts.rename_group(old, &name),
@@ -1066,8 +1131,11 @@ impl AppView {
             };
             match done {
                 Ok(true) => None,
-                Ok(false) => Some("已经有同名的分组".to_string()),
-                Err(err) => Some(format!("没存下来：{err}")),
+                Ok(false) => Some(i18n::tr("已经有同名的分组", "A group with that name already exists").to_string()),
+                Err(err) => Some(match i18n::live() {
+                    Lang::ZhCn => format!("没存下来：{err}"),
+                    Lang::En => format!("Failed to save: {err}"),
+                }),
             }
         };
         match problem {
@@ -1097,7 +1165,14 @@ fn serial_select_options(
     current: &str,
 ) -> (Vec<SharedString>, Option<usize>) {
     if ports.is_empty() {
-        return (vec!["未检测到串口设备（可在下方手动填写）".into()], Some(0));
+        return (
+            vec![i18n::tr(
+                "未检测到串口设备（可在下方手动填写）",
+                "No serial ports detected (enter path below)",
+            )
+            .into()],
+            Some(0),
+        );
     }
     let labels: Vec<SharedString> = ports.iter().map(|p| p.label.clone().into()).collect();
     // 只有当前路径真的在检测到列表里才高亮选中，避免假选中别的设备导致点击无反应。

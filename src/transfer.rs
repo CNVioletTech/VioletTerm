@@ -438,7 +438,13 @@ impl Job {
         match (&from.place, &to) {
             (Place::Local(path), Place::Remote(to)) => self.upload(path, to, replace).await?,
             (Place::Remote(path), Place::Local(to)) => self.download(path, to, replace).await?,
-            _ => unreachable!("只在本地和服务器之间传"),
+            _ => unreachable!(
+                "{}",
+                crate::i18n::tr(
+                    "只在本地和服务器之间传",
+                    "transfers only happen between local and remote",
+                )
+            ),
         }
         Ok(true)
     }

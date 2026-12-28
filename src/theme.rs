@@ -2,6 +2,7 @@
 //! 两套深色里终端 0 号黑特意留得很深：htop、mc 这类软件拿它当彩色底上的字，调亮了反而看不清。
 //! 所以 0 号字直接落在终端默认底色上时，在 term_view 里改用 8 号来画。
 
+use crate::i18n;
 use gpui::{App, Global, WindowAppearance};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -29,12 +30,21 @@ impl ThemeId {
     pub const DARK: [Self; 2] = [Self::Deepsea, Self::Mint];
     pub const ALL: [Self; 4] = [Self::Cloud, Self::Sand, Self::Deepsea, Self::Mint];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::Cloud => "云雾白",
-            Self::Sand => "暖砂杏",
-            Self::Deepsea => "深海蓝",
-            Self::Mint => "薄荷夜",
+            Self::Cloud => "cloud",
+            Self::Sand => "sand",
+            Self::Deepsea => "deepsea",
+            Self::Mint => "mint",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cloud => i18n::tr("云雾白", "Cloud"),
+            Self::Sand => i18n::tr("暖砂杏", "Sand"),
+            Self::Deepsea => i18n::tr("深海蓝", "Deepsea"),
+            Self::Mint => i18n::tr("薄荷夜", "Mint"),
         }
     }
 

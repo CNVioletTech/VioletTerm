@@ -3,6 +3,7 @@
 //! 复用同一套终端画面、查找条、字号、主题、输入法和快捷命令。
 
 use crate::{
+    i18n::{self, Lang},
     ssh::{Command, Event, Failure},
     term::{Shared, TermSize},
 };
@@ -108,7 +109,11 @@ mod platform {
             )
         };
         if ok != 0 {
-            return Err(format!("打不开本地终端：{}", io::Error::last_os_error()));
+            let err = io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("打不开本地终端：{err}"),
+                Lang::En => format!("Failed to open local terminal: {err}"),
+            });
         }
         set_nonblock_cloexec(master_fd);
         unsafe { libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -187,7 +192,10 @@ mod platform {
                     libc::close(slave_fd);
                     libc::close(master_fd);
                 }
-                return Err(format!("启动 {label} 失败：{err}"));
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("启动 {label} 失败：{err}"),
+                    Lang::En => format!("Failed to start {label}: {err}"),
+                });
             }
         };
         // 父进程立刻关掉从端，子进程退出时主端才会收到 EOF。
@@ -247,10 +255,11 @@ mod platform {
         let size = shared.size();
         let mut wake_fds: [RawFd; 2] = [-1, -1];
         if unsafe { libc::pipe(wake_fds.as_mut_ptr()) } != 0 {
-            let _ = ui.unbounded_send(Event::Failed(Failure::Local(format!(
-                "准备本地终端通道失败：{}",
-                io::Error::last_os_error()
-            ))));
+            let err = io::Error::last_os_error();
+            let _ = ui.unbounded_send(Event::Failed(Failure::Local(match i18n::live() {
+                Lang::ZhCn => format!("准备本地终端通道失败：{err}"),
+                Lang::En => format!("Failed to initialize local terminal pipe: {err}"),
+            })));
             return;
         }
         set_nonblock_cloexec(wake_fds[0]);
@@ -394,9 +403,10 @@ mod platform {
             }
         });
         if let Err(err) = started {
-            let _ = ui_err.unbounded_send(Event::Failed(Failure::Local(format!(
-                "启动本地终端失败：{err}"
-            ))));
+            let _ = ui_err.unbounded_send(Event::Failed(Failure::Local(match i18n::live() {
+                Lang::ZhCn => format!("启动本地终端失败：{err}"),
+                Lang::En => format!("Failed to start local terminal: {err}"),
+            })));
         }
     }
 }
@@ -652,12 +662,20 @@ mod platform {
 
         unsafe {
             if CreatePipe(&mut in_read, &mut in_write, ptr::null(), 0) == 0 {
-                return Err(format!("准备本地终端输入失败：{}", io::Error::last_os_error()));
+                let err = io::Error::last_os_error();
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("准备本地终端输入失败：{err}"),
+                    Lang::En => format!("Failed to create local terminal input pipe: {err}"),
+                });
             }
             if CreatePipe(&mut out_read, &mut out_write, ptr::null(), 0) == 0 {
+                let err = io::Error::last_os_error();
                 CloseHandle(in_read);
                 CloseHandle(in_write);
-                return Err(format!("准备本地终端输出失败：{}", io::Error::last_os_error()));
+                return Err(match i18n::live() {
+                    Lang::ZhCn => format!("准备本地终端输出失败：{err}"),
+                    Lang::En => format!("Failed to create local terminal output pipe: {err}"),
+                });
             }
         }
 
@@ -677,7 +695,11 @@ mod platform {
                 CloseHandle(in_write);
                 CloseHandle(out_read);
             }
-            return Err("当前系统无法打开本地终端（需要 Windows 10 1809 及以上版本）".into());
+            return Err(i18n::tr(
+                "当前系统无法打开本地终端（需要 Windows 10 1809 及以上版本）",
+                "Cannot open local terminal on this system (requires Windows 10 1809 or later)",
+            )
+            .into());
         }
 
         // 出错时先关管道再关 ConPTY，避免 conhost 往无人读取的管道写数据时死锁。
@@ -696,7 +718,10 @@ mod platform {
         if !attr_ok {
             let err = io::Error::last_os_error();
             cleanup(hpcon, in_write, out_read);
-            return Err(format!("准备本地终端失败：{err}"));
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("准备本地终端失败：{err}"),
+                Lang::En => format!("Failed to prepare local terminal: {err}"),
+            });
         }
 
         let set_ok = unsafe {
@@ -714,7 +739,10 @@ mod platform {
             let err = io::Error::last_os_error();
             unsafe { DeleteProcThreadAttributeList(attr_list) };
             cleanup(hpcon, in_write, out_read);
-            return Err(format!("绑定本地终端失败：{err}"));
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("绑定本地终端失败：{err}"),
+                Lang::En => format!("Failed to attach local terminal: {err}"),
+            });
         }
 
         let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
@@ -752,7 +780,10 @@ mod platform {
 
         if !spawned {
             cleanup(hpcon, in_write, out_read);
-            return Err(format!("启动 {label} 失败：{spawn_err}"));
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("启动 {label} 失败：{spawn_err}"),
+                Lang::En => format!("Failed to start {label}: {spawn_err}"),
+            });
         }
 
         let mut job = create_kill_on_close_job();
@@ -890,7 +921,10 @@ mod platform {
                     let _ = h.join();
                 }
                 session.reap();
-                let _ = ui.unbounded_send(Event::Failed(Failure::Local("启动本地终端线程失败".into())));
+                let _ = ui.unbounded_send(Event::Failed(Failure::Local(
+                    i18n::tr("启动本地终端线程失败", "Failed to start local terminal threads")
+                        .into(),
+                )));
                 return;
             };
 
@@ -921,9 +955,10 @@ mod platform {
             session.reap();
         });
         if let Err(err) = started {
-            let _ = ui_err.unbounded_send(Event::Failed(Failure::Local(format!(
-                "启动本地终端失败：{err}"
-            ))));
+            let _ = ui_err.unbounded_send(Event::Failed(Failure::Local(match i18n::live() {
+                Lang::ZhCn => format!("启动本地终端失败：{err}"),
+                Lang::En => format!("Failed to start local terminal: {err}"),
+            })));
         }
     }
 }

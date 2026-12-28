@@ -1,13 +1,14 @@
 //! HTTP/1.1 JSON 与流式 SSE 路由、请求体限流与慢连接超时。
 
 use crate::{
-    AppState,
+    AppState, ServerLang,
     ai::{self, ClientChatReq},
     auth::{
         constant_time_eq, generate_token, hash_password, hash_token, normalize_email,
         validate_password, verify_password,
     },
     db::{PutVaultInput, PutVaultResult, UserRow},
+    parse_accept_language,
 };
 use bytes::{BufMut as _, Bytes, BytesMut};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -68,6 +69,11 @@ pub async fn handle(
     state: Arc<AppState>,
 ) -> Response<BoxedBody> {
     let client_ip = extract_client_ip(&req, peer, state.config.trust_proxy);
+    let lang = parse_accept_language(
+        req.headers()
+            .get(header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
@@ -83,15 +89,15 @@ pub async fn handle(
                 "ai_enabled": state.config.ai.is_some(),
             }),
         ),
-        (Method::POST, "/v1/auth/register") => handle_register(req, &client_ip, state).await,
-        (Method::POST, "/v1/auth/login") => handle_login(req, &client_ip, state).await,
+        (Method::POST, "/v1/auth/register") => handle_register(req, &client_ip, state, lang).await,
+        (Method::POST, "/v1/auth/login") => handle_login(req, &client_ip, state, lang).await,
         (Method::POST, "/v1/auth/logout") => handle_logout(req, state).await,
-        (Method::GET, "/v1/me") => handle_me(req, state).await,
-        (Method::GET, "/v1/sync/vault") => handle_get_vault(req, state).await,
-        (Method::PUT, "/v1/sync/vault") => handle_put_vault(req, state).await,
-        (Method::GET, "/v1/ai/quota") => handle_ai_quota(req, state).await,
-        (Method::POST, "/v1/ai/chat") => handle_ai_chat(req, state).await,
-        _ => err_response(StatusCode::NOT_FOUND, "接口不存在"),
+        (Method::GET, "/v1/me") => handle_me(req, state, lang).await,
+        (Method::GET, "/v1/sync/vault") => handle_get_vault(req, state, lang).await,
+        (Method::PUT, "/v1/sync/vault") => handle_put_vault(req, state, lang).await,
+        (Method::GET, "/v1/ai/quota") => handle_ai_quota(req, state, lang).await,
+        (Method::POST, "/v1/ai/chat") => handle_ai_chat(req, state, lang).await,
+        _ => err_response(StatusCode::NOT_FOUND, lang.tr("接口不存在", "Endpoint not found")),
     }
 }
 
@@ -135,6 +141,7 @@ fn is_trusted_proxy_peer(ip: IpAddr) -> bool {
 async fn read_body_limited(
     req: Request<Incoming>,
     limit: usize,
+    lang: ServerLang,
 ) -> Result<Bytes, Response<BoxedBody>> {
     if let Some(len) = req
         .headers()
@@ -143,19 +150,26 @@ async fn read_body_limited(
         .and_then(|s| s.parse::<usize>().ok())
         && len > limit
     {
-        return Err(err_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体积超过服务端上限"));
+        return Err(err_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            lang.tr("请求体积超过服务端上限", "Request body exceeds server limit"),
+        ));
     }
     let mut body = req.into_body();
     let mut out = BytesMut::new();
     let read_fut = async {
         while let Some(frame) = body.frame().await {
-            let frame =
-                frame.map_err(|_| err_response(StatusCode::BAD_REQUEST, "读取请求体失败"))?;
+            let frame = frame.map_err(|_| {
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    lang.tr("读取请求体失败", "Failed to read request body"),
+                )
+            })?;
             if let Some(chunk) = frame.data_ref() {
                 if out.len().saturating_add(chunk.len()) > limit {
                     return Err(err_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        "请求体积超过服务端上限",
+                        lang.tr("请求体积超过服务端上限", "Request body exceeds server limit"),
                     ));
                 }
                 out.put_slice(chunk);
@@ -165,7 +179,10 @@ async fn read_body_limited(
     };
     match tokio::time::timeout(BODY_READ_TIMEOUT, read_fut).await {
         Ok(res) => res,
-        Err(_) => Err(err_response(StatusCode::REQUEST_TIMEOUT, "读取请求超时")),
+        Err(_) => Err(err_response(
+            StatusCode::REQUEST_TIMEOUT,
+            lang.tr("读取请求超时", "Request body timed out"),
+        )),
     }
 }
 
@@ -181,9 +198,13 @@ fn bearer_token(req: &Request<Incoming>) -> Option<String> {
 async fn require_user(
     req: &Request<Incoming>,
     state: &Arc<AppState>,
+    lang: ServerLang,
 ) -> Result<(UserRow, String), Response<BoxedBody>> {
     let Some(token) = bearer_token(req) else {
-        return Err(err_response(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"));
+        return Err(err_response(
+            StatusCode::UNAUTHORIZED,
+            lang.tr("登录已失效，请重新登录", "Session expired. Please sign in again."),
+        ));
     };
     let thash = hash_token(&token);
     let st = state.clone();
@@ -191,10 +212,13 @@ async fn require_user(
     let verified = tokio::task::spawn_blocking(move || st.db.verify_session(&thash_q)).await;
     match verified {
         Ok(Ok(Some(user))) => Ok((user, thash)),
-        Ok(Ok(None)) => Err(err_response(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录")),
+        Ok(Ok(None)) => Err(err_response(
+            StatusCode::UNAUTHORIZED,
+            lang.tr("登录已失效，请重新登录", "Session expired. Please sign in again."),
+        )),
         _ => Err(err_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "服务端校验会话失败",
+            lang.tr("服务端校验会话失败", "Failed to verify session"),
         )),
     }
 }
@@ -203,31 +227,49 @@ async fn handle_register(
     req: Request<Incoming>,
     client_ip: &str,
     state: Arc<AppState>,
+    lang: ServerLang,
 ) -> Response<BoxedBody> {
     if !state.config.allow_register {
-        return err_response(StatusCode::FORBIDDEN, "这台同步服务器已关闭新用户注册");
+        return err_response(
+            StatusCode::FORBIDDEN,
+            lang.tr(
+                "这台同步服务器已关闭新用户注册",
+                "Registration is closed on this server",
+            ),
+        );
     }
     if !state.auth_limiter.allow(&format!("reg:{client_ip}")) {
-        return err_response(StatusCode::TOO_MANY_REQUESTS, "操作太频繁，请稍后再试");
+        return err_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            lang.tr("操作太频繁，请稍后再试", "Too many requests. Please try again later."),
+        );
     }
-    let body = match read_body_limited(req, MAX_AUTH_BODY).await {
+    let body = match read_body_limited(req, MAX_AUTH_BODY, lang).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let parsed: RegisterReq = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return err_response(StatusCode::BAD_REQUEST, "请求格式不对"),
+        Err(_) => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                lang.tr("请求格式不对", "Invalid request format"),
+            );
+        }
     };
     if let Some(expected) = state.config.invite_code.as_deref().filter(|s| !s.is_empty())
         && !constant_time_eq(parsed.invite_code.trim(), expected)
     {
-        return err_response(StatusCode::FORBIDDEN, "邀请码不对");
+        return err_response(
+            StatusCode::FORBIDDEN,
+            lang.tr("邀请码不对", "Invalid invite code"),
+        );
     }
-    let email = match normalize_email(&parsed.email) {
+    let email = match normalize_email(&parsed.email, lang) {
         Ok(e) => e,
         Err(msg) => return err_response(StatusCode::BAD_REQUEST, msg),
     };
-    if let Err(msg) = validate_password(&parsed.password) {
+    if let Err(msg) = validate_password(&parsed.password, lang) {
         return err_response(StatusCode::BAD_REQUEST, msg);
     }
 
@@ -238,12 +280,22 @@ async fn handle_register(
     .await
     {
         Ok(Ok(p)) => p,
-        _ => return err_response(StatusCode::SERVICE_UNAVAILABLE, "服务器繁忙，请稍后再试"),
+        _ => {
+            return err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                lang.tr("服务器繁忙，请稍后再试", "Server is busy. Please try again later."),
+            );
+        }
     };
     let password = parsed.password;
     let hashed = match tokio::task::spawn_blocking(move || hash_password(&password)).await {
         Ok(Ok(h)) => h,
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "服务端密码处理失败"),
+        _ => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang.tr("服务端密码处理失败", "Failed to process password"),
+            );
+        }
     };
     drop(_permit);
 
@@ -257,9 +309,20 @@ async fn handle_register(
     {
         Ok(Ok(Some(u))) => u,
         Ok(Ok(None)) => {
-            return err_response(StatusCode::CONFLICT, "这个邮箱已经注册过了，请直接登录");
+            return err_response(
+                StatusCode::CONFLICT,
+                lang.tr(
+                    "这个邮箱已经注册过了，请直接登录",
+                    "This email is already registered. Please sign in.",
+                ),
+            );
         }
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "保存账号失败"),
+        _ => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang.tr("保存账号失败", "Failed to save account"),
+            );
+        }
     };
 
     let (token, thash) = generate_token();
@@ -269,7 +332,12 @@ async fn handle_register(
     let expires_at =
         match tokio::task::spawn_blocking(move || st_db.db.create_session(uid, &thash, ttl)).await {
             Ok(Ok(exp)) => exp,
-            _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "创建登录会话失败"),
+            _ => {
+                return err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    lang.tr("创建登录会话失败", "Failed to create login session"),
+                );
+            }
         };
     json_response(
         StatusCode::CREATED,
@@ -285,31 +353,59 @@ async fn handle_login(
     req: Request<Incoming>,
     client_ip: &str,
     state: Arc<AppState>,
+    lang: ServerLang,
 ) -> Response<BoxedBody> {
     if !state.auth_limiter.allow(&format!("ip:{client_ip}")) {
-        return err_response(StatusCode::TOO_MANY_REQUESTS, "尝试次数过多，请 1 分钟后再试");
+        return err_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            lang.tr(
+                "尝试次数过多，请 1 分钟后再试",
+                "Too many attempts. Please try again in 1 minute.",
+            ),
+        );
     }
-    let body = match read_body_limited(req, MAX_AUTH_BODY).await {
+    let body = match read_body_limited(req, MAX_AUTH_BODY, lang).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let parsed: LoginReq = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return err_response(StatusCode::BAD_REQUEST, "请求格式不对"),
+        Err(_) => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                lang.tr("请求格式不对", "Invalid request format"),
+            );
+        }
     };
-    let email = match normalize_email(&parsed.email) {
+    let email = match normalize_email(&parsed.email, lang) {
         Ok(e) => e,
-        Err(_) => return err_response(StatusCode::UNAUTHORIZED, "邮箱或密码不对"),
+        Err(_) => {
+            return err_response(
+                StatusCode::UNAUTHORIZED,
+                lang.tr("邮箱或密码不对", "Invalid email or password"),
+            );
+        }
     };
     if !state.auth_limiter.allow(&format!("email:{email}")) {
-        return err_response(StatusCode::TOO_MANY_REQUESTS, "该账号登录尝试过多，请稍后再试");
+        return err_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            lang.tr(
+                "该账号登录尝试过多，请稍后再试",
+                "Too many login attempts for this account. Please try again later.",
+            ),
+        );
     }
     let st_db = state.clone();
     let email_q = email.clone();
     let user = match tokio::task::spawn_blocking(move || st_db.db.find_user_by_email(&email_q)).await
     {
         Ok(Ok(u)) => u,
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "查询账号失败"),
+        _ => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang.tr("查询账号失败", "Failed to look up account"),
+            );
+        }
     };
 
     let _permit = match tokio::time::timeout(
@@ -319,7 +415,12 @@ async fn handle_login(
     .await
     {
         Ok(Ok(p)) => p,
-        _ => return err_response(StatusCode::SERVICE_UNAVAILABLE, "服务器繁忙，请稍后再试"),
+        _ => {
+            return err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                lang.tr("服务器繁忙，请稍后再试", "Server is busy. Please try again later."),
+            );
+        }
     };
     let stored_hash = user.as_ref().map(|u| u.password_hash.clone());
     let password = parsed.password;
@@ -329,7 +430,10 @@ async fn handle_login(
     drop(_permit);
 
     let Some(user) = user.filter(|_| ok) else {
-        return err_response(StatusCode::UNAUTHORIZED, "邮箱或密码不对");
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            lang.tr("邮箱或密码不对", "Invalid email or password"),
+        );
     };
 
     let (token, thash) = generate_token();
@@ -339,7 +443,12 @@ async fn handle_login(
     let expires_at =
         match tokio::task::spawn_blocking(move || st_db.db.create_session(uid, &thash, ttl)).await {
             Ok(Ok(exp)) => exp,
-            _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "创建登录会话失败"),
+            _ => {
+                return err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    lang.tr("创建登录会话失败", "Failed to create login session"),
+                );
+            }
         };
     json_response(
         StatusCode::OK,
@@ -359,8 +468,12 @@ async fn handle_logout(req: Request<Incoming>, state: Arc<AppState>) -> Response
     json_response(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
-async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
-    let (user, _) = match require_user(&req, &state).await {
+async fn handle_me(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    lang: ServerLang,
+) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state, lang).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -372,7 +485,12 @@ async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<Box
     .await
     {
         Ok(Ok(pair)) => pair,
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取账号状态失败"),
+        _ => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang.tr("读取账号状态失败", "Failed to load account status"),
+            );
+        }
     };
     let ai_summary = match &state.config.ai {
         Some(cfg) => serde_json::json!({
@@ -405,8 +523,12 @@ async fn handle_me(req: Request<Incoming>, state: Arc<AppState>) -> Response<Box
     )
 }
 
-async fn handle_ai_quota(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
-    let (user, _) = match require_user(&req, &state).await {
+async fn handle_ai_quota(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    lang: ServerLang,
+) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state, lang).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -418,7 +540,12 @@ async fn handle_ai_quota(req: Request<Incoming>, state: Arc<AppState>) -> Respon
     .await
     {
         Ok(Ok(pair)) => pair,
-        _ => return err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取 AI 额度失败"),
+        _ => {
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                lang.tr("读取 AI 额度失败", "Failed to load AI quota"),
+            );
+        }
     };
     let (enabled, default_model, models) = match &state.config.ai {
         Some(cfg) => (true, cfg.default_model().to_string(), cfg.models.clone()),
@@ -439,24 +566,37 @@ async fn handle_ai_quota(req: Request<Incoming>, state: Arc<AppState>) -> Respon
     )
 }
 
-async fn handle_ai_chat(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
-    let (user, _) = match require_user(&req, &state).await {
+async fn handle_ai_chat(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    lang: ServerLang,
+) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state, lang).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let body = match read_body_limited(req, MAX_AI_BODY).await {
+    let body = match read_body_limited(req, MAX_AI_BODY, lang).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let parsed: ClientChatReq = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return err_response(StatusCode::BAD_REQUEST, "AI 对话请求格式不对"),
+        Err(_) => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                lang.tr("AI 对话请求格式不对", "Invalid AI chat request format"),
+            );
+        }
     };
-    ai::handle_chat(user.id, parsed, state).await
+    ai::handle_chat(user.id, parsed, state, lang).await
 }
 
-async fn handle_get_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
-    let (user, _) = match require_user(&req, &state).await {
+async fn handle_get_vault(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    lang: ServerLang,
+) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state, lang).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -478,22 +618,34 @@ async fn handle_get_vault(req: Request<Incoming>, state: Arc<AppState>) -> Respo
                 "client_meta": v.client_meta,
             }),
         ),
-        _ => err_response(StatusCode::INTERNAL_SERVER_ERROR, "读取云端密文失败"),
+        _ => err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang.tr("读取云端密文失败", "Failed to load cloud vault"),
+        ),
     }
 }
 
-async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Response<BoxedBody> {
-    let (user, _) = match require_user(&req, &state).await {
+async fn handle_put_vault(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    lang: ServerLang,
+) -> Response<BoxedBody> {
+    let (user, _) = match require_user(&req, &state, lang).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let body = match read_body_limited(req, MAX_VAULT_BODY).await {
+    let body = match read_body_limited(req, MAX_VAULT_BODY, lang).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     let parsed: PutVaultReq = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return err_response(StatusCode::BAD_REQUEST, "密文请求格式不对"),
+        Err(_) => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                lang.tr("密文请求格式不对", "Invalid vault request format"),
+            );
+        }
     };
     if parsed.salt_b64.len() < 16
         || parsed.salt_b64.len() > 128
@@ -502,11 +654,22 @@ async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Respo
         || parsed.ciphertext_b64.len() < 20
         || !parsed.kdf_params.is_object()
     {
-        return err_response(StatusCode::BAD_REQUEST, "加密参数或密文字段不完整");
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            lang.tr(
+                "加密参数或密文字段不完整",
+                "Incomplete encryption parameters or ciphertext",
+            ),
+        );
     }
     let kdf_params_json = match serde_json::to_string(&parsed.kdf_params) {
         Ok(s) if s.len() <= 512 => s,
-        _ => return err_response(StatusCode::BAD_REQUEST, "KDF 参数异常"),
+        _ => {
+            return err_response(
+                StatusCode::BAD_REQUEST,
+                lang.tr("KDF 参数异常", "Invalid KDF parameters"),
+            );
+        }
     };
     let client_meta: String = parsed
         .client_meta
@@ -532,11 +695,17 @@ async fn handle_put_vault(req: Request<Incoming>, state: Arc<AppState>) -> Respo
         Ok(Ok(PutVaultResult::Conflict(current))) => json_response(
             StatusCode::CONFLICT,
             &serde_json::json!({
-                "error": "版本冲突：云端已被其他设备更新",
+                "error": lang.tr(
+                    "版本冲突：云端已被其他设备更新",
+                    "Version conflict: cloud vault was updated by another device",
+                ),
                 "current": current,
             }),
         ),
-        _ => err_response(StatusCode::INTERNAL_SERVER_ERROR, "保存云端密文失败"),
+        _ => err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            lang.tr("保存云端密文失败", "Failed to save cloud vault"),
+        ),
     }
 }
 

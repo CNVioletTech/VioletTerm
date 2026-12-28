@@ -17,6 +17,125 @@ use tokio::{
     sync::{Semaphore, oneshot},
 };
 
+/// 服务端响应语言：按 HTTP `Accept-Language` 请求头协商。
+/// 当请求头缺失或为空时默认返回 `ServerLang::Zh`，保持与旧版客户端的向后兼容。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerLang {
+    #[default]
+    Zh,
+    En,
+}
+
+impl ServerLang {
+    #[inline]
+    pub const fn tr(self, zh: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
+        }
+    }
+}
+
+/// 解析 HTTP `Accept-Language` 请求头（遵循 q 权重优先级；缺失、为空或畸形时默认返回 `ServerLang::Zh`）。
+/// 首选合法语言主标签为 `zh` 返回 `ServerLang::Zh`，其余合法非中文标签返回 `ServerLang::En`。
+/// 限制最大读取字节数与分片上限，且不按 token 做堆分配，防止恶意超长头消耗内存/CPU。
+pub fn parse_accept_language(header: Option<&str>) -> ServerLang {
+    const MAX_HEADER_BYTES: usize = 512;
+    const MAX_PARTS: usize = 16;
+    const MAX_PARAMS: usize = 4;
+
+    let Some(raw) = header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ServerLang::Zh;
+    };
+    let raw = if raw.len() > MAX_HEADER_BYTES {
+        let mut end = MAX_HEADER_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let mut best_q: f32 = -1.0;
+    let mut best_lang: Option<ServerLang> = None;
+
+    for part in raw.split(',').take(MAX_PARTS) {
+        let mut pieces = part.split(';');
+        let tag = pieces.next().unwrap_or("").trim();
+        if tag.is_empty() || tag == "*" {
+            continue;
+        }
+        let mut q: f32 = 1.0;
+        let mut valid_q = true;
+        for param in pieces.take(MAX_PARAMS) {
+            let p = param.trim();
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                match val.trim().parse::<f32>() {
+                    Ok(parsed) if parsed.is_finite() => q = parsed.clamp(0.0, 1.0),
+                    _ => valid_q = false,
+                }
+            }
+        }
+        if !valid_q || q <= 0.0 {
+            continue;
+        }
+        let primary = tag.split(['-', '_']).next().unwrap_or("");
+        if primary.is_empty()
+            || primary.len() > 8
+            || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let lang = if primary.eq_ignore_ascii_case("zh") {
+            ServerLang::Zh
+        } else {
+            ServerLang::En
+        };
+        if q > best_q {
+            best_q = q;
+            best_lang = Some(lang);
+        }
+    }
+
+    best_lang.unwrap_or(ServerLang::Zh)
+}
+
+fn parse_env_locale(raw: &str) -> Option<ServerLang> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.split(['.', '@', ':']).next().unwrap_or("").trim();
+    if base.is_empty() {
+        return None;
+    }
+    let lower = base.to_ascii_lowercase().replace('_', "-");
+    if lower == "c" || lower == "posix" {
+        return None;
+    }
+    let primary = lower.split('-').next().unwrap_or("");
+    if primary.is_empty() {
+        return None;
+    }
+    if primary == "zh" {
+        Some(ServerLang::Zh)
+    } else {
+        Some(ServerLang::En)
+    }
+}
+
+/// 根据 `SSH_TOOL_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG` 检测服务端 CLI 输出语言。
+pub fn detect_cli_lang() -> ServerLang {
+    for key in ["SSH_TOOL_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(lang) = parse_env_locale(&val)
+        {
+            return lang;
+        }
+    }
+    ServerLang::En
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
@@ -130,7 +249,14 @@ mod tests {
     use tokio::net::TcpStream;
     use zeroize::Zeroizing;
 
-    async fn raw_req(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> (u16, String) {
+    async fn raw_req_with_lang(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+        accept_lang: Option<&str>,
+    ) -> (u16, String) {
         let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
         let body_bytes = body.unwrap_or("").as_bytes();
         let mut req = format!(
@@ -143,6 +269,9 @@ mod tests {
         if let Some(t) = token {
             req.push_str(&format!("Authorization: Bearer {t}\r\n"));
         }
+        if let Some(lang) = accept_lang {
+            req.push_str(&format!("Accept-Language: {lang}\r\n"));
+        }
         req.push_str("\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         if !body_bytes.is_empty() {
@@ -154,6 +283,43 @@ mod tests {
         let (head, body) = txt.split_once("\r\n\r\n").unwrap();
         let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
         (status, body.to_string())
+    }
+
+    async fn raw_req(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> (u16, String) {
+        raw_req_with_lang(port, method, path, token, body, None).await
+    }
+
+    #[test]
+    fn accept_language_parsing_defaults_to_zh_and_respects_q_weights() {
+        assert_eq!(parse_accept_language(None), ServerLang::Zh);
+        assert_eq!(parse_accept_language(Some("")), ServerLang::Zh);
+        assert_eq!(parse_accept_language(Some("   ")), ServerLang::Zh);
+        assert_eq!(parse_accept_language(Some("*")), ServerLang::Zh);
+        assert_eq!(parse_accept_language(Some("!!!, 123, ;;;")), ServerLang::Zh);
+        let huge = "a,".repeat(1000) + "en-US";
+        assert_eq!(parse_accept_language(Some(&huge)), ServerLang::En);
+        let huge_junk = "!!!,".repeat(1000) + "en-US";
+        assert_eq!(parse_accept_language(Some(&huge_junk)), ServerLang::Zh);
+        assert_eq!(
+            parse_accept_language(Some("zh-CN,zh;q=0.9,en;q=0.5")),
+            ServerLang::Zh
+        );
+        assert_eq!(
+            parse_accept_language(Some("en-US,en;q=0.9")),
+            ServerLang::En
+        );
+        assert_eq!(
+            parse_accept_language(Some("en;q=0.5, zh-CN;q=0.9")),
+            ServerLang::Zh
+        );
+        assert_eq!(
+            parse_accept_language(Some("ja-JP,en;q=0.8")),
+            ServerLang::En
+        );
+        assert_eq!(
+            parse_accept_language(Some("en;q=0, zh;q=0.7")),
+            ServerLang::Zh
+        );
     }
 
     #[tokio::test]
@@ -185,8 +351,8 @@ mod tests {
         assert_eq!(h["invite_required"], true);
         assert_eq!(h["ai_enabled"], false);
 
-        // 2. Wrong invite rejected
-        let (st, _) = raw_req(
+        // 2. Wrong invite rejected (verifies default Zh and Accept-Language En)
+        let (st, b) = raw_req(
             port,
             "POST",
             "/v1/auth/register",
@@ -195,6 +361,22 @@ mod tests {
         )
         .await;
         assert_eq!(st, 403);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["error"], "邀请码不对");
+
+        let (st, b) = raw_req_with_lang(
+            port,
+            "POST",
+            "/v1/auth/register",
+            None,
+            Some(r#"{"email":"ops@example.com","password":"Password123!","invite_code":"wrong"}"#),
+            Some("en-US,en;q=0.9"),
+        )
+        .await;
+        assert_eq!(st, 403);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["error"],
+            "Invalid invite code"
+        );
 
         // 3. Valid register
         let (st, b) = raw_req(

@@ -1,13 +1,15 @@
 //! 把本地文件移到系统的废纸篓（Windows 叫回收站），删错了能找回来。
 
-use crate::files::Trouble;
+use crate::{files::Trouble, i18n};
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
 pub fn put(path: &Path) -> Result<(), Trouble> {
     use objc2::rc::autoreleasepool;
     use objc2_foundation::{NSFileManager, NSString, NSURL};
-    let text = path.to_str().ok_or_else(|| Trouble::Other("文件名不是 UTF-8".into()))?;
+    let text = path.to_str().ok_or_else(|| {
+        Trouble::Other(i18n::tr("文件名不是 UTF-8", "File name is not valid UTF-8").into())
+    })?;
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(text));
         NSFileManager::defaultManager()
@@ -24,7 +26,7 @@ pub fn put(path: &Path) -> Result<(), Trouble> {
         FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
     };
     if crate::files::is_out_of_reach(path) {
-        return Err(Trouble::Other(crate::copy::NAME_BAD.into()));
+        return Err(Trouble::Other(crate::copy::get().name_bad.into()));
     }
     // 系统要求以两个 0 结尾。
     let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
@@ -44,11 +46,16 @@ pub fn put(path: &Path) -> Result<(), Trouble> {
         // 0x78 是系统说的“没有权限”，5 是通用的同一个意思。
         0x78 | 5 => Err(Trouble::Denied(crate::files::Side::Local)),
         2 | 3 => Err(Trouble::Missing(crate::files::Side::Local)),
-        code => Err(Trouble::Other(format!("系统错误 {code:#x}"))),
+        code => Err(Trouble::Other(match i18n::live() {
+            i18n::Lang::ZhCn => format!("系统错误 {code:#x}"),
+            i18n::Lang::En => format!("System error {code:#x}"),
+        })),
     }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn put(_: &Path) -> Result<(), Trouble> {
-    Err(Trouble::Other("这个系统还不支持".into()))
+    Err(Trouble::Other(
+        i18n::tr("这个系统还不支持", "Trash is not supported on this platform").into(),
+    ))
 }

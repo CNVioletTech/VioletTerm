@@ -2,7 +2,10 @@
 //! 返回已经打通到目标服务器的 TcpStream，直接交给 russh 握手；
 //! 握手时严格不预读多余字节，确保不会吞掉后面的 SSH-2.0 横幅。
 
-use crate::store::{ProxyKind, normalize_addr};
+use crate::{
+    i18n::{self, Lang},
+    store::{ProxyKind, normalize_addr},
+};
 use std::{fmt, net::IpAddr};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -36,11 +39,23 @@ pub enum ProxyError {
 
 impl fmt::Display for ProxyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Connect(why) => write!(f, "连不上代理服务器：{why}"),
-            Self::Auth => write!(f, "代理认证失败，请检查代理用户名和密码"),
-            Self::Refused(why) => write!(f, "代理连不上目标服务器：{why}"),
-            Self::Protocol(why) => write!(f, "代理回应不对（检查代理类型是不是选错了）：{why}"),
+        match (self, i18n::live()) {
+            (Self::Connect(why), Lang::ZhCn) => write!(f, "连不上代理服务器：{why}"),
+            (Self::Connect(why), Lang::En) => write!(f, "Cannot connect to proxy server: {why}"),
+            (Self::Auth, Lang::ZhCn) => write!(f, "代理认证失败，请检查代理用户名和密码"),
+            (Self::Auth, Lang::En) => {
+                write!(f, "Proxy authentication failed. Check the proxy username and password.")
+            }
+            (Self::Refused(why), Lang::ZhCn) => write!(f, "代理连不上目标服务器：{why}"),
+            (Self::Refused(why), Lang::En) => {
+                write!(f, "Proxy could not reach target server: {why}")
+            }
+            (Self::Protocol(why), Lang::ZhCn) => {
+                write!(f, "代理回应不对（检查代理类型是不是选错了）：{why}")
+            }
+            (Self::Protocol(why), Lang::En) => {
+                write!(f, "Unexpected proxy response (check if the proxy type is correct): {why}")
+            }
         }
     }
 }
@@ -65,12 +80,16 @@ fn sanitize_line(raw: &str, max_chars: usize) -> String {
 fn validate_target(raw: &str) -> Result<String, ProxyError> {
     let target = normalize_addr(raw);
     if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(ProxyError::Refused("目标服务器地址不对".into()));
+        return Err(ProxyError::Refused(
+            i18n::tr("目标服务器地址不对", "Invalid target server address").into(),
+        ));
     }
     if target.parse::<IpAddr>().is_err()
         && target.chars().any(|c| matches!(c, ':' | '/' | '[' | ']' | '\\'))
     {
-        return Err(ProxyError::Refused("目标服务器地址格式不对".into()));
+        return Err(ProxyError::Refused(
+            i18n::tr("目标服务器地址格式不对", "Invalid target server address format").into(),
+        ));
     }
     Ok(target)
 }
@@ -86,7 +105,9 @@ pub async fn connect(
     if proxy_addr.is_empty()
         || proxy_addr.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(ProxyError::Connect("代理地址没填对".into()));
+        return Err(ProxyError::Connect(
+            i18n::tr("代理地址没填对", "Invalid proxy address").into(),
+        ));
     }
     let mut stream = TcpStream::connect((proxy_addr.as_str(), proxy.port))
         .await
@@ -120,7 +141,10 @@ async fn socks5_handshake(
     let mut reply = [0u8; 2];
     stream.read_exact(&mut reply).await.map_err(io_err)?;
     if reply[0] != 0x05 {
-        return Err(ProxyError::Protocol(format!("不是 SOCKS5 协议（版本号 {}）", reply[0])));
+        return Err(ProxyError::Protocol(match i18n::live() {
+            Lang::ZhCn => format!("不是 SOCKS5 协议（版本号 {}）", reply[0]),
+            Lang::En => format!("Not a SOCKS5 server (version {})", reply[0]),
+        }));
     }
     match reply[1] {
         0x00 => {}
@@ -149,7 +173,12 @@ async fn socks5_handshake(
             }
         }
         0xff => return Err(ProxyError::Auth),
-        other => return Err(ProxyError::Protocol(format!("不支持的 SOCKS5 认证方式 {other}"))),
+        other => {
+            return Err(ProxyError::Protocol(match i18n::live() {
+                Lang::ZhCn => format!("不支持的 SOCKS5 认证方式 {other}"),
+                Lang::En => format!("Unsupported SOCKS5 authentication method {other}"),
+            }));
+        }
     }
 
     // 2. 发送 CONNECT 请求（域名由代理端解析，不泄露本机 DNS）。
@@ -167,7 +196,9 @@ async fn socks5_handshake(
         Err(_) => {
             let bytes = target_addr.as_bytes();
             if bytes.len() > 255 {
-                return Err(ProxyError::Refused("目标域名过长".into()));
+                return Err(ProxyError::Refused(
+                    i18n::tr("目标域名过长", "Target domain name is too long").into(),
+                ));
             }
             req.push(0x03);
             req.push(bytes.len() as u8);
@@ -182,7 +213,10 @@ async fn socks5_handshake(
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await.map_err(io_err)?;
     if head[0] != 0x05 {
-        return Err(ProxyError::Protocol(format!("SOCKS5 回复版本不对（{}）", head[0])));
+        return Err(ProxyError::Protocol(match i18n::live() {
+            Lang::ZhCn => format!("SOCKS5 回复版本不对（{}）", head[0]),
+            Lang::En => format!("Invalid SOCKS5 reply version ({})", head[0]),
+        }));
     }
     if head[1] != 0x00 {
         return Err(ProxyError::Refused(socks5_reason(head[1]).into()));
@@ -202,22 +236,27 @@ async fn socks5_handshake(
             let mut skip = vec![0u8; len[0] as usize + 2];
             stream.read_exact(&mut skip).await.map_err(io_err)?;
         }
-        other => return Err(ProxyError::Protocol(format!("不认识的 SOCKS5 地址类型 {other}"))),
+        other => {
+            return Err(ProxyError::Protocol(match i18n::live() {
+                Lang::ZhCn => format!("不认识的 SOCKS5 地址类型 {other}"),
+                Lang::En => format!("Unknown SOCKS5 address type {other}"),
+            }));
+        }
     }
     Ok(())
 }
 
 fn socks5_reason(code: u8) -> &'static str {
     match code {
-        0x01 => "代理内部错误",
-        0x02 => "代理规则不允许连接该地址",
-        0x03 => "代理这边网络不可达",
-        0x04 => "代理找不到目标主机",
-        0x05 => "目标服务器拒绝连接",
-        0x06 => "连接超时",
-        0x07 => "代理不支持 TCP 转发",
-        0x08 => "代理不支持这种地址格式",
-        _ => "代理拒绝了这次连接",
+        0x01 => i18n::tr("代理内部错误", "General SOCKS server failure"),
+        0x02 => i18n::tr("代理规则不允许连接该地址", "Connection not allowed by proxy ruleset"),
+        0x03 => i18n::tr("代理这边网络不可达", "Network unreachable from proxy"),
+        0x04 => i18n::tr("代理找不到目标主机", "Target host unreachable from proxy"),
+        0x05 => i18n::tr("目标服务器拒绝连接", "Connection refused by target server"),
+        0x06 => i18n::tr("连接超时", "Connection timed out"),
+        0x07 => i18n::tr("代理不支持 TCP 转发", "TCP forwarding not supported by proxy"),
+        0x08 => i18n::tr("代理不支持这种地址格式", "Address type not supported by proxy"),
+        _ => i18n::tr("代理拒绝了这次连接", "Connection refused by proxy"),
     }
 }
 
@@ -256,7 +295,9 @@ async fn http_connect_handshake(
             break;
         }
         if header.len() >= MAX_HTTP_HEADER {
-            return Err(ProxyError::Protocol("HTTP 代理响应头太长".into()));
+            return Err(ProxyError::Protocol(
+                i18n::tr("HTTP 代理响应头太长", "HTTP proxy response headers too large").into(),
+            ));
         }
     }
 
@@ -267,7 +308,10 @@ async fn http_connect_handshake(
     let proto = parts.next().unwrap_or("");
     let code_str = parts.next().unwrap_or("");
     if !proto.starts_with("HTTP/1.") {
-        return Err(ProxyError::Protocol(format!("不是 HTTP 代理回复：{safe_line}")));
+        return Err(ProxyError::Protocol(match i18n::live() {
+            Lang::ZhCn => format!("不是 HTTP 代理回复：{safe_line}"),
+            Lang::En => format!("Not an HTTP proxy response: {safe_line}"),
+        }));
     }
     let code = (code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()))
         .then(|| code_str.parse::<u16>().ok())
@@ -284,7 +328,10 @@ async fn http_connect_handshake(
             };
             Err(ProxyError::Refused(detail))
         }
-        None => Err(ProxyError::Protocol(format!("读不懂代理状态行：{safe_line}"))),
+        None => Err(ProxyError::Protocol(match i18n::live() {
+            Lang::ZhCn => format!("读不懂代理状态行：{safe_line}"),
+            Lang::En => format!("Invalid proxy status line: {safe_line}"),
+        })),
     }
 }
 
