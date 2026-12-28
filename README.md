@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.0.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.1.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -56,8 +56,9 @@
 - **端到端零知识加密**：配置同步前先在本机用用户自定义的「同步主口令」经 **Argon2id + AES-256-GCM** 加密，服务端只保存密文，看不到明文也无法找回主口令。
 - **跨设备冲突处理**：支持三向智能合并、以本机为准或以云端为准；覆盖本机数据前自动在本地 `sync-backups/` 生成备份。默认仅同步主机/分组/快捷命令/代理/转发与偏好设置，密码库同步默认关闭、可按需开启。
 
-### 外观与体验
+### 外观、多语言与体验
 - 内置 **云雾白、暖砂杏、深海蓝、薄荷夜** 四套主题，支持跟随系统深浅色自动切换与顶栏快捷切换。
+- 原生支持 **简体中文** 与 **English** 双语界面，默认跟随系统语言，可在「偏好设置」顶部免重启实时预览与切换；离线 AI 指南、自建服务端提示与 Windows 安装向导均同步双语。
 
 ---
 
@@ -105,7 +106,7 @@ cargo build --release
 ./scripts/package-mac.sh
 ```
 
-生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.0.0-<arch>.dmg`。
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/SSH-Tool-1.1.0-<arch>.dmg`。
 
 ### Windows 编译与打包
 
@@ -171,6 +172,7 @@ ssh-tool/
 │   ├── sync_crypto.rs  # Argon2id + AES-256-GCM 端到端加密与三向智能合并
 │   ├── sync.rs         # 云同步与云端 AI 额度 HTTP 客户端
 │   ├── secret.rs       # 跨平台系统钥匙串封装（FIFO 串行队列）
+│   ├── i18n.rs         # 系统语言检测与简体中文 / English 实时热切换
 │   └── store.rs        # 主机、分组、快捷命令、设置持久化与清洗
 ├── server/             # 独立自建同步与云端 AI 中转服务端（Rust + SQLite）
 ├── assets/             # 应用图标（.icns / .ico）、SVG 图标与 Windows 资源文件

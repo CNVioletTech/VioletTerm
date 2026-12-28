@@ -6,7 +6,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 [![CI](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/ssh-tool/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.0.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.1.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
 
@@ -62,8 +62,9 @@ A cross-platform, open-source desktop terminal and server manager built natively
 - **Zero-Knowledge Encryption**: Sync payloads are encrypted locally with your Sync Master Passphrase via **Argon2id + AES-256-GCM** before upload; the server stores only ciphertext and can never recover your passphrase.
 - **Conflict Resolution & Backups**: Three-way smart merge, keep local, or use remote—with automatic `0600` local snapshots in `sync-backups/` before overwriting. Credential vault sync is opt-in and off by default.
 
-### Themes & Native Polish
+### Themes, Localization & Native Polish
 - Four built-in themes (**Cloud White**, **Warm Sand**, **Deep Sea**, **Mint Night**) with system light/dark auto-switching and top-bar quick toggle.
+- Built-in **English** and **Simplified Chinese** localization (follows your OS language by default) with live preview and instant switching in **Preferences**—no restart required. Includes bilingual offline AI playbooks, `Accept-Language` server responses, and a bilingual Windows installer.
 
 ---
 
@@ -175,6 +176,7 @@ ssh-tool/
 │   ├── sync_crypto.rs  # Argon2id + AES-256-GCM E2EE & three-way smart merge
 │   ├── sync.rs         # Cloud sync & Cloud AI HTTP client
 │   ├── secret.rs       # Cross-platform OS keychain wrapper (serialized FIFO queue)
+│   ├── i18n.rs         # OS locale detection & live English / Simplified Chinese switching
 │   └── store.rs        # Host, group, snippet & settings persistence
 ├── server/             # Standalone self-hosted E2EE sync & AI relay server (Rust + SQLite)
 ├── assets/             # App icons (.icns / .ico), SVG icons & Windows resources
