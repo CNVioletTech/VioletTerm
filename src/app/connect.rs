@@ -929,6 +929,7 @@ impl AppView {
             files: None,
             monitor: None,
             ai: AiPane::new(include_ctx),
+            cwd_probe: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1053,6 +1054,7 @@ impl AppView {
             (cx.new(|cx| Files::new(name, left, window, cx)), initial)
         });
         let tab = if is_sftp { Tab::Files } else { tab };
+        self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
         let _wishes = Some({
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
@@ -1154,6 +1156,7 @@ impl AppView {
             files: Some(files),
             monitor,
             ai: AiPane::new(include_ctx),
+            cwd_probe: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1235,6 +1238,7 @@ impl AppView {
             files: None,
             monitor: None,
             ai: AiPane::new(include_ctx),
+            cwd_probe: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1345,6 +1349,7 @@ impl AppView {
             (cx.new(|cx| Files::new(name, left, window, cx)), initial)
         });
         let tab = if is_sftp { Tab::Files } else { tab };
+        self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
         let _wishes = Some({
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
@@ -1396,6 +1401,7 @@ impl AppView {
             files: Some(files),
             monitor,
             ai: AiPane::new(include_ctx),
+            cwd_probe: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1484,6 +1490,60 @@ impl AppView {
         (sel, input, menu)
     }
 
+    fn sync_files_prefs(&self, files: &Entity<Files>, host: &Host, cx: &mut App) {
+        let local = self.settings.local_bookmarks.clone();
+        let remote = self
+            .hosts
+            .get(host.id)
+            .unwrap_or(host)
+            .ssh_opts()
+            .bookmarks;
+        let show_hidden = self.settings.sftp_show_hidden;
+        let follow = self.settings.sftp_follow_terminal;
+        let has_terminal = host.protocol == Protocol::Ssh;
+        let host_id = self.hosts.get(host.id).map(|_| host.id);
+        files.update(cx, |f, cx| {
+            f.host_id = host_id;
+            f.has_terminal = has_terminal;
+            f.set_show_hidden(show_hidden, cx);
+            f.set_follow_terminal(follow, cx);
+            f.set_bookmarks(local, remote, cx);
+        });
+    }
+
+    pub(super) fn on_terminal_osc_cwd(
+        &mut self,
+        id: usize,
+        cwd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.sftp_follow_terminal {
+            return;
+        }
+        let Some((files, alt_screen)) = self.session(id).map(|s| {
+            let alt = s
+                .view
+                .read(cx)
+                .shared_handle()
+                .term
+                .lock()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+            (s.files.clone(), alt)
+        }) else {
+            return;
+        };
+        let Some(files) = files else {
+            return;
+        };
+        if alt_screen {
+            return;
+        }
+        let to = crate::files::Place::Remote(cwd.as_str().into());
+        files.update(cx, |f, cx| f.follow_remote_dir(to, window, cx));
+    }
+
     async fn pump_session_events(
         id: usize,
         screen: gpui::WeakEntity<TerminalView>,
@@ -1500,6 +1560,11 @@ impl AppView {
                 {
                     let _ = cx.update(|_, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
+                    });
+                }
+                if let Some(cwd) = redraw.take_osc_cwd() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.on_terminal_osc_cwd(id, cwd, window, cx);
                     });
                 }
                 if screen.update(cx, |_, cx| cx.notify()).is_err() {
@@ -1577,6 +1642,7 @@ impl AppView {
                     session.status = Status::Connected;
                     session.ever_connected = true;
                     session.reconnect = None;
+                    session.cwd_probe = None;
                     session.link = Some(link.clone());
                     if was_reconnected && session.tab == Tab::Terminal {
                         session
@@ -1627,6 +1693,7 @@ impl AppView {
                     session.status = Status::Closed;
                     session.pending_auth = None;
                     session.reconnect = None;
+                    session.cwd_probe = None;
                     session.let_go(cx);
                 }
             }
@@ -1637,6 +1704,7 @@ impl AppView {
                     let h = session.host().cloned();
                     session.pending_key = None;
                     session.pending_auth = None;
+                    session.cwd_probe = None;
                     session.keep_all.clear();
                     session.status = Status::Failed(why);
                     session.let_go(cx);

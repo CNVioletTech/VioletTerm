@@ -487,6 +487,10 @@ pub struct SyncedSettings {
     pub osc52_clipboard: bool,
     #[serde(default = "default_true")]
     pub click_open_url: bool,
+    #[serde(default = "default_true")]
+    pub sftp_show_hidden: bool,
+    #[serde(default)]
+    pub sftp_follow_terminal: bool,
     pub ai: AiConfig,
 }
 
@@ -511,6 +515,8 @@ impl SyncedSettings {
             copy_on_select: s.copy_on_select,
             osc52_clipboard: s.osc52_clipboard,
             click_open_url: s.click_open_url,
+            sftp_show_hidden: s.sftp_show_hidden,
+            sftp_follow_terminal: s.sftp_follow_terminal,
             ai: s.ai.clone(),
         }
     }
@@ -532,6 +538,8 @@ impl SyncedSettings {
         dst.copy_on_select = self.copy_on_select;
         dst.osc52_clipboard = self.osc52_clipboard;
         dst.click_open_url = self.click_open_url;
+        dst.sftp_show_hidden = self.sftp_show_hidden;
+        dst.sftp_follow_terminal = self.sftp_follow_terminal;
         dst.ai = self.ai.clone();
         dst.ai.sanitize();
     }

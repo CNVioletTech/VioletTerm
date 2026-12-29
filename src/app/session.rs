@@ -191,6 +191,18 @@ impl AppView {
                 this.child(small(format!("{} × {}", size.cols, size.rows)))
                     .child(small("UTF-8".into()))
                     .child(small("xterm-256color".into()))
+            })
+            .when(session.tab == Tab::Files && !sftp && self.settings.sftp_follow_terminal, |this| {
+                let remote_path = session
+                    .files
+                    .as_ref()
+                    .map(|f| f.read(cx).pane(crate::files::Side::Remote).at.shown())
+                    .unwrap_or_default();
+                let lbl = match i18n::live() {
+                    Lang::ZhCn => format!("跟随终端：{remote_path}"),
+                    Lang::En => format!("Following: {remote_path}"),
+                };
+                this.child(small(lbl).max_w(px(320.)).truncate())
             });
         let synced_here = in_terminal && self.is_tab_live_synced(id, cx);
         let body = div().relative().flex_1().min_h_0();

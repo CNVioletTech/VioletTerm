@@ -418,7 +418,31 @@ pub const DEFAULT_KEEPALIVE_SECS: u16 = 30;
 pub const MAX_KEEPALIVE_SECS: u16 = 3600;
 pub const MAX_JUMP_HOPS: usize = 8;
 
-/// 仅 `Protocol::Ssh` / `Protocol::Sftp` 使用的进阶连接选项（跳板机、Agent 转发、2FA TOTP 标记、心跳与自动重连）。
+pub const MAX_BOOKMARKS: usize = 32;
+
+/// 清洗并去重 SFTP 路径书签（最多保留 32 条，拦截空串、超长与控制字符）。
+pub(crate) fn sanitize_bookmarks(list: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut clean = Vec::new();
+    for raw in list.drain(..) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 1024
+            || trimmed.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            clean.push(trimmed.to_string());
+            if clean.len() >= MAX_BOOKMARKS {
+                break;
+            }
+        }
+    }
+    *list = clean;
+}
+
+/// 仅 `Protocol::Ssh` / `Protocol::Sftp` 使用的进阶连接选项（跳板机、Agent 转发、2FA TOTP 标记、心跳、自动重连与常用路径书签）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SshOptions {
@@ -433,6 +457,9 @@ pub struct SshOptions {
     pub keepalive_secs: Option<u16>,
     #[serde(default)]
     pub auto_reconnect: bool,
+    /// 该主机的远端 SFTP 路径书签。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<String>,
 }
 
 impl SshOptions {
@@ -442,6 +469,7 @@ impl SshOptions {
             && !self.has_totp
             && self.keepalive_secs.is_none()
             && !self.auto_reconnect
+            && self.bookmarks.is_empty()
     }
 
     pub fn normalized(mut self) -> Option<Self> {
@@ -452,6 +480,7 @@ impl SshOptions {
         if self.jump_id == Some(0) {
             self.jump_id = None;
         }
+        sanitize_bookmarks(&mut self.bookmarks);
         (!self.is_default()).then_some(self)
     }
 
@@ -1663,6 +1692,15 @@ pub struct Settings {
     /// 按住 Cmd / Ctrl 点击终端里的 http(s) 链接直接用默认浏览器打开。
     #[serde(default = "default_true")]
     pub click_open_url: bool,
+    /// SFTP 文件列表是否显示隐藏文件（默认开启，兼容既有 `.env` 等运维文件直达）。
+    #[serde(default = "default_true")]
+    pub sftp_show_hidden: bool,
+    /// SFTP 远端栏是否自动跟随终端当前目录（默认关闭，按需开启）。
+    #[serde(default)]
+    pub sftp_follow_terminal: bool,
+    /// 本机常用本地目录书签（仅存本机，不进云同步）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_bookmarks: Vec<String>,
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
@@ -1710,6 +1748,9 @@ impl Default for Settings {
             copy_on_select: true,
             osc52_clipboard: true,
             click_open_url: true,
+            sftp_show_hidden: true,
+            sftp_follow_terminal: false,
+            local_bookmarks: Vec::new(),
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
         }
@@ -1736,6 +1777,7 @@ impl Settings {
         if !self.dark_theme.is_dark() {
             self.dark_theme = ThemeId::Deepsea;
         }
+        sanitize_bookmarks(&mut self.local_bookmarks);
         self.sync.sanitize();
         self.ai.sanitize();
         if self.ai.mode == AiMode::Cloud && !self.sync.is_logged_in() {
@@ -2476,6 +2518,9 @@ mod tests {
                 include_context: false,
             },
             sync: SyncConfig::default(),
+            sftp_show_hidden: true,
+            sftp_follow_terminal: false,
+            local_bookmarks: Vec::new(),
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);
@@ -2563,5 +2608,27 @@ mod tests {
         assert!(after.contains("# comment line"));
         assert!(after.contains("broken_entry"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmarks_sanitize_dedup_and_cap() {
+        let mut raw = vec![
+            "  /etc/nginx  ".into(),
+            "/etc/nginx".into(),
+            "".into(),
+            "/bad\npath".into(),
+            format!("/{}", "a".repeat(1030)),
+        ];
+        for i in 0..40 {
+            raw.push(format!("/opt/dir-{i}"));
+        }
+        sanitize_bookmarks(&mut raw);
+        assert_eq!(raw.len(), MAX_BOOKMARKS);
+        assert_eq!(raw[0], "/etc/nginx");
+        assert_eq!(raw[1], "/opt/dir-0");
+        assert!(!raw.iter().any(|s| s.contains('\n')));
+        let s = Settings::default();
+        assert!(s.sftp_show_hidden);
+        assert!(!s.sftp_follow_terminal);
     }
 }

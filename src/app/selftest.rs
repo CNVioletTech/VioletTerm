@@ -22,6 +22,7 @@ mod polish;
 mod v12_batch1;
 mod v12_batch2;
 mod v12_batch3;
+mod v14_batch1;
 mod v2_batch1;
 mod v2_batch2;
 mod v2_batch3;
@@ -62,6 +63,19 @@ async fn pause(cx: &Cx, ms: u64) {
     cx.background_executor().timer(Duration::from_millis(ms)).await;
 }
 
+/// 在 macOS 上如果测试窗口被别的窗口（如 Kettu）抢走焦点，立即重新拉回最前，避免系统停止刷新。
+fn keep_front(cx: &mut Cx) {
+    #[cfg(target_os = "macos")]
+    let _ = cx.update(|window, cx| {
+        if !window.is_window_active() {
+            cx.activate(true);
+            window.activate_window();
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = cx;
+}
+
 /// 每 30 毫秒看一次，直到条件成立或超时。
 async fn wait<T>(
     cx: &mut Cx,
@@ -75,6 +89,7 @@ async fn wait<T>(
             return Ok(value);
         }
         anyhow::ensure!(start.elapsed().as_secs() < seconds, "等不到：{what}");
+        keep_front(cx);
         pause(cx, 30).await;
     }
 }
@@ -105,6 +120,7 @@ fn count(shared: &Shared, text: &str) -> usize {
 }
 
 fn press(cx: &mut Cx, keys: &'static str) -> anyhow::Result<()> {
+    keep_front(cx);
     for key in keys.split(' ') {
         cx.update(|window, cx| window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx))?;
     }
@@ -118,6 +134,7 @@ fn type_line(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
 }
 
 fn type_text(cx: &mut Cx, text: &str) -> anyhow::Result<()> {
+    keep_front(cx);
     for c in text.chars() {
         let key = Keystroke {
             modifiers: Default::default(),
@@ -730,6 +747,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v12_batch1::check(&app, cx, id, &host).await?;
         v12_batch2::check(&app, cx, id, &host).await?;
         v12_batch3::check(&app, cx, id, &host).await?;
+        v14_batch1::check(&app, cx, id, &host, password).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -785,6 +803,10 @@ async fn show(
         "v12-batch3" => return v12_batch3::check(app, cx, id, host).await,
         _ if hold.starts_with("v12-batch3-") => {
             return v12_batch3::pose(app, cx, hold, id, host).await;
+        }
+        "v14-batch1" => return v14_batch1::check(app, cx, id, host, password).await,
+        _ if hold.starts_with("v14-batch1-") => {
+            return v14_batch1::pose(app, cx, hold, id, host).await;
         }
         _ if hold.starts_with("multi-exec-") => {
             return multi_exec::pose(app, cx, hold, id, host, password).await;

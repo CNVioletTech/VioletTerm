@@ -10,7 +10,7 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use russh_sftp::{
     client::{Config, RawSftpSession, error::Error as SftpError},
     extensions,
-    protocol::{FileAttributes, FileType, SftpHandle, SftpString, StatusCode},
+    protocol::{FileAttributes, FileType, OpenFlags, SftpHandle, SftpString, StatusCode},
 };
 use std::{
     borrow::Cow,
@@ -242,6 +242,12 @@ pub struct Entry {
     /// 链接看的是它指向的东西。
     pub kind: Kind,
     pub link: bool,
+    /// 软链接指向的原始目标路径（非软链接或读取失败时为 `None`）。
+    pub link_target: Option<String>,
+    /// 软链接目标不存在或不可达（断链）。
+    pub broken_link: bool,
+    /// Windows 本地文件隐藏属性（Unix 下恒为 `false`，靠 `.` 前缀判断）。
+    pub win_hidden: bool,
     pub size: u64,
     /// 从 1970 年起的秒数。
     pub modified: Option<i64>,
@@ -258,10 +264,39 @@ pub enum Leftover {
     Old { aside: SftpString, part: SftpString, to: SftpString },
 }
 
+/// 清洗显示用软链目标中的控制字符与 BiDi 控制符，防止终端/列表欺骗。
+fn sanitize_display_target(raw: String) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 impl Entry {
+    pub fn is_hidden(&self) -> bool {
+        self.name.starts_with('.') || self.win_hidden
+    }
+
     fn local(path: PathBuf, own: fs::Metadata) -> Self {
         let link = own.is_symlink();
-        let seen = if link { fs::metadata(&path).unwrap_or(own) } else { own };
+        let win_hidden = is_win_hidden(&own);
+        let (seen, link_target, broken_link) = if link {
+            let target = fs::read_link(&path)
+                .ok()
+                .map(|p| sanitize_display_target(p.to_string_lossy().into_owned()));
+            match fs::metadata(&path) {
+                Ok(m) => (m, target, false),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (own, target, true),
+                Err(_) => (own, target, false),
+            }
+        } else {
+            (own, None, false)
+        };
         let kind = match () {
             _ if seen.is_dir() => Kind::Folder,
             _ if seen.is_file() => Kind::File,
@@ -273,6 +308,9 @@ impl Entry {
             name,
             kind,
             link,
+            link_target,
+            broken_link,
+            win_hidden,
             size: if kind == Kind::File { seen.len() } else { 0 },
             modified: seen.modified().ok().map(seconds),
             mode: mode_of(&seen),
@@ -280,7 +318,13 @@ impl Entry {
         }
     }
 
-    fn remote(path: SftpString, seen: &FileAttributes, link: bool) -> Self {
+    fn remote(
+        path: SftpString,
+        seen: &FileAttributes,
+        link: bool,
+        link_target: Option<String>,
+        broken_link: bool,
+    ) -> Self {
         let kind = match seen.file_type() {
             FileType::Dir => Kind::Folder,
             FileType::File => Kind::File,
@@ -293,6 +337,9 @@ impl Entry {
             name: String::from_utf8_lossy(&path[cut..]).into_owned(),
             kind,
             link,
+            link_target,
+            broken_link,
+            win_hidden: false,
             size: if kind == Kind::File { seen.size.unwrap_or(0) } else { 0 },
             modified: seen.mtime.map(i64::from),
             mode: seen.permissions,
@@ -423,6 +470,61 @@ fn list_local(at: &Path) -> Result<Vec<Entry>, Trouble> {
     Ok(all)
 }
 
+/// 把权限位格式化为 9 字符 POSIX 字符串（断链显示 `lrwxrwxrwx`，无权限信息如 Windows 本地显示 `—`）。
+pub fn format_mode(mode: Option<u32>, broken_link: bool) -> String {
+    if broken_link {
+        return "lrwxrwxrwx".into();
+    }
+    let Some(m) = mode else {
+        return "—".into();
+    };
+    let mut out = String::with_capacity(9);
+    let bit = |mask: u32, ch: char| if (m & mask) != 0 { ch } else { '-' };
+    out.push(bit(0o400, 'r'));
+    out.push(bit(0o200, 'w'));
+    out.push(match (m & 0o100 != 0, m & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    out.push(bit(0o040, 'r'));
+    out.push(bit(0o020, 'w'));
+    out.push(match (m & 0o010 != 0, m & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    out.push(bit(0o004, 'r'));
+    out.push(bit(0o002, 'w'));
+    out.push(match (m & 0o001 != 0, m & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    out
+}
+
+/// 把权限位格式化为 4 位八进制（如 `0755` / `4755`）。
+pub fn format_octal_mode(mode: u32) -> String {
+    if (mode & 0o7000) != 0 {
+        format!("{:04o}", mode & 0o7777)
+    } else {
+        format!("0{:03o}", mode & 0o0777)
+    }
+}
+
+/// 解析 3 或 4 位八进制权限字符串（如 `"755"`、`"0644"`、`"4755"`），拒绝非法字符与越界值。
+pub fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if !(3..=4).contains(&trimmed.len()) || !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 8).ok().map(|v| v & 0o7777)
+}
+
 /// Windows 自己藏起来的系统文件，资源管理器默认也不显示。
 fn is_system(_own: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -430,6 +532,17 @@ fn is_system(_own: &fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt as _;
         const HIDDEN_AND_SYSTEM: u32 = 0x2 | 0x4;
         return _own.file_attributes() & HIDDEN_AND_SYSTEM == HIDDEN_AND_SYSTEM;
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn is_win_hidden(_own: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        return _own.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
     }
     #[cfg(not(windows))]
     false
@@ -443,6 +556,9 @@ fn drives() -> Vec<Entry> {
             place: Place::Local(path),
             kind: Kind::Folder,
             link: false,
+            link_target: None,
+            broken_link: false,
+            win_hidden: false,
             size: 0,
             modified: None,
             mode: None,
@@ -568,19 +684,35 @@ impl Sftp {
         found.retain(|file| {
             !matches!(file.filename.as_bytes(), b"" | b"." | b"..") && !file.filename.contains(&b'/')
         });
-        // 链接再问一次它指向什么，才知道是文件还是文件夹。
+        // 链接并发问 stat 与 readlink：既知道目标类型和是否断链，也拿到目标路径展示。
         let all = stream::iter(found).map(|file| async move {
             let path = at.join(&file.filename);
             let link = file.attrs.is_symlink();
-            let aim = if link { self.raw.stat(&path).await.ok() } else { None };
-            Entry::remote(path, aim.as_ref().map_or(&file.attrs, |aim| &aim.attrs), link)
+            if link {
+                let (aim, target) = tokio::join!(self.raw.stat(&path), self.raw.readlink(&path));
+                let link_target = target
+                    .ok()
+                    .and_then(|mut n| n.files.pop())
+                    .map(|f| sanitize_display_target(f.filename.to_string_lossy().into_owned()));
+                let (attrs, broken_link) = match aim {
+                    Ok(found) => (found.attrs, false),
+                    Err(err) => match Trouble::from(err) {
+                        Trouble::Missing(_) => (file.attrs, true),
+                        Trouble::Lost => return Err(Trouble::Lost),
+                        _ => (file.attrs, false),
+                    },
+                };
+                Ok(Entry::remote(path, &attrs, true, link_target, broken_link))
+            } else {
+                Ok(Entry::remote(path, &file.attrs, false, None, false))
+            }
         });
-        Ok(all.buffered(ABREAST).collect().await)
+        all.buffered(ABREAST).try_collect().await
     }
 
     async fn info(&self, at: &SftpString) -> Result<Option<Entry>, Trouble> {
         match self.raw.stat(at).await {
-            Ok(found) => Ok(Some(Entry::remote(at.clone(), &found.attrs, false))),
+            Ok(found) => Ok(Some(Entry::remote(at.clone(), &found.attrs, false, None, false))),
             Err(err) => match err.into() {
                 Trouble::Missing(_) => Ok(None),
                 why => Err(why),
@@ -662,6 +794,160 @@ impl Sftp {
                 settled && gone(self.raw.remove(part).await)
             }
         }
+    }
+
+    /// 批量修改权限（绝不跟随软链接，递归时限制深度与条目总数防死循环）。
+    async fn chmod_one(&self, at: &SftpString, perm: u32) -> Result<(), Trouble> {
+        let now = match self.raw.lstat(at).await.map_err(Trouble::from) {
+            Ok(now) => now,
+            Err(Trouble::Missing(_)) => return Ok(()),
+            Err(why) => return Err(why),
+        };
+        if now.attrs.is_symlink() {
+            return Ok(());
+        }
+        let attrs = FileAttributes {
+            permissions: Some(perm),
+            ..Default::default()
+        };
+        self.raw
+            .setstat(at, attrs)
+            .await
+            .map(|_| ())
+            .map_err(Trouble::from)
+    }
+
+    async fn list_child_paths_no_links(
+        self: &Arc<Self>,
+        at: &SftpString,
+    ) -> Result<Vec<(SftpString, bool)>, Trouble> {
+        let folder = Opened(self.clone(), Some(self.raw.opendir(at).await?.handle));
+        let mut children = Vec::new();
+        while let Some(handle) = &folder.1 {
+            match self.raw.readdir(handle).await {
+                Ok(some) => {
+                    for file in some.files {
+                        if matches!(file.filename.as_bytes(), b"" | b"." | b"..")
+                            || file.filename.contains(&b'/')
+                            || file.attrs.is_symlink()
+                        {
+                            continue;
+                        }
+                        children.push((at.join(&file.filename), file.attrs.is_dir()));
+                        if children.len() > MOST_ENTRIES {
+                            return Err(Trouble::Huge);
+                        }
+                    }
+                }
+                Err(SftpError::Status(end)) if end.status_code == StatusCode::Eof => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(children)
+    }
+
+    async fn chmod(
+        self: &Arc<Self>,
+        what: Vec<Entry>,
+        perm: u32,
+        recursive: bool,
+    ) -> Result<(), Trouble> {
+        if !recursive {
+            let sftp = self.clone();
+            return stream::iter(what)
+                .map(|entry| {
+                    let sftp = sftp.clone();
+                    async move {
+                        let at = entry.place.on_server().clone();
+                        sftp.chmod_one(&at, perm).await
+                    }
+                })
+                .buffer_unordered(ABREAST)
+                .try_collect()
+                .await;
+        }
+        let mut files = Vec::new();
+        let mut levels: Vec<Vec<SftpString>> = Vec::new();
+        let mut level: Vec<SftpString> =
+            what.into_iter().map(|entry| entry.place.on_server().clone()).collect();
+        let mut visited = 0usize;
+        while !level.is_empty() {
+            if levels.len() > DEEPEST {
+                return Err(Trouble::Huge);
+            }
+            let current = std::mem::take(&mut level);
+            let sftp = self.clone();
+            let step = stream::iter(current).map(|at| {
+                let sftp = sftp.clone();
+                async move {
+                    let now = match sftp.raw.lstat(&at).await.map_err(Trouble::from) {
+                        Ok(now) => now,
+                        Err(Trouble::Missing(_)) => return Ok(None),
+                        Err(why) => return Err(why),
+                    };
+                    if now.attrs.is_symlink() {
+                        return Ok(None);
+                    }
+                    if now.attrs.is_dir() {
+                        let children = sftp.list_child_paths_no_links(&at).await?;
+                        Ok(Some((at, Some(children))))
+                    } else {
+                        Ok(Some((at, None)))
+                    }
+                }
+            });
+            let results: Vec<Option<(SftpString, Option<Vec<(SftpString, bool)>>)>> =
+                step.buffer_unordered(ABREAST).try_collect().await?;
+            let mut cur_dirs = Vec::new();
+            for item in results.into_iter().flatten() {
+                visited += 1;
+                if visited > 4 * MOST_ENTRIES {
+                    return Err(Trouble::Huge);
+                }
+                match item {
+                    (dir_at, Some(children)) => {
+                        cur_dirs.push(dir_at);
+                        for (child_at, is_dir) in children {
+                            if is_dir {
+                                level.push(child_at);
+                            } else {
+                                files.push(child_at);
+                                visited += 1;
+                                if visited > 4 * MOST_ENTRIES {
+                                    return Err(Trouble::Huge);
+                                }
+                            }
+                        }
+                    }
+                    (file_at, None) => files.push(file_at),
+                }
+            }
+            if !cur_dirs.is_empty() {
+                levels.push(cur_dirs);
+            }
+        }
+        // 后序改权：先改文件，再从最深子目录逐级向上改目录，防止提前剥离 +x/+r 锁死目录。
+        let sftp = self.clone();
+        stream::iter(files)
+            .map(|at| {
+                let sftp = sftp.clone();
+                async move { sftp.chmod_one(&at, perm).await }
+            })
+            .buffer_unordered(ABREAST)
+            .try_collect::<()>()
+            .await?;
+        for dirs in levels.into_iter().rev() {
+            let sftp = self.clone();
+            stream::iter(dirs)
+                .map(|at| {
+                    let sftp = sftp.clone();
+                    async move { sftp.chmod_one(&at, perm).await }
+                })
+                .buffer_unordered(ABREAST)
+                .try_collect::<()>()
+                .await?;
+        }
+        Ok(())
     }
 
     /// 连里面的东西一起删。链接只删链接本身，不碰它指向的东西。
@@ -922,7 +1208,17 @@ impl Lane {
                 let settled = path.starts_with(b"/")
                     && !path[1..].split(|byte| *byte == b'/').any(|part| matches!(part, b"." | b".."));
                 if settled {
-                    Place::Remote(path)
+                    let bytes = path.as_bytes();
+                    let trimmed = if bytes.len() > 1 {
+                        let mut end = bytes.len();
+                        while end > 1 && bytes[end - 1] == b'/' {
+                            end -= 1;
+                        }
+                        &bytes[..end]
+                    } else {
+                        bytes
+                    };
+                    Place::Remote(trimmed.into())
                 } else {
                     Place::Remote(self.sftp().await?.real(&path).await?)
                 }
@@ -943,7 +1239,7 @@ impl Lane {
     pub async fn info(&self, at: &Place) -> Result<Option<Entry>, Trouble> {
         match at.clone() {
             Place::Local(path) => {
-                blocking(move || match fs::metadata(&path) {
+                blocking(move || match fs::symlink_metadata(&path) {
                     Ok(seen) => Ok(Some(Entry::local(path, seen))),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
                     Err(err) => Err(err.into()),
@@ -984,15 +1280,70 @@ impl Lane {
             Place::Remote(path) => {
                 let sftp = self.sftp().await?;
                 let looks = FileAttributes { permissions: mode, ..Default::default() };
-                match sftp.raw.mkdir(&path, looks).await {
+                let res = match sftp.raw.mkdir(&path, looks).await {
                     Ok(_) => Ok(()),
                     Err(err) => match err.into() {
                         Trouble::Refused if sftp.raw.lstat(&path).await.is_ok() => Err(Trouble::Taken),
                         why => Err(why),
                     },
-                }
+                };
+                self.note(res)
             }
         }
+    }
+
+    /// 新建空白文件（若同名已存在则返回 `Trouble::Taken`，绝不截断已有文件）。
+    pub async fn make_file(&self, at: &Place) -> Result<(), Trouble> {
+        match at.clone() {
+            Place::Local(path) => {
+                blocking(move || {
+                    if is_out_of_reach(&path) {
+                        return Err(Trouble::Other(crate::copy::get().name_bad.into()));
+                    }
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)?;
+                    Ok(())
+                })
+                .await
+            }
+            Place::Remote(path) => {
+                let sftp = self.sftp().await?;
+                let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+                let res = match sftp.raw.open(&path, flags, FileAttributes::empty()).await {
+                    Ok(opened) => {
+                        let _ = sftp.raw.close(opened.handle).await;
+                        Ok(())
+                    }
+                    Err(err) => match err.into() {
+                        Trouble::Refused if sftp.raw.lstat(&path).await.is_ok() => {
+                            Err(Trouble::Taken)
+                        }
+                        why => Err(why),
+                    },
+                };
+                self.note(res)
+            }
+        }
+    }
+
+    /// 修改文件或目录权限。严格不跟随软链接（每项与递归子节点均重新 `lstat` / `symlink_metadata` 校验）。
+    pub async fn chmod(&self, what: Vec<Entry>, mode: u32, recursive: bool) -> Result<(), Trouble> {
+        let perm = mode & 0o7777;
+        let (local, remote): (Vec<_>, Vec<_>) =
+            what.into_iter().partition(|entry| entry.place.side() == Side::Local);
+        if !local.is_empty() {
+            #[cfg(unix)]
+            blocking(move || chmod_local_batch(local, perm, recursive)).await?;
+            #[cfg(not(unix))]
+            return Err(Trouble::Refused);
+        }
+        if !remote.is_empty() {
+            let sftp = self.sftp().await?;
+            self.note(sftp.chmod(remote, perm, recursive).await)?;
+        }
+        Ok(())
     }
 
     /// 在原来的文件夹里换个名字，返回新的位置。
@@ -1003,7 +1354,8 @@ impl Lane {
                 blocking(move || rename_local(&from, &to)).await?
             }
             (Place::Remote(from), Place::Remote(to)) => {
-                self.sftp().await?.rename(&from, &to).await?
+                let sftp = self.sftp().await?;
+                self.note(sftp.rename(&from, &to).await)?
             }
             _ => unreachable!(
                 "{}",
@@ -1027,7 +1379,8 @@ impl Lane {
             .await?;
         }
         if !remote.is_empty() {
-            self.sftp().await?.delete(remote).await?;
+            let sftp = self.sftp().await?;
+            self.note(sftp.delete(remote).await)?;
         }
         Ok(())
     }
@@ -1045,6 +1398,116 @@ impl Lane {
         }
         left
     }
+}
+
+#[cfg(unix)]
+fn chmod_one_local(path: &Path, perm: u32) -> Result<(), Trouble> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => {
+            if file.metadata()?.file_type().is_symlink() {
+                return Ok(());
+            }
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), perm as libc::mode_t) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(err) if err.raw_os_error() == Some(libc::EFTYPE) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                    return Err(Trouble::Odd);
+                };
+                let rc = unsafe {
+                    libc::fchmodat(
+                        libc::AT_FDCWD,
+                        cpath.as_ptr(),
+                        perm as libc::mode_t,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(e.into());
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let meta = match fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                if meta.file_type().is_symlink() {
+                    return Ok(());
+                }
+                fs::set_permissions(path, fs::Permissions::from_mode(perm))?;
+                Ok(())
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn chmod_local_batch(what: Vec<Entry>, perm: u32, recursive: bool) -> Result<(), Trouble> {
+    let mut stack: Vec<(PathBuf, usize)> = what
+        .into_iter()
+        .filter_map(|e| match e.place {
+            Place::Local(p) => Some((p, 0)),
+            Place::Remote(_) => None,
+        })
+        .collect();
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    while let Some((path, depth)) = stack.pop() {
+        if depth > DEEPEST || files.len() + dirs.len() > 4 * MOST_ENTRIES {
+            return Err(Trouble::Huge);
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if recursive {
+                for item in fs::read_dir(&path)? {
+                    let item = item?;
+                    stack.push((item.path(), depth + 1));
+                }
+            }
+            dirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    // 后序改权：先改文件，再自底向上改目录，防止提前剥离 +x/+r 锁死子项。
+    for path in &files {
+        chmod_one_local(path, perm)?;
+    }
+    for path in dirs.iter().rev() {
+        chmod_one_local(path, perm)?;
+    }
+    Ok(())
 }
 
 /// 单元测试用系统自带的 sftp-server，不经过网络。Windows 自带的那个只能由 sshd 启动，
@@ -1373,6 +1836,101 @@ mod tests {
         assert_eq!(fs::read_to_string(long("report")).unwrap(), "good");
         assert_eq!(fs::read_to_string(long("report.")).unwrap(), "odd");
         fs::remove_file(long("report.")).unwrap();
+    }
+
+    #[test]
+    fn mode_format_and_octal_parse_cover_special_bits_and_reject_bad() {
+        assert_eq!(format_mode(None, false), "—");
+        assert_eq!(format_mode(Some(0o100644), false), "rw-r--r--");
+        assert_eq!(format_mode(Some(0o040755), false), "rwxr-xr-x");
+        assert_eq!(format_mode(Some(0o4755), false), "rwsr-xr-x");
+        assert_eq!(format_mode(Some(0o2740), false), "rwxr-S---");
+        assert_eq!(format_mode(Some(0o1777), false), "rwxrwxrwt");
+        assert_eq!(format_mode(Some(0o1666), false), "rw-rw-rwT");
+        assert_eq!(format_mode(Some(0o100644), true), "lrwxrwxrwx");
+        assert_eq!(format_octal_mode(0o100755), "0755");
+        assert_eq!(format_octal_mode(0o4755), "4755");
+        assert_eq!(parse_octal_mode("755"), Some(0o755));
+        assert_eq!(parse_octal_mode("0640"), Some(0o640));
+        assert_eq!(parse_octal_mode(" 1777 "), Some(0o1777));
+        for bad in ["", "75", "00755", "0789", "rwx", "-755"] {
+            assert_eq!(parse_octal_mode(bad), None, "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn make_file_readlink_and_chmod_never_follow_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let (lane, _server) = lane().await;
+        let room = Room::new("v14-b1");
+        let existing = room.0.join("keep.txt");
+        fs::write(&existing, "important").unwrap();
+        assert_eq!(lane.make_file(&room.local("keep.txt")).await, Err(Trouble::Taken));
+        assert_eq!(lane.make_file(&room.remote("keep.txt")).await, Err(Trouble::Taken));
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "important");
+
+        lane.make_file(&room.local("empty-local.conf")).await.unwrap();
+        lane.make_file(&room.remote("empty-remote.conf")).await.unwrap();
+        assert_eq!(fs::read(room.0.join("empty-local.conf")).unwrap(), b"");
+        assert_eq!(fs::read(room.0.join("empty-remote.conf")).unwrap(), b"");
+
+        // 软链目标与断链识别
+        let outside = room.0.join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let tree = room.0.join("tree");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("sub/file.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(tree.join("sub/file.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&outside, tree.join("out-link")).unwrap();
+        symlink("/no/such/target", tree.join("dead-link")).unwrap();
+
+        let listed_local = lane.list(&room.local("tree")).await.unwrap();
+        let listed_remote = lane.list(&room.remote("tree")).await.unwrap();
+        for listed in [&listed_local, &listed_remote] {
+            let live = listed.iter().find(|e| e.name == "out-link").unwrap();
+            assert!(live.link && !live.broken_link);
+            assert!(live.link_target.as_deref().is_some_and(|t| t.ends_with("outside.txt")));
+            let dead = listed.iter().find(|e| e.name == "dead-link").unwrap();
+            assert!(dead.link && dead.broken_link);
+            assert_eq!(dead.link_target.as_deref(), Some("/no/such/target"));
+        }
+
+        // 递归 chmod（本地与远端）绝不跟随软链改动 outside.txt 权限。
+        let tree_remote: Vec<_> = lane
+            .list(&room.remote(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name == "tree")
+            .collect();
+        lane.chmod(tree_remote, 0o750, true).await.unwrap();
+        assert_eq!(fs::metadata(tree.join("sub/file.sh")).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let tree_local: Vec<_> = lane
+            .list(&room.local(""))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.name == "tree")
+            .collect();
+        lane.chmod(tree_local.clone(), 0o700, true).await.unwrap();
+        assert_eq!(fs::metadata(tree.join("sub/file.sh")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // 后序验证：递归设为 0o600 不锁死子项遍历（先非递归恢复根目录与子目录 +x 后再验子文件已变 0o600，最后全树恢复 0o755）。
+        lane.chmod(tree_local.clone(), 0o600, true).await.unwrap();
+        assert_eq!(fs::symlink_metadata(&tree).unwrap().permissions().mode() & 0o777, 0o600);
+        lane.chmod(tree_local.clone(), 0o755, false).await.unwrap();
+        assert_eq!(fs::symlink_metadata(tree.join("sub")).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(tree.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::metadata(tree.join("sub/file.sh")).unwrap().permissions().mode() & 0o777, 0o600);
+        lane.chmod(tree_local, 0o755, true).await.unwrap();
+        assert_eq!(fs::symlink_metadata(tree.join("sub")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(tree.join("sub/file.sh")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

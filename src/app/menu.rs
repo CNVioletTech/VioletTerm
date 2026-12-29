@@ -23,6 +23,8 @@ pub(super) enum Owner {
     Group(String),
     /// 文件管理里的一栏，管的是选中的那些。
     Files(Entity<Files>, Side),
+    /// 文件管理路径书签弹窗。
+    Bookmarks(Entity<Files>, Side),
     /// 一条快捷命令。
     Shortcut(u64),
     /// 全部快捷命令，点了填进这个会话的终端。
@@ -459,7 +461,8 @@ impl AppView {
             Owner::Files(files, side) => {
                 let side = *side;
                 let state = files.read(cx);
-                let chosen = state.pane(side).chosen().len();
+                let chosen_entries = state.pane(side).chosen();
+                let chosen = chosen_entries.len();
                 let (some, one) = (state.can_send(side), chosen == 1);
                 let (send, sign) = match side {
                     Side::Local => (i18n::tr("上传", "Upload"), "upload"),
@@ -475,18 +478,165 @@ impl AppView {
                 let sending = item(&app, sign, send, false, move |_, window, cx| {
                     sending.update(cx, |files, cx| files.send(side, window, cx))
                 });
+                let usable = state.pane(side).is_usable();
                 let make = ask("folder-plus", i18n::tr("新建文件夹", "New Folder"), false, Wish::NewFolder);
                 let rename = ask("pencil", i18n::tr("改名", "Rename"), false, Wish::Rename);
-                let usable = state.pane(side).is_usable();
+                let new_file = ask("file-plus", i18n::tr("新建空白文件…", "New Empty File…"), false, Wish::NewFile);
+                let chmod_badge = match chosen_entries.as_slice() {
+                    [only] if !only.link => only.mode.map(crate::files::format_octal_mode),
+                    _ => None,
+                };
+                let can_chmod = usable
+                    && chosen > 0
+                    && !(cfg!(windows) && side == Side::Local)
+                    && chosen_entries.iter().any(|e| !e.link);
+                let chmod_files = files.clone();
+                let chmod_label = i18n::tr("修改权限 (chmod)…", "Permissions (chmod)…");
+                let chmod_item = PopupMenuItem::element(move |_, cx| {
+                    let p = theme::current(cx);
+                    row()
+                        .w_full()
+                        .h(px(30.))
+                        .gap(px(10.))
+                        .text_size(px(13.))
+                        .child(Icon::empty().path("icons/lock.svg").with_size(px(15.)))
+                        .child(div().flex_1().max_w(px(220.)).truncate().child(chmod_label))
+                        .when_some(chmod_badge.clone(), |this, badge| {
+                            this.child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.text_3))
+                                    .child(badge),
+                            )
+                        })
+                })
+                .accessibility_label(chmod_label)
+                .disabled(!can_chmod)
+                .on_click({
+                    let app = app.clone();
+                    move |_, window, cx| {
+                        let files = chmod_files.clone();
+                        let _ = app.update(cx, |this, cx| this.grant(&files, &Wish::Chmod(side), window, cx));
+                    }
+                });
+                let copy_path = ask("copy", i18n::tr("复制完整路径", "Copy Full Path"), false, Wish::CopyPath);
+                let can_copy = !state.pane(side).at.is_drives() && state.pane(side).loaded;
                 let delete = ask("trash", i18n::tr("删除", "Delete"), chosen > 0 && usable, Wish::Delete);
                 PopupMenu::build(window, cx, move |menu, _, _| {
-                    menu.min_w(px(166.))
+                    menu.min_w(px(224.))
                         .item(sending.disabled(!some))
                         .separator()
                         .item(make.disabled(!usable))
                         .item(rename.disabled(!one || !usable))
+                        .item(new_file.disabled(!usable))
+                        .item(chmod_item)
+                        .item(copy_path.disabled(!can_copy))
                         .separator()
                         .item(delete.disabled(chosen == 0 || !usable))
+                })
+            }
+            Owner::Bookmarks(files, side) => {
+                let side = *side;
+                let state = files.read(cx);
+                let cur_path = state.pane(side).at.shown();
+                let is_drives = state.pane(side).at.is_drives();
+                let local_bms = state.local_bookmarks.clone();
+                let remote_bms = state.remote_bookmarks.clone();
+                let already_saved = match side {
+                    Side::Local => local_bms.iter().any(|b| b == &cur_path),
+                    Side::Remote => remote_bms.iter().any(|b| b == &cur_path),
+                };
+                let can_bookmark = !is_drives
+                    && state.pane(side).loaded
+                    && state.pane(side).trouble.is_none()
+                    && (side == Side::Local || state.host_id.is_some());
+                let bm_app = app.clone();
+                let bm_files = files.clone();
+                let bm_item = move |target_side: Side, path: String, scope_lbl: &'static str, active: bool| {
+                    let app = bm_app.clone();
+                    let files = bm_files.clone();
+                    let shown = path.clone();
+                    let scope = scope_lbl;
+                    PopupMenuItem::element(move |_, cx| {
+                        let p = theme::current(cx);
+                        row()
+                            .w_full()
+                            .h(px(30.))
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .when(active, |this| this.text_color(rgb(p.primary)))
+                            .child(
+                                Icon::empty()
+                                    .path(if active { "icons/star.svg" } else { "icons/bookmark.svg" })
+                                    .with_size(px(13.)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .max_w(px(210.))
+                                    .font_family(MONO)
+                                    .truncate()
+                                    .child(shown.clone()),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .h(px(18.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if active { p.active } else { p.badge }))
+                                    .child(text(scope, 10., if active { p.primary } else { p.text_3 })),
+                            )
+                    })
+                    .accessibility_label(path.clone())
+                    .on_click(move |_, window, cx| {
+                        let place = match target_side {
+                            Side::Local => crate::files::Place::Local(path.clone().into()),
+                            Side::Remote => crate::files::Place::Remote(path.clone().into()),
+                        };
+                        let files = files.clone();
+                        let _ = app.update(cx, |_, cx| {
+                            files.update(cx, |f, cx| f.go(target_side, place, window, cx));
+                        });
+                    })
+                };
+                let toggle_files = files.clone();
+                let toggle_lbl = if already_saved {
+                    i18n::tr("取消收藏当前目录", "Remove Current Bookmark")
+                } else {
+                    i18n::tr("收藏当前目录", "Bookmark Current Folder")
+                };
+                let toggle_icon = if already_saved { "trash" } else { "plus" };
+                PopupMenu::build(window, cx, move |menu, _, _| {
+                    let mut menu = menu.min_w(px(292.)).max_h(px(360.)).scrollable(true);
+                    let (list, scope_lbl) = match side {
+                        Side::Local => (&local_bms, i18n::tr("本地", "Local")),
+                        Side::Remote => (&remote_bms, i18n::tr("此主机", "This Host")),
+                    };
+                    if list.is_empty() {
+                        menu = menu.item(
+                            PopupMenuItem::element(|_, cx| {
+                                let p = theme::current(cx);
+                                row()
+                                    .w_full()
+                                    .h(px(28.))
+                                    .child(text(i18n::tr("暂无收藏路径", "No bookmarks yet"), 12., p.text_3))
+                            })
+                            .disabled(true),
+                        );
+                    } else {
+                        for p in list {
+                            let active = *p == cur_path;
+                            menu = menu.item(bm_item(side, p.clone(), scope_lbl, active));
+                        }
+                    }
+                    menu.separator().item(
+                        item(&app, toggle_icon, toggle_lbl, false, move |this, window, cx| {
+                            this.toggle_sftp_bookmark(&toggle_files, side, window, cx)
+                        })
+                        .disabled(!can_bookmark),
+                    )
                 })
             }
             Owner::Terminal { session: sid, url } => {

@@ -963,12 +963,18 @@ impl AppView {
         });
         let has_totp = new_totp.is_some() || keep_old_totp;
         let forward_agent = form.protocol == Protocol::Ssh && form.forward_agent;
+        let bookmarks = form
+            .old
+            .as_ref()
+            .map(|old| old.ssh_opts().bookmarks)
+            .unwrap_or_default();
         let ssh = SshOptions {
             jump_id,
             forward_agent,
             has_totp,
             keepalive_secs,
             auto_reconnect: form.auto_reconnect,
+            bookmarks,
         }
         .normalized();
 
@@ -1037,7 +1043,13 @@ impl AppView {
                 || old.user != host.user
                 || old.proxy_id != host.proxy_id
                 || old.auth != host.auth
-                || old.ssh != host.ssh
+                || SshOptions {
+                    bookmarks: Vec::new(),
+                    ..old.ssh_opts()
+                } != SshOptions {
+                    bookmarks: Vec::new(),
+                    ..host.ssh_opts()
+                }
         });
         if host.protocol != Protocol::Ssh || endpoint_changed {
             let mut affected = vec![host.id];

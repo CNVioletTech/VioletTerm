@@ -535,6 +535,94 @@ impl AppView {
             self.reconnect_in_place(source_id, window, cx);
             return;
         }
+        // 非 OSC 7 的默认 Linux Shell 兜底：开启「跟随终端」且在 SSH 终端按回车时，220ms 后静默探测新目录。
+        if self.settings.sftp_follow_terminal
+            && !self.has_modal()
+            && let Some(session) = self.session(source_id)
+            && session.host().is_some_and(|h| h.protocol == Protocol::Ssh)
+            && matches!(session.status, Status::Connected)
+            && session.files.is_some()
+        {
+            let submitted = match input {
+                UserInput::Key(ks) => ks.key == "enter",
+                UserInput::Paste(t) | UserInput::Text(t) => t.contains('\r') || t.contains('\n'),
+                UserInput::Raw(bytes) => bytes.contains(&b'\r') || bytes.contains(&b'\n'),
+            };
+            if submitted {
+                let shared = session.view.read(cx).shared_handle().clone();
+                let alt_screen = shared
+                    .term
+                    .lock()
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+                if !alt_screen {
+                    let cursor_line = {
+                        let term = shared.term.lock();
+                        crate::term::cursor_line_text(&term)
+                    };
+                    let cd_arg = crate::term::extract_cd_arg_from_cursor_line(&cursor_line);
+                    let enter_at = session
+                        .files
+                        .as_ref()
+                        .map(|f| f.read(cx).pane(crate::files::Side::Remote).at.clone());
+                    let osc_seq_before = shared.osc_cwd_seq();
+                    let probe = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(220)).await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if !this.settings.sftp_follow_terminal {
+                                return;
+                            }
+                            let Some(session) = this.session(source_id) else {
+                                return;
+                            };
+                            let Some(files) = session.files.clone() else {
+                                return;
+                            };
+                            if !matches!(session.status, Status::Connected) {
+                                return;
+                            }
+                            let shared = session.view.read(cx).shared_handle().clone();
+                            if shared.osc_cwd_seq() != osc_seq_before {
+                                return;
+                            }
+                            let (alt, settled_line) = {
+                                let term = shared.term.lock();
+                                let alt = term
+                                    .mode()
+                                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+                                let s = crate::term::cursor_line_text(&term);
+                                (alt, s)
+                            };
+                            if alt {
+                                return;
+                            }
+                            let base_at = enter_at.clone().unwrap_or_else(|| {
+                                files.read(cx).pane(crate::files::Side::Remote).at.clone()
+                            });
+                            let candidate = if let Some(prompt_cwd) =
+                                crate::term::extract_prompt_cwd_from_cursor_line(&settled_line)
+                            {
+                                Some(base_at.typed(&prompt_cwd))
+                            } else {
+                                cd_arg.as_deref().map(|arg| {
+                                    if arg == "~" {
+                                        crate::files::Place::remote_home()
+                                    } else {
+                                        base_at.typed(arg)
+                                    }
+                                })
+                            };
+                            if let Some(to) = candidate {
+                                files.update(cx, |f, cx| f.follow_remote_dir(to, window, cx));
+                            }
+                        });
+                    });
+                    if let Some(session) = self.session_mut(source_id) {
+                        session.cwd_probe = Some(probe);
+                    }
+                }
+            }
+        }
         if !self.broadcast.open || !self.broadcast.sync_keys || self.has_modal() {
             return;
         }

@@ -414,7 +414,7 @@ pub async fn check(app: &App_, cx: &mut Cx, id: usize, host: &Host, password: &s
     let sorted = ["assets", "空的", "A.txt", "b.txt", "empty", "说明 文档.txt", ".env"];
     anyhow::ensure!(desk.names(cx, Side::Local) == sorted, "顺序不对：{:?}", desk.names(cx, Side::Local));
     let [left, top, right, _] = desk.frame(cx, Side::Local);
-    mouse(cx, point(right - px(140.), top - px(17.)), MouseButton::Left, 1, none)?;
+    mouse(cx, point(right - px(200.), top - px(17.)), MouseButton::Left, 1, none)?;
     let by_size = ["assets", "空的", "empty", "说明 文档.txt", "b.txt", "A.txt", ".env"];
     anyhow::ensure!(desk.names(cx, Side::Local) == by_size, "点“大小”没有按大小排：{:?}", desk.names(cx, Side::Local));
     pause(cx, 120).await;

@@ -21,7 +21,7 @@ use futures::channel::mpsc as ui_mpsc;
 use gpui::Keystroke;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::mpsc;
 
@@ -173,6 +173,8 @@ pub struct Shared {
     /// 内容每变一次加一，查找结果靠它判断过没过时。
     revision: AtomicUsize,
     osc52: Arc<Mutex<Option<String>>>,
+    osc_cwd: Mutex<Option<String>>,
+    osc_cwd_seq: AtomicU64,
     commands: Arc<Mutex<mpsc::UnboundedSender<Command>>>,
     ui: Arc<Mutex<ui_mpsc::UnboundedSender<UiEvent>>>,
 }
@@ -201,9 +203,25 @@ impl Shared {
             dirty: AtomicBool::new(false),
             revision: AtomicUsize::new(0),
             osc52,
+            osc_cwd: Mutex::new(None),
+            osc_cwd_seq: AtomicU64::new(0),
             commands,
             ui,
         }
+    }
+
+    pub fn set_osc_cwd(&self, path: String) {
+        *self.osc_cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        self.osc_cwd_seq.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    pub fn take_osc_cwd(&self) -> Option<String> {
+        self.osc_cwd.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn osc_cwd_seq(&self) -> u64 {
+        self.osc_cwd_seq.load(Ordering::Acquire)
     }
 
     /// 原地重连时重新绑定底层输入/事件通道，保留终端滚屏历史不丢失。
@@ -615,6 +633,339 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+/// 有界流式 OSC 7 / OSC 1337 工作目录嗅探器（单条缓存上限 4 KiB，零外部依赖）。
+const MAX_OSC_CWD_BYTES: usize = 4096;
+
+#[derive(Default)]
+enum OscState {
+    #[default]
+    Idle,
+    Esc,
+    Body,
+    BodyEsc,
+}
+
+#[derive(Default)]
+pub struct OscCwdScanner {
+    state: OscState,
+    buf: Vec<u8>,
+    overflow: bool,
+    locked_host: Option<String>,
+}
+
+impl OscCwdScanner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], mut on_cwd: impl FnMut(String)) {
+        for &b in bytes {
+            match self.state {
+                OscState::Idle => {
+                    if b == 0x1b {
+                        self.state = OscState::Esc;
+                    }
+                }
+                OscState::Esc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.state = OscState::Body;
+                    } else if b == 0x1b {
+                        self.state = OscState::Esc;
+                    } else {
+                        self.state = OscState::Idle;
+                    }
+                }
+                OscState::Body => {
+                    if b == 0x07 {
+                        self.finish(&mut on_cwd);
+                        self.state = OscState::Idle;
+                    } else if b == 0x18 || b == 0x1a {
+                        // CAN / SUB 终止当前控制序列，丢弃缓存。
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.state = OscState::Idle;
+                    } else if b == 0x1b {
+                        self.state = OscState::BodyEsc;
+                    } else if !self.overflow {
+                        if self.buf.len() < MAX_OSC_CWD_BYTES {
+                            self.buf.push(b);
+                        } else {
+                            self.overflow = true;
+                            self.buf.clear();
+                        }
+                    }
+                }
+                OscState::BodyEsc => {
+                    if b == b'\\' {
+                        self.finish(&mut on_cwd);
+                        self.state = OscState::Idle;
+                    } else if b == 0x18 || b == 0x1a {
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.state = OscState::Idle;
+                    } else if b == b']' {
+                        // 上一条 OSC 未闭合就被新 OSC 接管。
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.state = OscState::Body;
+                    } else if b == 0x1b {
+                        self.state = OscState::Esc;
+                    } else {
+                        self.state = OscState::Idle;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, on_cwd: &mut impl FnMut(String)) {
+        if self.overflow {
+            self.overflow = false;
+            self.buf.clear();
+            return;
+        }
+        let parsed = parse_osc_cwd_payload(&self.buf, &mut self.locked_host);
+        self.buf.clear();
+        if let Some(cwd) = parsed {
+            on_cwd(cwd);
+        }
+    }
+}
+
+fn valid_osc7_authority(authority: &str) -> bool {
+    if authority.len() > 255 {
+        return false;
+    }
+    if authority.is_empty() {
+        return true;
+    }
+    if authority.contains('@') {
+        return false;
+    }
+    if let Some(inner) = authority.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+    }
+    authority
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn parse_osc_cwd_payload(payload: &[u8], locked_host: &mut Option<String>) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let raw_path = if let Some(rest) = text.strip_prefix("7;") {
+        let after_scheme = rest
+            .strip_prefix("file://")
+            .or_else(|| rest.strip_prefix("FILE://"))?;
+        let slash = after_scheme.find('/')?;
+        let authority = &after_scheme[..slash];
+        if !valid_osc7_authority(authority) {
+            return None;
+        }
+        let auth_lower = authority.to_ascii_lowercase();
+        if !auth_lower.is_empty() && auth_lower != "localhost" {
+            match locked_host {
+                None => *locked_host = Some(auth_lower),
+                Some(locked) if locked != &auth_lower => return None,
+                Some(_) => {}
+            }
+        }
+        percent_decode_utf8(&after_scheme[slash..])?
+    } else if let Some(rest) = text.strip_prefix("1337;CurrentDir=") {
+        rest.to_string()
+    } else {
+        return None;
+    };
+    normalize_osc_cwd(&raw_path)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn normalize_osc_cwd(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.len() > 2048 || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches('/')
+    } else {
+        raw
+    };
+    if trimmed.is_empty() {
+        Some("/".into())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// 读取光标所在行文本，跳过宽字符占位格（否则中文目录会变成 `"日 志"`）。
+pub fn cursor_line_text<T: alacritty_terminal::event::EventListener>(term: &Term<T>) -> String {
+    let row = term.grid().cursor.point.line;
+    let cols = alacritty_terminal::grid::Dimensions::columns(term);
+    let mut out = String::with_capacity(cols);
+    for c in 0..cols {
+        let cell = &term.grid()[row][alacritty_terminal::index::Column(c)];
+        if cell.flags.intersects(
+            alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER
+                | alacritty_terminal::term::cell::Flags::LEADING_WIDE_CHAR_SPACER,
+        ) {
+            continue;
+        }
+        out.push(cell.c);
+    }
+    out
+}
+
+/// 从回车前光标所在行提取纯 `cd` 参数（未配 OSC 7 的 Linux Shell 兜底用）。
+pub fn extract_cd_arg_from_cursor_line(line: &str) -> Option<String> {
+    let after_prompt = ["$ ", "# ", "% ", "> "]
+        .iter()
+        .filter_map(|delim| line.rfind(delim).map(|idx| &line[idx + delim.len()..]))
+        .max_by_key(|tail| line.len() - tail.len());
+    let cmd = after_prompt.unwrap_or(line).trim();
+    if cmd.is_empty()
+        || cmd.contains([';', '&', '|', '`', '>', '<'])
+        || cmd.contains("$(")
+    {
+        return None;
+    }
+    if cmd == "cd" {
+        return Some("~".into());
+    }
+    let rest = cmd.strip_prefix("cd")?.strip_prefix(char::is_whitespace)?.trim();
+    if rest.is_empty() {
+        return Some("~".into());
+    }
+    if rest == "-" {
+        return None;
+    }
+    let was_quoted = rest.starts_with('\'') || rest.starts_with('"');
+    let arg = unquote_single_shell_arg(rest)?;
+    if arg.is_empty() || arg.contains('$') || arg.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if was_quoted && (arg == "~" || arg.starts_with("~/")) {
+        // 引号内的 `~/...` 在 shell 中是字面路径，加 `./` 防止被 Place::typed 当作主目录展开。
+        return Some(format!("./{arg}"));
+    }
+    if !was_quoted && arg.starts_with('~') && arg != "~" && !arg.starts_with("~/") {
+        // 不支持 `cd ~otheruser`。
+        return None;
+    }
+    Some(arg)
+}
+
+fn unquote_single_shell_arg(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    out.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    let next = chars.next()?;
+                    if matches!(next, '$' | '`' | '"' | '\\') {
+                        out.push(next);
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => out.push(chars.next()?),
+                c if c.is_whitespace() => return None,
+                _ => out.push(c),
+            },
+            _ => return None,
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// 从常见 Linux 提示符行提取当前绝对路径或 `~` 相对路径（如 `user@host:/etc$`、`[user@host /var/log]#`）。
+pub fn extract_prompt_cwd_from_cursor_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_end();
+    let body = trimmed
+        .strip_suffix('$')
+        .or_else(|| trimmed.strip_suffix('#'))
+        .or_else(|| trimmed.strip_suffix('%'))?
+        .trim_end();
+    if body.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(inner) = body.strip_suffix(']') {
+        let open = inner.rfind('[')?;
+        let bracket = &inner[open + 1..];
+        let idx = bracket.rfind(' ')?;
+        &bracket[idx + 1..]
+    } else if let Some(colon) = body.rfind(':') {
+        let before = &body[..colon];
+        let token = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        if !token.contains('@') {
+            return None;
+        }
+        &body[colon + 1..]
+    } else {
+        return None;
+    };
+    let candidate = candidate.trim();
+    if candidate.is_empty()
+        || candidate.len() > 1024
+        || candidate.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if candidate == "~" || candidate.starts_with("~/") || candidate.starts_with('/') {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,5 +1162,86 @@ mod tests {
             Arc::new(|s: &str| s.to_string()),
         ));
         assert!(shared.take_osc52().is_none());
+    }
+
+    #[test]
+    fn osc_cwd_scanner_parses_split_bel_st_utf8_and_caps_size() {
+        let mut scanner = OscCwdScanner::new();
+        let mut found = Vec::new();
+        let mut push = |p: String| found.push(p);
+
+        scanner.feed(b"hi\x1b]7;file://host", &mut push);
+        scanner.feed(b".example.com/opt/%E6%97%A5%E5%BF%97/\x07ok", &mut push);
+        scanner.feed(b"\x1b]1337;CurrentDir=/var/log\x1b\\", &mut push);
+        // 超长 OSC 必须被丢弃且不影响后续正常解析。
+        scanner.feed(b"\x1b]7;file://host.example.com/", &mut push);
+        scanner.feed(&vec![b'a'; MAX_OSC_CWD_BYTES + 64], &mut push);
+        scanner.feed(b"\x07\x1b]7;file://host.example.com/etc\x07", &mut push);
+        // 含控制字符、非法 authority 或非绝对路径必须拦截。
+        scanner.feed(b"\x1b]7;file://host.example.com/bad%00path\x07", &mut push);
+        scanner.feed(b"\x1b]1337;CurrentDir=relative/dir\x07", &mut push);
+        scanner.feed(b"\x1b]7;file://user@evil/tmp\x07", &mut push);
+        scanner.feed(b"\x1b]7;file://host.example.com:22/tmp\x07", &mut push);
+        // CAN / SUB 终止半截 OSC，不误吞后续正常序列。
+        scanner.feed(b"\x1b]7;file://host.example.com/nope\x18\x1b]7;file://host.example.com/srv\x07", &mut push);
+        // 嵌套 SSH 来自不同远端主机名的 OSC 7 应被拒绝，localhost 仍兼容。
+        scanner.feed(b"\x1b]7;file://inner-other.example.com/tmp\x07", &mut push);
+        scanner.feed(b"\x1b]7;file://localhost/opt\x07", &mut push);
+
+        assert_eq!(found, vec!["/opt/日志", "/var/log", "/etc", "/srv", "/opt"]);
+    }
+
+    #[test]
+    fn cursor_line_cd_and_prompt_helpers_stay_safe() {
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:/home/ops$ cd /etc/nginx"),
+            Some("/etc/nginx".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd"),
+            Some("~".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd 'my folder'"),
+            Some("my folder".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd '~/logs'"),
+            Some("./~/logs".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd ~other"),
+            None
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd \"a\\nb\""),
+            Some("a\\nb".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd 日志目录"),
+            Some("日志目录".into())
+        );
+        assert_eq!(
+            extract_cd_arg_from_cursor_line("ops@web:~$ cd my\\ dir"),
+            Some("my dir".into())
+        );
+        assert_eq!(extract_cd_arg_from_cursor_line("ops@web:~$ cd -"), None);
+        assert_eq!(extract_cd_arg_from_cursor_line("ops@web:~$ cd /etc; rm -rf /tmp/x"), None);
+        assert_eq!(extract_cd_arg_from_cursor_line("ops@web:~$ cd $HOME"), None);
+
+        assert_eq!(
+            extract_prompt_cwd_from_cursor_line("ops@web:/etc/nginx$ "),
+            Some("/etc/nginx".into())
+        );
+        assert_eq!(
+            extract_prompt_cwd_from_cursor_line("[ops@web /var/log]#"),
+            Some("/var/log".into())
+        );
+        assert_eq!(
+            extract_prompt_cwd_from_cursor_line("tester@box:~/run-42$"),
+            Some("~/run-42".into())
+        );
+        assert_eq!(extract_prompt_cwd_from_cursor_line("error: /etc/nginx$"), None);
+        assert_eq!(extract_prompt_cwd_from_cursor_line("plain text$"), None);
     }
 }

@@ -18,11 +18,15 @@ open -n "$app" --stdout "$data/out" --stderr "$data/err" \
   --env SSH_TOOL_DATA_DIR="$data" --env SSH_TOOL_SELFTEST="$2" --env SSH_TOOL_SELFTEST_PW="$3" \
   --env SSH_TOOL_SELFTEST_FP="$4" --env SSH_TOOL_SELFTEST_HOLD="${5:-}"
 n=0
-while [ $n -lt "${WAIT_SECONDS:-240}" ] && ! grep -q '^RESULT' "$data/out"; do
+while [ $n -lt "${WAIT_SECONDS:-360}" ] && ! grep -q '^RESULT' "$data/out"; do
+  if [ $((n % 3)) -eq 0 ]; then
+    osascript -e 'tell application "System Events" to set frontmost of first process whose bundle identifier is "tech.cnviolet.violetterm" to true' >/dev/null 2>&1 || true
+  fi
   sleep 1
   n=$((n + 1))
 done
 cat "$data/out"
+[ -s "$data/err" ] && cat "$data/err" >&2 || true
 if [ -n "${5:-}" ]; then
   sleep "${HOLD_SECONDS:-20}"
 fi

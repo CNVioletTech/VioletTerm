@@ -179,6 +179,8 @@ struct Session {
     files: Option<Entity<Files>>,
     monitor: Option<Entity<Monitor>>,
     ai: AiPane,
+    /// 非 OSC 7 Shell 执行 `cd` 后的延迟目录探测任务。
+    cwd_probe: Option<Task<()>>,
     _view_sel: Subscription,
     _view_input: Subscription,
     _view_menu: Subscription,

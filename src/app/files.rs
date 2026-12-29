@@ -36,19 +36,29 @@ const ROW: f32 = 30.;
 pub(super) enum Wish {
     Menu(Side, Point<Pixels>),
     NewFolder(Side),
+    NewFile(Side),
     Rename(Side),
+    Chmod(Side),
+    CopyPath(Side),
     Delete(Side),
+    ToggleHidden,
+    ToggleFollowTerminal,
+    Bookmarks(Side, Point<Pixels>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Column {
     Name,
     Size,
+    Permissions,
     Modified,
 }
 
 pub(super) struct Pane {
     pub at: Place,
+    /// 排序后的完整目录条目。
+    all_entries: Vec<Entry>,
+    /// 当前可见条目（根据 `show_hidden` 过滤后）。
     pub entries: Vec<Entry>,
     picked: HashSet<Place>,
     /// 按住 Shift 连选时从哪个算起。
@@ -57,7 +67,7 @@ pub(super) struct Pane {
     sort: (Column, bool),
     pub path: Entity<InputState>,
     pub trouble: Option<Trouble>,
-    loaded: bool,
+    pub loaded: bool,
     /// 用户要去别的文件夹，还没列出来。这时候列表里的还是原来那个文件夹的，不能动。
     leaving: bool,
     pub loading: Option<Task<()>>,
@@ -155,6 +165,14 @@ pub(super) struct Files {
     focus: FocusHandle,
     /// 服务器那一栏的标题。
     pub title: SharedString,
+    /// 关联的保存主机编号（用于持久化远端路径书签）。
+    pub host_id: Option<u64>,
+    /// 是否带有终端标签（纯 SFTP 会话为 `false`，不展示「跟随终端」开关）。
+    pub has_terminal: bool,
+    pub show_hidden: bool,
+    pub follow_terminal: bool,
+    pub local_bookmarks: Vec<String>,
+    pub remote_bookmarks: Vec<String>,
     /// 没连上时是 None。浏览和传输各走一条。
     browse: Option<Arc<Lane>>,
     moving: Option<Arc<Lane>>,
@@ -173,6 +191,7 @@ pub(super) struct Files {
     left: Leftovers,
     ticking: bool,
     list: UniformListScrollHandle,
+    follow_task: Option<Task<()>>,
     _questions: Task<()>,
 }
 
@@ -287,18 +306,19 @@ fn find(rows: &[Row], id: usize) -> Option<usize> {
     rows.binary_search_by_key(&id, |row| row.id).ok()
 }
 
-/// 文件夹在前，隐藏的（点开头的）在后，各自再按选的那列排。
+/// 文件夹在前，隐藏的（点开头的 / Windows 隐藏）在后，各自再按选的那列排。
 fn arrange(entries: &mut [Entry], (by, down): (Column, bool)) {
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
     match by {
         Column::Name => {}
         Column::Size => entries.sort_by_key(|entry| entry.size),
+        Column::Permissions => entries.sort_by_key(|entry| entry.mode.map_or(0, |m| m & 0o7777)),
         Column::Modified => entries.sort_by_key(|entry| entry.modified),
     }
     if down {
         entries.reverse();
     }
-    entries.sort_by_key(|entry| (entry.kind != Kind::Folder, entry.name.starts_with('.')));
+    entries.sort_by_key(|entry| (entry.kind != Kind::Folder, entry.is_hidden()));
 }
 
 impl Pane {
@@ -318,6 +338,7 @@ impl Pane {
         });
         Self {
             at,
+            all_entries: Vec::new(),
             entries: Vec::new(),
             picked: HashSet::new(),
             anchor: None,
@@ -332,6 +353,27 @@ impl Pane {
             reveal: None,
             scroll: UniformListScrollHandle::new(),
             _path,
+        }
+    }
+
+    pub(super) fn refresh_visible(&mut self, show_hidden: bool) {
+        self.entries = if show_hidden {
+            self.all_entries.clone()
+        } else {
+            self.all_entries
+                .iter()
+                .filter(|entry| !entry.is_hidden())
+                .cloned()
+                .collect()
+        };
+        if !self.picked.is_empty() {
+            let visible: HashSet<_> = self.entries.iter().map(|entry| &entry.place).collect();
+            self.picked.retain(|place| visible.contains(place));
+        }
+        if let Some(ref anchor) = self.anchor
+            && !self.entries.iter().any(|e| &e.place == anchor)
+        {
+            self.anchor = None;
         }
     }
 
@@ -399,6 +441,12 @@ impl Files {
         Self {
             focus: cx.focus_handle(),
             title,
+            host_id: None,
+            has_terminal: false,
+            show_hidden: true,
+            follow_terminal: false,
+            local_bookmarks: Vec::new(),
+            remote_bookmarks: Vec::new(),
             browse: None,
             moving: None,
             panes: [Pane::new(Side::Local, window, cx), Pane::new(Side::Remote, window, cx)],
@@ -413,8 +461,112 @@ impl Files {
             left,
             ticking: false,
             list: UniformListScrollHandle::new(),
+            follow_task: None,
             _questions,
         }
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_hidden != show {
+            self.show_hidden = show;
+            for pane in &mut self.panes {
+                pane.refresh_visible(show);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_follow_terminal(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.follow_terminal = on;
+        if !on {
+            self.follow_task = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_bookmarks(
+        &mut self,
+        local: Vec<String>,
+        remote: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_bookmarks = local;
+        self.remote_bookmarks = remote;
+        cx.notify();
+    }
+
+    /// 静默跟随终端工作目录：仅在目标目录可达且用户未在编辑远端路径栏时更新远端列表，失败绝不打扰界面。
+    pub fn follow_remote_dir(
+        &mut self,
+        to: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.follow_terminal || !self.has_terminal {
+            return;
+        }
+        let Some(lane) = self.browse.clone() else {
+            return;
+        };
+        let pane = self.pane(Side::Remote);
+        if pane.loading.is_some()
+            || pane.leaving
+            || pane.deleting.is_some()
+            || pane.path.read(cx).focus_handle(cx).is_focused(window)
+            || pane.at == to
+        {
+            return;
+        }
+        let sort = pane.sort;
+        let lane_check = lane.clone();
+        let probing = files::background(async move {
+            let (at, mut entries) = lane.open(to).await?;
+            arrange(&mut entries, sort);
+            Ok((at, entries))
+        });
+        self.follow_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = probing.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.follow_task = None;
+                let Ok((at, mut entries)) = res else {
+                    return;
+                };
+                if !this.follow_terminal
+                    || !this
+                        .browse
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &lane_check))
+                {
+                    return;
+                }
+                let show_hidden = this.show_hidden;
+                let pane = this.pane_mut(Side::Remote);
+                if pane.loading.is_some()
+                    || pane.leaving
+                    || pane.deleting.is_some()
+                    || pane.path.read(cx).focus_handle(cx).is_focused(window)
+                    || pane.at == at
+                {
+                    return;
+                }
+                if pane.sort != sort {
+                    arrange(&mut entries, pane.sort);
+                }
+                pane.loaded = true;
+                pane.stale = false;
+                pane.reveal = None;
+                pane.trouble = None;
+                pane.at = at;
+                pane.all_entries = entries;
+                pane.refresh_visible(show_hidden);
+                pane.picked.clear();
+                pane.anchor = None;
+                pane.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                let (path, shown) = (pane.path.clone(), pane.at.shown());
+                path.update(cx, |path, cx| path.set_value(shown, window, cx));
+                cx.notify();
+            });
+        }));
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -431,6 +583,18 @@ impl Files {
 
     fn pane_mut(&mut self, side: Side) -> &mut Pane {
         &mut self.panes[side as usize]
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn pane_mut_for_test(
+        &mut self,
+        side: Side,
+        index: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.click(side, index, event, window, cx);
     }
 
     pub fn connected(&mut self, link: Arc<Link>, cx: &mut Context<Self>) {
@@ -456,6 +620,7 @@ impl Files {
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.browse = None;
         self.moving = None;
+        self.follow_task = None;
         self.questions.clear();
         for pane in &mut self.panes {
             pane.loading = None;
@@ -515,6 +680,9 @@ impl Files {
         let Some(lane) = self.browse.clone() else {
             return;
         };
+        if side == Side::Remote {
+            self.follow_task = None;
+        }
         let wanted = to.clone();
         let pane = self.pane_mut(side);
         let sort = pane.sort;
@@ -536,8 +704,10 @@ impl Files {
                 let resort = pane.sort != sort;
                 this.arrived(side, wanted, found, travel, window, cx);
                 if resort {
+                    let show_hidden = this.show_hidden;
                     let pane = this.pane_mut(side);
-                    arrange(&mut pane.entries, pane.sort);
+                    arrange(&mut pane.all_entries, pane.sort);
+                    pane.refresh_visible(show_hidden);
                 }
             });
         }));
@@ -553,16 +723,17 @@ impl Files {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let show_hidden = self.show_hidden;
         let pane = self.pane_mut(side);
         pane.loaded = true;
         let at = match found {
             Ok((at, entries)) => {
-                pane.entries = entries;
+                pane.all_entries = entries;
                 pane.trouble = None;
                 at
             }
             Err(why) => {
-                pane.entries.clear();
+                pane.all_entries.clear();
                 pane.trouble = Some(why);
                 wanted
             }
@@ -573,10 +744,7 @@ impl Files {
             pane.scroll.scroll_to_item(0, ScrollStrategy::Top);
             pane.at = at;
         }
-        if !pane.picked.is_empty() {
-            let here: HashSet<_> = pane.entries.iter().map(|entry| &entry.place).collect();
-            pane.picked.retain(|place| here.contains(place));
-        }
+        pane.refresh_visible(show_hidden);
         if let Some(place) = pane.reveal.take()
             && let Some(index) = pane.entries.iter().position(|entry| entry.place == place)
         {
@@ -863,9 +1031,11 @@ impl Files {
     }
 
     fn sort_by(&mut self, side: Side, column: Column, cx: &mut Context<Self>) {
+        let show_hidden = self.show_hidden;
         let pane = self.pane_mut(side);
         pane.sort = (column, pane.sort.0 == column && !pane.sort.1);
-        arrange(&mut pane.entries, pane.sort);
+        arrange(&mut pane.all_entries, pane.sort);
+        pane.refresh_visible(show_hidden);
         cx.notify();
     }
 
@@ -882,6 +1052,12 @@ impl Files {
         let wish = |make: fn(Side) -> Wish| {
             cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(make(side)))
         };
+        let cur_path = pane.at.shown();
+        let bookmarked = match side {
+            Side::Local => self.local_bookmarks.iter().any(|b| b == &cur_path),
+            Side::Remote => self.remote_bookmarks.iter().any(|b| b == &cur_path),
+        };
+        let follow_on = self.follow_terminal;
         card(p)
             .flex_1()
             .min_w_0()
@@ -890,10 +1066,10 @@ impl Files {
                 row()
                     .flex_none()
                     .h(px(44.))
-                    .pl(px(16.))
-                    .pr(px(10.))
-                    .gap(px(8.))
-                    .child(icon(sign, 17., tone))
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .gap(px(4.))
+                    .child(icon(sign, 16., tone))
                     .child(
                         text(title, 13.5, p.text)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -901,7 +1077,52 @@ impl Files {
                             .min_w_0()
                             .truncate(),
                     )
+                    .when(side == Side::Remote && self.has_terminal, |this| {
+                        let fg = if follow_on { p.primary } else { p.text_2 };
+                        this.child(
+                            clickable(
+                                p,
+                                row()
+                                    .id("follow-term")
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .mr(px(2.))
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(if follow_on { p.active } else { p.badge }))
+                                    .child(icon("link-2", 12., fg))
+                                    .child(text(
+                                        i18n::tr("跟随终端", "Follow Term"),
+                                        11.,
+                                        fg,
+                                    )),
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Wish::ToggleFollowTerminal))),
+                        )
+                    })
+                    .child(tool(p, ("new-file", key), "file-plus", idle, wish(Wish::NewFile)))
                     .child(tool(p, ("new", key), "folder-plus", idle, wish(Wish::NewFolder)))
+                    .child(
+                        clickable(
+                            p,
+                            icon_button_in(
+                                p,
+                                ("hidden", key),
+                                if self.show_hidden { "eye" } else { "eye-off" },
+                                15.,
+                                self.show_hidden,
+                            ),
+                        )
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(i18n::tr(
+                                "显示或隐藏隐藏文件（以 . 开头或 Windows 隐藏属性）",
+                                "Show or hide hidden files (dotfiles & Windows hidden)",
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(Wish::ToggleHidden))),
+                    )
                     .child(tool(p, ("rename", key), "pencil", idle && chosen == 1, wish(Wish::Rename)))
                     .child(tool(p, ("trash", key), "trash", idle && chosen > 0, wish(Wish::Delete))),
             )
@@ -911,7 +1132,7 @@ impl Files {
                     .h(px(38.))
                     .px(px(12.))
                     .pb(px(10.))
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .child(tool(
                         p,
                         ("up", key),
@@ -927,6 +1148,22 @@ impl Files {
                                 .text_size(px(12.))
                                 .text_color(rgb(p.text_2)),
                         ),
+                    )
+                    .child(
+                        clickable(
+                            p,
+                            icon_button_in(p, ("bookmark", key), "bookmark", 15., bookmarked),
+                        )
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new(i18n::tr(
+                                "路径收藏夹（书签）",
+                                "Path Bookmarks",
+                            ))
+                            .build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                            cx.emit(Wish::Bookmarks(side, event.position()))
+                        })),
                     )
                     .child(tool(
                         p,
@@ -986,6 +1223,7 @@ impl Files {
         columns(
             head("col-name", Column::Name, i18n::tr("名称", "Name")),
             head("col-size", Column::Size, i18n::tr("大小", "Size")).justify_end(),
+            head("col-perm", Column::Permissions, i18n::tr("权限", "Perms")).justify_center(),
             head("col-mod", Column::Modified, i18n::tr("修改时间", "Modified")).justify_end(),
         )
         .flex_none()
@@ -1054,20 +1292,66 @@ impl Files {
         };
         let picked = on(Some(index));
         let tone = if picked { p.text_2 } else { p.text_3 };
-        let (sign, color) = picture(p, entry);
+        let (sign, color) = if entry.broken_link {
+            ("file-symlink", p.danger)
+        } else {
+            picture(p, entry)
+        };
         let bytes = if entry.kind == Kind::File { size(entry.size) } else { "—".into() };
+        let perm_text = files::format_mode(entry.mode, entry.broken_link);
+        let perm_color = if entry.broken_link { p.danger_text } else { tone };
+        let link_target = entry.link_target.clone();
+        let tooltip_text = link_target
+            .as_ref()
+            .map(|target| format!("{} → {target}", entry.name));
         let tile_hover = p.tile;
+        let has_sym = entry.broken_link || link_target.is_some();
         let line = columns(
             row()
-                .gap(px(9.))
+                .gap(px(6.))
                 .min_w_0()
-                .child(icon(sign, 16., color))
-                .child(text(entry.name.clone(), 13., p.text).flex_1().min_w_0().truncate()),
-            text(bytes, 12., tone).text_right(),
-            text(time(entry.modified), 12., tone).text_right(),
+                .overflow_hidden()
+                .child(icon(sign, 15., color))
+                .child(
+                    text(entry.name.clone(), 12.5, p.text)
+                        .when(has_sym, |this| {
+                            this.flex_none()
+                                .max_w(px(if entry.broken_link { 108. } else { 122. }))
+                        })
+                        .when(!has_sym, |this| this.flex_1().min_w_0())
+                        .truncate(),
+                )
+                .when(entry.broken_link, |this| {
+                    this.child(
+                        row()
+                            .flex_none()
+                            .h(px(16.))
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .bg(rgb(p.danger_soft))
+                            .child(text(i18n::tr("断链", "Broken"), 10., p.danger_text)),
+                    )
+                })
+                .when_some(link_target, |this, target| {
+                    this.child(
+                        text(format!("→ {target}"), 10.5, p.text_3)
+                            .font_family(MONO)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                }),
+            text(bytes, 11.5, tone).text_right(),
+            text(perm_text, 10.5, perm_color).font_family(MONO).text_center(),
+            text(time(entry.modified), 11.5, tone).text_right(),
         )
         .id(("entry", index))
         .h(px(ROW))
+        .when_some(tooltip_text, |this, tip| {
+            this.tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+        })
         .map(|this| match picked {
             // 连着选中的几行拼成一整块，只有两头是圆角。
             true => this
@@ -1114,13 +1398,21 @@ impl Files {
         let (count, tone) = match pane.picked.len() {
             _ if pane.deleting.is_some() => (i18n::tr("正在删除", "Deleting…").into(), p.text_2),
             _ if pane.trouble.is_some() || !pane.loaded => (String::new(), p.text_3),
-            0 => (
-                match i18n::live() {
-                    Lang::ZhCn => format!("共 {} 项", pane.entries.len()),
-                    Lang::En => i18n::count_files_word(pane.entries.len()),
-                },
-                p.text_3,
-            ),
+            0 => {
+                let hidden = pane.all_entries.len().saturating_sub(pane.entries.len());
+                let lbl = if hidden > 0 {
+                    match i18n::live() {
+                        Lang::ZhCn => format!("共 {} 项（已隐藏 {hidden}）", pane.entries.len()),
+                        Lang::En => format!("{} ({hidden} hidden)", i18n::count_files_word(pane.entries.len())),
+                    }
+                } else {
+                    match i18n::live() {
+                        Lang::ZhCn => format!("共 {} 项", pane.entries.len()),
+                        Lang::En => i18n::count_files_word(pane.entries.len()),
+                    }
+                };
+                (lbl, p.text_3)
+            }
             // 只选了文件夹时不知道多大，不写。
             some if files == 0 => (
                 match i18n::live() {
@@ -1362,14 +1654,20 @@ impl Files {
 }
 
 
-/// 三列：名字占剩下的，大小和时间定宽。
-fn columns(name: impl IntoElement, size: impl IntoElement, time: impl IntoElement) -> Div {
+/// 四列：名字占剩下的，大小、权限和时间定宽。
+fn columns(
+    name: impl IntoElement,
+    size: impl IntoElement,
+    perms: impl IntoElement,
+    time: impl IntoElement,
+) -> Div {
     row()
-        .px(px(10.))
-        .gap(px(10.))
+        .px(px(8.))
+        .gap(px(6.))
         .child(div().flex_1().min_w_0().child(name))
-        .child(div().flex_none().w(px(74.)).child(size))
-        .child(div().flex_none().w(px(92.)).child(time))
+        .child(div().flex_none().w(px(58.)).child(size))
+        .child(div().flex_none().w(px(78.)).child(perms))
+        .child(div().flex_none().w(px(80.)).child(time))
 }
 
 /// 小图标按钮，现在不能用就变灰。

@@ -1327,6 +1327,7 @@ async fn shell(
     });
 
     let mut parser: Processor<StdSyncHandler> = Processor::new();
+    let mut osc_cwd = crate::term::OscCwdScanner::new();
     let mut finished = false;
     loop {
         // 程序说“先别画，等我画完”却一直没画完时，到点就照样显示。
@@ -1342,7 +1343,12 @@ async fn shell(
             }
         };
         match message {
-            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+            Some(ChannelMsg::Data { data }) => {
+                osc_cwd.feed(&data, |cwd| shared.set_osc_cwd(cwd));
+                parser.advance(&mut *shared.term.lock(), &data);
+                shared.wake();
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
                 parser.advance(&mut *shared.term.lock(), &data);
                 shared.wake();
             }
