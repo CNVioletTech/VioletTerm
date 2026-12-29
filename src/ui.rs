@@ -26,7 +26,7 @@ gpui_kit_assets::icon_assets!(
         CornerDownLeft, ArrowUpRight, Square, Play, Radio, SendHorizontal, ListChecks, Pause,
         ClipboardPaste, ExternalLink, FingerprintPattern, Archive,
         GitFork, ArrowRight, Eye, EyeOff, ShieldAlert, RotateCcw, Unplug, Route,
-        FileLock, ArchiveRestore, Table, FilePlus, Link2, Bookmark, Star
+        FileLock, ArchiveRestore, Table, FilePlus, Link2, Bookmark, Star, Save, SquarePen, FilePen
     ]
 );
 

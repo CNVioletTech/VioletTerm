@@ -8,6 +8,7 @@ mod ai;
 mod broadcast;
 mod connect;
 mod dialogs;
+mod editor_dialog;
 mod file_dialogs;
 mod files;
 mod find;
@@ -39,6 +40,7 @@ use account::{AccountModal, AccountView, SyncSession};
 use ai::{AiPane, AiSettingsModal};
 use broadcast::BroadcastState;
 use connect::{AskSecret, AuthModalState, ReconnectState};
+use editor_dialog::EditorModal;
 use file_dialogs::FileDialog;
 use files::{Files, Leftovers};
 use find::FindBar;
@@ -282,6 +284,7 @@ enum Dialog {
     Forwards(ForwardManager),
     Delete(Doomed),
     File(FileDialog),
+    Editor(EditorModal),
     Shortcut(AskShortcut),
     Settings(Prefs),
     AiSettings(AiSettingsModal),
@@ -369,7 +372,10 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dir = store::data_dir();
         cx.background_executor()
-            .spawn(async move { crate::rdp::sweep_stale_rdp_files() })
+            .spawn(async move {
+                crate::rdp::sweep_stale_rdp_files();
+                crate::editor::sweep_stale_temp_dirs();
+            })
             .detach();
         let (hosts, broken) = match HostStore::open(&dir) {
             Ok(hosts) => (hosts, None),
@@ -660,6 +666,9 @@ impl AppView {
             && modal.saving
         {
             return;
+        }
+        if matches!(self.dialog, Some(Dialog::Editor(_))) {
+            return self.escape_builtin_editor(window, cx);
         }
         self.close_dialog(window, cx);
     }

@@ -481,6 +481,22 @@ impl AppView {
                 let usable = state.pane(side).is_usable();
                 let make = ask("folder-plus", i18n::tr("新建文件夹", "New Folder"), false, Wish::NewFolder);
                 let rename = ask("pencil", i18n::tr("改名", "Rename"), false, Wish::Rename);
+                let can_edit_file = one
+                    && usable
+                    && chosen_entries[0].kind == crate::files::Kind::File
+                    && !chosen_entries[0].broken_link;
+                let edit_builtin = ask(
+                    "file-pen",
+                    i18n::tr("内置编辑…", "Edit (Built-in)…"),
+                    false,
+                    Wish::EditBuiltin,
+                );
+                let edit_ext = ask(
+                    "external-link",
+                    i18n::tr("用外部编辑器打开", "Open in External Editor"),
+                    false,
+                    Wish::EditExternal,
+                );
                 let new_file = ask("file-plus", i18n::tr("新建空白文件…", "New Empty File…"), false, Wish::NewFile);
                 let chmod_badge = match chosen_entries.as_slice() {
                     [only] if !only.link => only.mode.map(crate::files::format_octal_mode),
@@ -529,6 +545,8 @@ impl AppView {
                         .separator()
                         .item(make.disabled(!usable))
                         .item(rename.disabled(!one || !usable))
+                        .item(edit_builtin.disabled(!can_edit_file))
+                        .item(edit_ext.disabled(!can_edit_file))
                         .item(new_file.disabled(!usable))
                         .item(chmod_item)
                         .item(copy_path.disabled(!can_copy))

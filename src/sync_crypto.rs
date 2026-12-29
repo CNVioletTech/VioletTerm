@@ -491,6 +491,8 @@ pub struct SyncedSettings {
     pub sftp_show_hidden: bool,
     #[serde(default)]
     pub sftp_follow_terminal: bool,
+    #[serde(default)]
+    pub sftp_edit_mode: crate::store::SftpEditMode,
     pub ai: AiConfig,
 }
 
@@ -517,6 +519,7 @@ impl SyncedSettings {
             click_open_url: s.click_open_url,
             sftp_show_hidden: s.sftp_show_hidden,
             sftp_follow_terminal: s.sftp_follow_terminal,
+            sftp_edit_mode: s.sftp_edit_mode,
             ai: s.ai.clone(),
         }
     }
@@ -540,6 +543,7 @@ impl SyncedSettings {
         dst.click_open_url = self.click_open_url;
         dst.sftp_show_hidden = self.sftp_show_hidden;
         dst.sftp_follow_terminal = self.sftp_follow_terminal;
+        dst.sftp_edit_mode = self.sftp_edit_mode;
         dst.ai = self.ai.clone();
         dst.ai.sanitize();
     }

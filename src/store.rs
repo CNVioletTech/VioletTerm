@@ -1663,6 +1663,28 @@ impl AiConfig {
     }
 }
 
+/// SFTP 双击小文本文件的默认打开方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SftpEditMode {
+    #[default]
+    Builtin,
+    External,
+}
+
+pub fn sanitize_external_editor(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.len() <= 512 {
+        cleaned
+    } else {
+        cleaned[..cleaned.floor_char_boundary(512)].to_string()
+    }
+}
+
 /// 用户自己调的东西。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1701,6 +1723,12 @@ pub struct Settings {
     /// 本机常用本地目录书签（仅存本机，不进云同步）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_bookmarks: Vec<String>,
+    /// SFTP 双击小文本文件的默认编辑方式（内置轻量编辑器 / 本机外部编辑器）。
+    #[serde(default)]
+    pub sftp_edit_mode: SftpEditMode,
+    /// 自定义本机外部编辑器路径或命令名（仅存本机，留空走系统默认）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_editor: String,
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
@@ -1751,6 +1779,8 @@ impl Default for Settings {
             sftp_show_hidden: true,
             sftp_follow_terminal: false,
             local_bookmarks: Vec::new(),
+            sftp_edit_mode: SftpEditMode::Builtin,
+            external_editor: String::new(),
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
         }
@@ -1778,6 +1808,7 @@ impl Settings {
             self.dark_theme = ThemeId::Deepsea;
         }
         sanitize_bookmarks(&mut self.local_bookmarks);
+        self.external_editor = sanitize_external_editor(&self.external_editor);
         self.sync.sanitize();
         self.ai.sanitize();
         if self.ai.mode == AiMode::Cloud && !self.sync.is_logged_in() {
@@ -2521,6 +2552,8 @@ mod tests {
             sftp_show_hidden: true,
             sftp_follow_terminal: false,
             local_bookmarks: Vec::new(),
+            sftp_edit_mode: SftpEditMode::Builtin,
+            external_editor: String::new(),
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);
@@ -2547,6 +2580,13 @@ mod tests {
         assert!(!fixed.ai.include_context);
         assert!(old.copy_on_select && old.osc52_clipboard && old.click_open_url);
         assert!(fixed.copy_on_select && fixed.osc52_clipboard && fixed.click_open_url);
+        assert_eq!(old.sftp_edit_mode, SftpEditMode::Builtin);
+        assert!(old.external_editor.is_empty());
+        assert_eq!(
+            sanitize_external_editor("  /usr/bin/code\n\x00  "),
+            "/usr/bin/code"
+        );
+        assert!(sanitize_external_editor(&"a".repeat(600)).len() == 512);
         fs::remove_dir_all(&dir).unwrap();
     }
 

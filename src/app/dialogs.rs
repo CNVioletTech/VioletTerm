@@ -61,6 +61,7 @@ impl AppView {
             Dialog::Forwards(mgr) => self.forwards_dialog(mgr, cx),
             Dialog::Delete(what) => self.delete_dialog(what, cx),
             Dialog::File(ask) => self.file_dialog(ask, cx),
+            Dialog::Editor(modal) => self.editor_dialog(modal, window, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
             Dialog::Settings(prefs) => self.settings_dialog(prefs, window, cx),
             Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, window, cx),

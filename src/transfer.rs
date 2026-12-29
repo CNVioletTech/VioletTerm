@@ -765,7 +765,7 @@ fn put_down(
 }
 
 /// 让系统把内容真正写进磁盘。有的磁盘不支持，不算错。
-fn flush(file: &File) -> io::Result<()> {
+pub(crate) fn flush(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     let done = rustix::fs::fsync(file).map_err(io::Error::from);
     #[cfg(not(unix))]
@@ -777,7 +777,7 @@ fn flush(file: &File) -> io::Result<()> {
 }
 
 /// 临时文件的名字。带上随机的几位，同时传同名文件也不会打架。
-fn part_name(name: &str) -> String {
+pub(crate) fn part_name(name: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let mark = (now / 1000).wrapping_mul(31).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
@@ -786,7 +786,7 @@ fn part_name(name: &str) -> String {
     format!(".{short}.{:08x}.part", mark as u32)
 }
 
-fn beside(to: &SftpString) -> SftpString {
+pub(crate) fn beside(to: &SftpString) -> SftpString {
     let cut = to.iter().rposition(|byte| *byte == b'/').map_or(0, |cut| cut + 1);
     let name = String::from_utf8_lossy(&to[cut..]);
     [&to[..cut], part_name(&name).as_bytes()].concat().into()

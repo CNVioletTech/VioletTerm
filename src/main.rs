@@ -5,6 +5,7 @@ mod ai;
 mod app;
 mod backup;
 mod copy;
+mod editor;
 mod files;
 mod forward;
 mod i18n;
@@ -127,6 +128,7 @@ fn main() {
                         forward::wait_idle(Duration::from_secs(2));
                     }
                     rdp::cleanup_all_temp_files();
+                    editor::cleanup_all_temp_dirs();
                     async {}
                 })
                 .detach();

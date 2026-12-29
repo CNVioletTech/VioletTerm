@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     copy,
-    files::{self, Entry, Kind, Place, Side},
+    files::{self, Entry, Kind, Place, Side, Trouble},
     i18n::{self, Lang},
     theme::{self, Palette},
     transfer::Answer,
@@ -67,30 +67,49 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let chosen = |side: Side, cx: &App| files.read(cx).pane(side).chosen();
-        match *wish {
+        match wish {
             Wish::Menu(side, at) => {
-                self.open_menu(Owner::Files(files.clone(), side), At::Pointer(at), window, cx)
+                self.open_menu(Owner::Files(files.clone(), *side), At::Pointer(*at), window, cx)
+            }
+            Wish::OpenDefault(side, entry) => match self.settings.sftp_edit_mode {
+                store::SftpEditMode::Builtin => {
+                    self.open_builtin_editor(files, *side, entry.clone(), window, cx)
+                }
+                store::SftpEditMode::External => {
+                    self.open_external_editor(files, *side, entry.clone(), window, cx)
+                }
+            },
+            Wish::EditBuiltin(side) => {
+                if let [only] = &chosen(*side, cx)[..] {
+                    self.open_builtin_editor(files, *side, only.clone(), window, cx);
+                }
+            }
+            Wish::EditExternal(side) => {
+                if let [only] = &chosen(*side, cx)[..] {
+                    self.open_external_editor(files, *side, only.clone(), window, cx);
+                }
             }
             Wish::Bookmarks(side, at) => {
-                self.open_menu(Owner::Bookmarks(files.clone(), side), At::Button(at), window, cx)
+                self.open_menu(Owner::Bookmarks(files.clone(), *side), At::Button(*at), window, cx)
             }
-            Wish::NewFolder(side) => self.ask_file_name(files, side, CreateKind::Folder, window, cx),
-            Wish::NewFile(side) => self.ask_file_name(files, side, CreateKind::EmptyFile, window, cx),
+            Wish::NewFolder(side) => self.ask_file_name(files, *side, CreateKind::Folder, window, cx),
+            Wish::NewFile(side) => self.ask_file_name(files, *side, CreateKind::EmptyFile, window, cx),
             Wish::Rename(side) => {
-                if let [only] = &chosen(side, cx)[..] {
-                    self.ask_file_name(files, side, CreateKind::Rename(only.clone()), window, cx);
+                if let [only] = &chosen(*side, cx)[..] {
+                    self.ask_file_name(files, *side, CreateKind::Rename(only.clone()), window, cx);
                 }
             }
             Wish::Chmod(side) => {
-                let targets: Vec<Entry> = chosen(side, cx)
+                let targets: Vec<Entry> = chosen(*side, cx)
                     .into_iter()
                     .filter(|e| !e.link)
                     .collect();
-                if !targets.is_empty() && !(cfg!(windows) && side == Side::Local) {
-                    self.ask_chmod(files, side, targets, window, cx);
+                if !targets.is_empty() && !(cfg!(windows) && *side == Side::Local) {
+                    self.ask_chmod(files, *side, targets, window, cx);
                 }
             }
             Wish::CopyPath(side) => {
+                let side = *side;
                 let state = files.read(cx);
                 let chosen = state.pane(side).chosen();
                 let clean = |s: String| s.replace(['\r', '\n'], "\u{FFFD}");
@@ -112,6 +131,7 @@ impl AppView {
             Wish::ToggleHidden => self.toggle_sftp_hidden(window, cx),
             Wish::ToggleFollowTerminal => self.toggle_sftp_follow_terminal(window, cx),
             Wish::Delete(side) => {
+                let side = *side;
                 let what = chosen(side, cx);
                 if !what.is_empty() {
                     let files = files.clone();
@@ -121,6 +141,134 @@ impl AppView {
                 }
             }
         }
+    }
+
+    pub(super) fn open_external_editor(
+        &mut self,
+        files: &Entity<Files>,
+        side: Side,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.kind != Kind::File || entry.broken_link {
+            return;
+        }
+        let custom = self.settings.external_editor.clone();
+        if side == Side::Local {
+            if let Place::Local(path) = entry.place {
+                match crate::editor::launch_external_editor(&custom, &path) {
+                    Ok(label) => {
+                        let msg = match i18n::live() {
+                            Lang::ZhCn => format!("已在 {label} 中打开：{}", entry.name),
+                            Lang::En => format!("Opened in {label}: {}", entry.name),
+                        };
+                        window.push_notification(
+                            Notification::new().message(msg).with_type(NotificationType::Success),
+                            cx,
+                        );
+                    }
+                    Err(err) => self.warn(err, window, cx),
+                }
+            }
+            return;
+        }
+        let Some(lane) = files.read(cx).lane() else {
+            return;
+        };
+        let place = entry.place.clone();
+        let name = entry.name.clone();
+        let files_ref = files.clone();
+        let lane_started = lane.clone();
+        let session_tag = format!("h{}", files.read(cx).host_id.unwrap_or(0));
+        let place_bg = place.clone();
+        let name_bg = name.clone();
+        let job = files::background(async move {
+            let (raw, stamp) =
+                match crate::editor::read_raw_for_edit(&lane, &place_bg, crate::editor::MAX_EXTERNAL_EDIT_BYTES).await {
+                    Ok(pair) => pair,
+                    Err(crate::editor::LoadError::Reject(crate::editor::TextReject::TooLarge(sz))) => {
+                        return Err(Trouble::Other(match i18n::live() {
+                            Lang::ZhCn => format!("文件过大（{}），超过外部编辑监听 32 MB 上限", size(sz)),
+                            Lang::En => format!("File too large ({}), exceeds 32 MB external watch limit", size(sz)),
+                        }));
+                    }
+                    Err(crate::editor::LoadError::Reject(_)) => {
+                        return Err(Trouble::Other("unsupported".into()));
+                    }
+                    Err(crate::editor::LoadError::Trouble(why)) => return Err(why),
+                };
+            let (watch_dir, local_path, mtime) =
+                crate::editor::create_watch_temp_file(&session_tag, &name_bg, &raw)
+                    .map_err(Trouble::Other)?;
+            Ok((raw, stamp, watch_dir, local_path, mtime))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = job.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok((_, stamp, watch_dir, local_path, mtime)) => {
+                    let tab_alive = this.sessions.iter().any(|s| {
+                        s.files
+                            .as_ref()
+                            .is_some_and(|f| f.entity_id() == files_ref.entity_id())
+                    });
+                    let same_lane = tab_alive
+                        && files_ref
+                            .read(cx)
+                            .lane()
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &lane_started));
+                    if !same_lane {
+                        crate::editor::cleanup_watch_dir(&watch_dir);
+                        return;
+                    }
+                    if !files_ref.read(cx).has_watch_slot(&place) {
+                        crate::editor::cleanup_watch_dir(&watch_dir);
+                        this.warn(
+                            i18n::tr(
+                                "同时监听的外部编辑文件已满（最多 6 个），请先停止空闲监听或处理冲突",
+                                "External watch limit reached (max 6). Stop an active watch or resolve conflicts first",
+                            ),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    match crate::editor::launch_external_editor(&custom, &local_path) {
+                        Ok(label) => {
+                            files_ref.update(cx, |f, cx| {
+                                f.start_watch(
+                                    name.clone(),
+                                    place,
+                                    watch_dir,
+                                    local_path,
+                                    label.clone(),
+                                    mtime,
+                                    stamp,
+                                    window,
+                                    cx,
+                                );
+                            });
+                            let msg = match i18n::live() {
+                                Lang::ZhCn => format!("已在 {label} 中打开，保存后自动回传：{name}"),
+                                Lang::En => format!("Opened in {label}; saves auto-sync: {name}"),
+                            };
+                            window.push_notification(
+                                Notification::new().message(msg).with_type(NotificationType::Success),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            crate::editor::cleanup_watch_dir(&watch_dir);
+                            this.warn(err, window, cx);
+                        }
+                    }
+                }
+                Err(why) => {
+                    this.warn(explain(&why, true), window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn toggle_sftp_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {

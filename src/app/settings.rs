@@ -44,10 +44,12 @@ pub(super) struct Prefs {
     pub draft: Settings,
     pub tab: SettingsTab,
     pub fp_search: Entity<InputState>,
+    pub ext_editor: Entity<InputState>,
     pub known_hosts: Vec<KnownHostEntry>,
     pub slider: Entity<SliderState>,
     _slider: Subscription,
     _fp_search: Subscription,
+    _ext_editor: Subscription,
 }
 
 impl AppView {
@@ -92,16 +94,35 @@ impl AppView {
                 cx.notify();
             }
         });
+        let ext_editor = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved.external_editor.clone())
+                .placeholder(i18n::tr(
+                    "留空使用系统默认文本程序（如 code / notepad.exe）",
+                    "Leave empty for OS default editor (e.g. code / notepad.exe)",
+                ))
+        });
+        let _ext_editor = cx.subscribe(&ext_editor, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(Dialog::Settings(prefs)) = &mut this.dialog
+            {
+                prefs.draft.external_editor =
+                    store::sanitize_external_editor(&input.read(cx).value());
+                cx.notify();
+            }
+        });
         let known_hosts = self.known.list().unwrap_or_default();
         self.dialog = Some(Dialog::Settings(Prefs {
             draft: saved.clone(),
             saved,
             tab,
             fp_search,
+            ext_editor,
             known_hosts,
             slider,
             _slider,
             _fp_search,
+            _ext_editor,
         }));
         window.focus(&self.dialog_focus, cx);
         cx.notify();
@@ -158,6 +179,69 @@ impl AppView {
             prefs.draft.click_open_url,
         );
         cx.notify();
+    }
+
+    pub(super) fn set_sftp_edit_mode(
+        &mut self,
+        mode: store::SftpEditMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.sftp_edit_mode = mode;
+        cx.notify();
+    }
+
+    pub(super) fn browse_external_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: cfg!(target_os = "macos"),
+            multiple: false,
+            prompt: Some(
+                i18n::tr("选择本机外部编辑器", "Select External Editor").into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.pop() else {
+                return;
+            };
+            #[cfg(target_os = "macos")]
+            if chosen.is_dir()
+                && !chosen
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.warn(
+                        i18n::tr(
+                            "请选择 .app 应用包或可执行文件，不能选择普通文件夹",
+                            "Select an .app bundle or executable file, not a plain folder",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                return;
+            }
+            let clean = store::sanitize_external_editor(&chosen.to_string_lossy());
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(Dialog::Settings(prefs)) = &mut this.dialog {
+                    prefs.draft.external_editor = clean.clone();
+                    let input = prefs.ext_editor.clone();
+                    input.update(cx, |state, cx| state.set_value(clean, window, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn remove_known_host(
@@ -941,6 +1025,136 @@ impl AppView {
                         draft.click_open_url,
                         Self::toggle_click_open_url,
                     )),
+            )
+            .child(
+                text(i18n::tr("SFTP 文件编辑", "SFTP File Editing"), 13., p.text)
+                    .mt(px(2.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                col()
+                    .gap(px(7.))
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(12.))
+                            .min_h(px(46.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(p.control_line))
+                            .bg(rgb(p.control))
+                            .child(icon("file-pen", 17., p.primary))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        text(
+                                            i18n::tr(
+                                                "双击文本文件默认打开",
+                                                "Double-Click Text Files",
+                                            ),
+                                            12.5,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(text(
+                                        i18n::tr(
+                                            "右键菜单随时可切换内置轻量编辑或外部编辑器",
+                                            "Right-click always offers both built-in and external editors",
+                                        ),
+                                        11.5,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(p.field))
+                                    .border_1()
+                                    .border_color(rgb(p.field_line))
+                                    .children([
+                                        (
+                                            "edit-mode-builtin",
+                                            store::SftpEditMode::Builtin,
+                                            i18n::tr("内置编辑器", "Built-in"),
+                                        ),
+                                        (
+                                            "edit-mode-external",
+                                            store::SftpEditMode::External,
+                                            i18n::tr("外部编辑器", "External"),
+                                        ),
+                                    ].into_iter().map(|(id, mode, lbl)| {
+                                        let on = draft.sftp_edit_mode == mode;
+                                        row()
+                                            .id(id)
+                                            .h(px(24.))
+                                            .px(px(9.))
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .when(on, |r| {
+                                                r.bg(rgb(p.card))
+                                                    .shadow(shadow(p.shadow_tab, 1., 3.))
+                                            })
+                                            .child(
+                                                text(
+                                                    lbl,
+                                                    11.5,
+                                                    if on { p.primary } else { p.text_2 },
+                                                )
+                                                .font_weight(if on {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_sftp_edit_mode(mode, cx)
+                                            }))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(p.control_line))
+                            .bg(rgb(p.control))
+                            .child(
+                                text(
+                                    i18n::tr("外部编辑器路径", "External Editor"),
+                                    12.,
+                                    p.text_2,
+                                )
+                                .flex_none()
+                                .w(px(96.)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    gpui::Styled::h(Input::new(&prefs.ext_editor), px(28.))
+                                        .font_family(MONO)
+                                        .text_size(px(11.5)),
+                                ),
+                            )
+                            .child(
+                                button("browse-ext-editor", i18n::tr("浏览…", "Browse…"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_external_editor(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
+                    ),
             )
             .child(
                 row()

@@ -737,7 +737,7 @@ impl Sftp {
     }
 
     /// 用 from 换掉 to。断在半路、旧文件没能放回去的，记到 left 里。
-    pub async fn replace(
+    pub(crate) async fn replace(
         &self,
         from: &SftpString,
         to: &SftpString,
@@ -1161,6 +1161,17 @@ impl Lane {
         })
     }
 
+    #[cfg(all(test, unix))]
+    pub fn local() -> Arc<Self> {
+        Arc::new(Self {
+            link: None,
+            sftp: Default::default(),
+            broken: AtomicBool::new(false),
+            checked: Mutex::default(),
+            flow: Flow::new(),
+        })
+    }
+
     pub async fn sftp(&self) -> Result<Arc<Sftp>, Trouble> {
         let mut now = self.sftp.lock().await;
         if let Some(sftp) = &*now
@@ -1363,6 +1374,39 @@ impl Lane {
             ),
         }
         Ok(to)
+    }
+
+    /// 单次外部拖入或双栏互拖最多处理的顶层条目数。
+    pub const MAX_DROP_ITEMS: usize = 512;
+
+    /// 批量将外部拖入的本地路径转为 `Entry`（直接跑在后台 Tokio 阻塞池，避免在 GPUI 执行器下 panic；
+    /// 用 `symlink_metadata`，自动去重，忽略不存在或无文件名项，超过上限返回 `truncated = true`）。
+    pub async fn entries_from_local_paths(paths: Vec<PathBuf>) -> (Vec<Entry>, bool) {
+        runtime()
+            .spawn_blocking(move || {
+                let mut out = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut truncated = false;
+                for path in paths {
+                    if path.file_name().is_none() {
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    let entry = Entry::local(path, meta);
+                    if seen.insert(entry.place.clone()) {
+                        if out.len() >= Self::MAX_DROP_ITEMS {
+                            truncated = true;
+                            break;
+                        }
+                        out.push(entry);
+                    }
+                }
+                (out, truncated)
+            })
+            .await
+            .unwrap_or_default()
     }
 
     /// 本地的进系统废纸篓，服务器上的直接删。

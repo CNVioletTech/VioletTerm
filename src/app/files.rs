@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     copy,
+    editor::{self, FileStamp, SaveError},
     files::{self, Entry, Kind, Lane, Leftover, Place, Side, Trouble},
     i18n::{self, Lang},
     ssh::Link,
@@ -11,8 +12,8 @@ use crate::{
     transfer::{self, Answer, Claimed, Job, Meter, Question, Report, Stage},
 };
 use gpui::{
-    AnyElement, ClickEvent, Div, EventEmitter, FontWeight, MouseButton, MouseDownEvent, Pixels,
-    Point, ScrollStrategy, Stateful, UniformListScrollHandle, uniform_list,
+    AnyElement, ClickEvent, Div, EventEmitter, ExternalPaths, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollStrategy, Stateful, UniformListScrollHandle, uniform_list,
 };
 use gpui_component::{
     Sizable as _, WindowExt as _,
@@ -21,13 +22,21 @@ use gpui_component::{
     scroll::Scrollbar,
     spinner::Spinner,
 };
-use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::PathBuf,
+    rc::Rc,
+    time::{Instant, SystemTime},
+};
 use tokio::sync::Semaphore;
 
 /// 同时传几个，其余排队。
 const AT_ONCE: usize = 2;
 /// 多久更新一次进度。
 const TICK: Duration = Duration::from_millis(250);
+/// 外部编辑器监听轮询间隔（仅在有外部文件打开时启动）。
+const WATCH_TICK: Duration = Duration::from_millis(750);
 /// 速度按最近这么长时间算，不会一跳一跳的。
 const PACE: Duration = Duration::from_secs(3);
 const ROW: f32 = 30.;
@@ -35,6 +44,9 @@ const ROW: f32 = 30.;
 /// 要外面帮忙做的事。
 pub(super) enum Wish {
     Menu(Side, Point<Pixels>),
+    OpenDefault(Side, Entry),
+    EditBuiltin(Side),
+    EditExternal(Side),
     NewFolder(Side),
     NewFile(Side),
     Rename(Side),
@@ -44,6 +56,96 @@ pub(super) enum Wish {
     ToggleHidden,
     ToggleFollowTerminal,
     Bookmarks(Side, Point<Pixels>),
+}
+
+/// 单会话同时监听的外部编辑文件上限（全部直接显示在监听条中，避免隐藏项被误覆盖）。
+pub(super) const MAX_WATCHES: usize = 6;
+
+/// 内部双栏互拖携带的条目清单。
+#[derive(Clone)]
+pub(super) struct PaneDrag {
+    pub files_id: gpui::EntityId,
+    pub from_side: Side,
+    pub entries: Arc<[Entry]>,
+}
+
+struct DragGhostView {
+    label: SharedString,
+    count: usize,
+    icon_name: &'static str,
+}
+
+impl DragGhostView {
+    fn new(drag: &PaneDrag) -> Self {
+        let count = drag.entries.len();
+        let (icon_name, first) = match drag.entries.first() {
+            Some(e) if e.kind == Kind::Folder => ("folder", e.name.as_str()),
+            Some(e) => ("file", e.name.as_str()),
+            None => ("file", ""),
+        };
+        let label = if count <= 1 {
+            first.to_string()
+        } else {
+            match i18n::live() {
+                Lang::ZhCn => format!("{first} 等 {count} 项"),
+                Lang::En => format!("{first} +{} more", count - 1),
+            }
+        };
+        Self { label: label.into(), count, icon_name }
+    }
+}
+
+impl Render for DragGhostView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::current(cx);
+        row()
+            .h(px(34.))
+            .px(px(11.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .bg(rgb(p.card))
+            .border_1()
+            .border_color(rgb(p.primary))
+            .shadow(shadow(p.shadow_dialog, 4., 14.))
+            .child(
+                row()
+                    .flex_none()
+                    .min_w(px(19.))
+                    .h(px(19.))
+                    .px(px(5.))
+                    .rounded(px(10.))
+                    .bg(rgb(p.primary_b))
+                    .justify_center()
+                    .child(text(self.count.to_string(), 11., ON_PRIMARY).font_weight(FontWeight::BOLD)),
+            )
+            .child(icon(self.icon_name, 14., p.primary))
+            .child(text(self.label.clone(), 12., p.text).font_weight(FontWeight::MEDIUM).max_w(px(220.)).truncate())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WatchStatus {
+    Watching,
+    Syncing,
+    Synced(String),
+    Conflict,
+    Failed(String),
+}
+
+pub(super) struct WatchedFile {
+    pub id: usize,
+    pub name: String,
+    pub remote_place: Place,
+    pub watch_dir: PathBuf,
+    pub local_path: PathBuf,
+    pub editor_label: String,
+    pub last_seen_len: u64,
+    pub last_seen_mtime: Option<SystemTime>,
+    pub remote_stamp: FileStamp,
+    pub uploading: bool,
+    pub upload_task: Option<Task<()>>,
+    pub conflict_bytes: Option<(Vec<u8>, [u8; 32])>,
+    pub status: WatchStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +294,21 @@ pub(super) struct Files {
     ticking: bool,
     list: UniformListScrollHandle,
     follow_task: Option<Task<()>>,
+    pub watches: Vec<WatchedFile>,
+    next_watch_id: usize,
+    watch_poller: Option<Task<()>>,
+    hover_drop: Option<(Side, usize)>,
+    #[cfg(feature = "selftest")]
+    pub pose_drop_veil: Option<(Side, usize)>,
     _questions: Task<()>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for w in self.watches.drain(..) {
+            editor::cleanup_watch_dir(&w.watch_dir);
+        }
+    }
 }
 
 impl EventEmitter<Wish> for Files {}
@@ -462,7 +578,369 @@ impl Files {
             ticking: false,
             list: UniformListScrollHandle::new(),
             follow_task: None,
+            watches: Vec::new(),
+            next_watch_id: 0,
+            watch_poller: None,
+            hover_drop: None,
+            #[cfg(feature = "selftest")]
+            pose_drop_veil: None,
             _questions,
+        }
+    }
+
+    pub fn stash_leftovers(&self, items: Vec<Leftover>) {
+        self.left.borrow_mut().extend(items);
+    }
+
+    pub fn has_watch_slot(&self, remote_place: &Place) -> bool {
+        self.watches.len() < MAX_WATCHES
+            || self.watches.iter().any(|w| {
+                &w.remote_place == remote_place || (!w.uploading && w.conflict_bytes.is_none())
+            })
+    }
+
+    pub fn refresh_pane_soft(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane_mut(side).stale = true;
+        self.tick(window, cx);
+    }
+
+    /// 登记一个外部编辑器监听任务（`0700`/`0600` 临时文件），并启动 750ms 轻量轮询。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_watch(
+        &mut self,
+        name: String,
+        remote_place: Place,
+        watch_dir: PathBuf,
+        local_path: PathBuf,
+        editor_label: String,
+        last_seen_mtime: Option<SystemTime>,
+        remote_stamp: FileStamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 同一远端文件若已在监听，先清理旧临时目录再替换，避免重复回传。
+        if let Some(pos) = self.watches.iter().position(|w| w.remote_place == remote_place) {
+            let old = self.watches.remove(pos);
+            editor::cleanup_watch_dir(&old.watch_dir);
+        }
+        if self.watches.len() >= MAX_WATCHES {
+            if let Some(pos) = self
+                .watches
+                .iter()
+                .position(|w| !w.uploading && w.conflict_bytes.is_none())
+            {
+                let old = self.watches.remove(pos);
+                editor::cleanup_watch_dir(&old.watch_dir);
+            } else {
+                editor::cleanup_watch_dir(&watch_dir);
+                window.push_notification(
+                    Notification::new()
+                        .message(i18n::tr(
+                            "同时监听的外部编辑文件已满（最多 6 个），请先停止空闲监听或处理冲突",
+                            "External watch limit reached (max 6). Stop an active watch or resolve conflicts first",
+                        ))
+                        .with_type(NotificationType::Warning),
+                    cx,
+                );
+                return;
+            }
+        }
+        let id = self.next_watch_id;
+        self.next_watch_id += 1;
+        self.watches.push(WatchedFile {
+            id,
+            name,
+            remote_place,
+            watch_dir,
+            local_path,
+            editor_label,
+            last_seen_len: remote_stamp.size,
+            last_seen_mtime,
+            remote_stamp,
+            uploading: false,
+            upload_task: None,
+            conflict_bytes: None,
+            status: WatchStatus::Watching,
+        });
+        self.ensure_watch_poller(window, cx);
+        cx.notify();
+    }
+
+    pub fn stop_watch(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(pos) = self.watches.iter().position(|w| w.id == id) {
+            let old = self.watches.remove(pos);
+            editor::cleanup_watch_dir(&old.watch_dir);
+        }
+        if self.watches.is_empty() {
+            self.watch_poller = None;
+        }
+        cx.notify();
+    }
+
+    pub fn stop_all_watches(&mut self, cx: &mut Context<Self>) {
+        self.watch_poller = None;
+        for old in self.watches.drain(..) {
+            editor::cleanup_watch_dir(&old.watch_dir);
+        }
+        cx.notify();
+    }
+
+    pub fn resolve_watch_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending: Vec<(usize, Place, String, Vec<u8>, [u8; 32], FileStamp)> = self
+            .watches
+            .iter_mut()
+            .filter_map(|w| {
+                let (bytes, sha) = w.conflict_bytes.take()?;
+                w.uploading = true;
+                w.status = WatchStatus::Syncing;
+                Some((
+                    w.id,
+                    w.remote_place.clone(),
+                    w.name.clone(),
+                    bytes,
+                    sha,
+                    w.remote_stamp,
+                ))
+            })
+            .collect();
+        for (id, place, name, bytes, _sha, stamp) in pending {
+            self.upload_watched_bytes(id, place, name, bytes, stamp, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_watch_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.watch_poller.is_some() || self.watches.is_empty() || self.browse.is_none() {
+            return;
+        }
+        self.watch_poller = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_TICK).await;
+                let checks = this.update(cx, |this, _| {
+                    if this.watches.is_empty() || this.browse.is_none() {
+                        this.watch_poller = None;
+                        return None;
+                    }
+                    let items: Vec<_> = this
+                        .watches
+                        .iter()
+                        .filter(|w| !w.uploading)
+                        .map(|w| {
+                            let base_sha = w
+                                .conflict_bytes
+                                .as_ref()
+                                .map(|(_, s)| *s)
+                                .unwrap_or(w.remote_stamp.sha256);
+                            (
+                                w.id,
+                                w.local_path.clone(),
+                                w.last_seen_len,
+                                w.last_seen_mtime,
+                                base_sha,
+                            )
+                        })
+                        .collect();
+                    Some(items)
+                });
+                let Ok(Some(items)) = checks else {
+                    break;
+                };
+                if items.is_empty() {
+                    continue;
+                }
+                let changed = files::background(async move {
+                    let mut out = Vec::new();
+                    for (id, path, old_len, old_mtime, base_sha) in items {
+                        let res = editor::poll_read_watch_file(&path, old_len, old_mtime, base_sha);
+                        if !matches!(res, editor::PollRead::Unchanged | editor::PollRead::Skip) {
+                            out.push((id, res));
+                        }
+                    }
+                    Ok(out)
+                })
+                .await;
+                let Ok(updates) = changed else {
+                    continue;
+                };
+                if updates.is_empty() {
+                    continue;
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    for (id, res) in updates {
+                        let Some(w) = this.watches.iter_mut().find(|w| w.id == id) else {
+                            continue;
+                        };
+                        match res {
+                            editor::PollRead::Unchanged | editor::PollRead::Skip => {}
+                            editor::PollRead::TooLarge(sz) => {
+                                w.last_seen_len = sz;
+                                let why = match i18n::live() {
+                                    Lang::ZhCn => format!("超过 32 MB 上限（{}）", size(sz)),
+                                    Lang::En => format!("exceeds 32 MB ({})", size(sz)),
+                                };
+                                let msg = format!("{} · {why}", w.name);
+                                w.status = WatchStatus::Failed(why);
+                                window.push_notification(
+                                    Notification::new()
+                                        .message(msg)
+                                        .with_type(NotificationType::Warning),
+                                    cx,
+                                );
+                            }
+                            editor::PollRead::SameHash { len, mtime } => {
+                                w.last_seen_len = len;
+                                w.last_seen_mtime = mtime;
+                            }
+                            editor::PollRead::Updated {
+                                len,
+                                mtime,
+                                bytes,
+                                sha,
+                            } => {
+                                w.last_seen_len = len;
+                                w.last_seen_mtime = mtime;
+                                if w.uploading {
+                                    continue;
+                                }
+                                if sha == w.remote_stamp.sha256 {
+                                    w.conflict_bytes = None;
+                                    w.status = WatchStatus::Watching;
+                                    continue;
+                                }
+                                if w.status == WatchStatus::Conflict {
+                                    w.conflict_bytes = Some((bytes, sha));
+                                    continue;
+                                }
+                                w.uploading = true;
+                                w.status = WatchStatus::Syncing;
+                                let (place, name, stamp) =
+                                    (w.remote_place.clone(), w.name.clone(), w.remote_stamp);
+                                this.upload_watched_bytes(
+                                    id, place, name, bytes, stamp, false, window, cx,
+                                );
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_watched_bytes(
+        &mut self,
+        watch_id: usize,
+        place: Place,
+        name: String,
+        bytes: Vec<u8>,
+        expected: FileStamp,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lane) = self.browse.clone() else {
+            if let Some(w) = self.watches.iter_mut().find(|w| w.id == watch_id) {
+                w.uploading = false;
+                w.upload_task = None;
+                w.status = WatchStatus::Failed(i18n::tr("连接已断开", "Disconnected").into());
+            }
+            return;
+        };
+        let left_bag = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let left_bg = left_bag.clone();
+        let bytes_arc: Arc<[u8]> = Arc::from(bytes);
+        let bytes_for_job = bytes_arc.clone();
+        let job = files::background(async move {
+            Ok(editor::write_atomic_for_edit(
+                &lane,
+                &place,
+                bytes_for_job,
+                Some(expected),
+                force,
+                &left_bg,
+            )
+            .await)
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let outcome = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let leftovers =
+                    std::mem::take(&mut *left_bag.lock().unwrap_or_else(|e| e.into_inner()));
+                if !leftovers.is_empty() {
+                    this.left.borrow_mut().extend(leftovers);
+                }
+                let hh_mm = {
+                    let zone = jiff::tz::TimeZone::system();
+                    jiff::Timestamp::now()
+                        .to_zoned_datetime(zone)
+                        .strftime("%H:%M")
+                        .to_string()
+                };
+                let mut parent_to_reload = None;
+                if let Some(w) = this.watches.iter_mut().find(|w| w.id == watch_id) {
+                    w.uploading = false;
+                    w.upload_task = None;
+                    match outcome {
+                        Ok(Ok(new_stamp)) => {
+                            w.remote_stamp = new_stamp;
+                            w.conflict_bytes = None;
+                            w.status = WatchStatus::Synced(hh_mm);
+                            if let Some(parent) = w.remote_place.parent()
+                                && this.pane(Side::Remote).at == parent
+                            {
+                                parent_to_reload = Some(parent);
+                            }
+                            let msg = match i18n::live() {
+                                Lang::ZhCn => format!("已自动回传：{name}"),
+                                Lang::En => format!("Auto-synced to server: {name}"),
+                            };
+                            window.push_notification(
+                                Notification::new()
+                                    .message(msg)
+                                    .with_type(NotificationType::Success),
+                                cx,
+                            );
+                        }
+                        Ok(Err(SaveError::RemoteChanged)) => {
+                            let sha = editor::sha256_bytes(&bytes_arc);
+                            w.conflict_bytes = Some((bytes_arc.as_ref().to_vec(), sha));
+                            w.status = WatchStatus::Conflict;
+                            let msg = match i18n::live() {
+                                Lang::ZhCn => format!("远端文件已被改动，暂停回传：{name}"),
+                                Lang::En => {
+                                    format!("Remote file changed, auto-sync paused: {name}")
+                                }
+                            };
+                            window.push_notification(
+                                Notification::new()
+                                    .message(msg)
+                                    .with_type(NotificationType::Warning),
+                                cx,
+                            );
+                        }
+                        Ok(Err(SaveError::Trouble(why))) => {
+                            w.status = WatchStatus::Failed(explain(&why, false));
+                        }
+                        Err(_) => {
+                            w.status =
+                                WatchStatus::Failed(i18n::tr("回传失败", "Sync failed").into());
+                        }
+                    }
+                }
+                if let Some(parent) = parent_to_reload {
+                    this.pane_mut(Side::Remote).stale = true;
+                    this.tick(window, cx);
+                    let _ = parent;
+                }
+                cx.notify();
+            });
+        });
+        if let Some(w) = self.watches.iter_mut().find(|w| w.id == watch_id) {
+            w.upload_task = Some(task);
         }
     }
 
@@ -616,11 +1094,13 @@ impl Files {
         self.pane_mut(Side::Remote).loaded = false;
     }
 
-    /// 断开了。正在传的停下来，能删的半截文件会删掉。
+    /// 断开了。正在传的停下来，能删的半截文件会删掉，并清空外部编辑临时目录。
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
         self.browse = None;
         self.moving = None;
         self.follow_task = None;
+        self.hover_drop = None;
+        self.stop_all_watches(cx);
         self.questions.clear();
         for pane in &mut self.panes {
             pane.loading = None;
@@ -815,10 +1295,29 @@ impl Files {
             return;
         }
         let other = if side == Side::Local { Side::Remote } else { Side::Local };
-        let to = self.pane(other).at.clone();
+        let entries = self.pane(side).chosen();
+        self.send_entries(entries, other, window, cx);
+    }
+
+    /// 把给定条目（支持外部拖入与双栏互拖）传到目标栏当前打开的文件夹。
+    pub fn send_entries(
+        &mut self,
+        entries: Vec<Entry>,
+        to_side: Side,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entries.is_empty() || !self.pane(to_side).is_usable() {
+            return;
+        }
+        let capped = entries.len() > files::Lane::MAX_DROP_ITEMS;
+        let to = self.pane(to_side).at.clone();
         let policy = Rc::new(Cell::new(None));
         let claimed = Arc::<Claimed>::default();
-        for from in self.pane(side).chosen() {
+        for from in entries.into_iter().take(files::Lane::MAX_DROP_ITEMS) {
+            if from.place.side() == to_side {
+                continue;
+            }
             let id = self.next_row;
             self.next_row += 1;
             self.rows.push(Row {
@@ -832,6 +1331,17 @@ impl Files {
                 claimed: claimed.clone(),
             });
             self.begin(self.rows.len() - 1, window, cx);
+        }
+        if capped {
+            window.push_notification(
+                Notification::new()
+                    .message(match i18n::live() {
+                        Lang::ZhCn => format!("单次最多拖入 {} 项，超出部分已忽略", files::Lane::MAX_DROP_ITEMS),
+                        Lang::En => format!("Up to {} items per drop; extra items were skipped", files::Lane::MAX_DROP_ITEMS),
+                    })
+                    .with_type(NotificationType::Warning),
+                cx,
+            );
         }
     }
 
@@ -1012,11 +1522,13 @@ impl Files {
         let add = modifiers.secondary(cx);
         let pane = self.pane_mut(side);
         if event.click_count() == 2 && !modifiers.shift && !add {
-            if let Some(entry) = pane.entries.get(index)
-                && entry.kind == Kind::Folder
-            {
-                let to = entry.place.clone();
-                self.go(side, to, window, cx);
+            if let Some(entry) = pane.entries.get(index) {
+                if entry.kind == Kind::Folder {
+                    let to = entry.place.clone();
+                    self.go(side, to, window, cx);
+                } else if entry.kind == Kind::File && !entry.broken_link {
+                    cx.emit(Wish::OpenDefault(side, entry.clone()));
+                }
             }
             return;
         }
@@ -1058,10 +1570,155 @@ impl Files {
             Side::Remote => self.remote_bookmarks.iter().any(|b| b == &cur_path),
         };
         let follow_on = self.follow_terminal;
-        card(p)
+        let entity_id = cx.entity_id();
+        let pose_count = {
+            #[cfg(feature = "selftest")]
+            {
+                self.pose_drop_veil.filter(|(s, _)| *s == side).map(|(_, n)| n)
+            }
+            #[cfg(not(feature = "selftest"))]
+            {
+                None
+            }
+        };
+        let active_drop_count = pose_count.or_else(|| {
+            if cx.has_active_drag() {
+                self.hover_drop.filter(|(s, _)| *s == side).map(|(_, n)| n)
+            } else {
+                None
+            }
+        });
+        let primary_color = p.primary;
+        let card_el = card(p)
+            .id(("pane-card", key))
+            .relative()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
+            .when(active_drop_count.is_some(), |this| {
+                this.border_2().border_color(rgb(p.primary))
+            })
+            .drag_over::<PaneDrag>(move |style, drag, _, _| {
+                if drag.files_id == entity_id && drag.from_side != side && idle {
+                    style.border_2().border_color(rgb(primary_color))
+                } else {
+                    style
+                }
+            })
+            .on_drag_move::<PaneDrag>(cx.listener(move |this, ev: &gpui::DragMoveEvent<PaneDrag>, _, cx| {
+                let drag = ev.drag(cx);
+                let ok = drag.files_id == entity_id
+                    && drag.from_side != side
+                    && this.pane(side).is_usable();
+                let inside = ev.bounds.contains(&ev.event.position);
+                let next = if ok && inside {
+                    Some((side, drag.entries.len()))
+                } else if this.hover_drop.is_some_and(|(s, _)| s == side) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hover_drop != next {
+                    this.hover_drop = next;
+                    cx.notify();
+                }
+            }))
+            .on_drop::<PaneDrag>(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                this.hover_drop = None;
+                if drag.files_id == entity_id && drag.from_side != side {
+                    this.send_entries(drag.entries.to_vec(), side, window, cx);
+                }
+                cx.notify();
+            }))
+            .when(side == Side::Remote, |this| {
+                this.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    if idle {
+                        style.border_2().border_color(rgb(primary_color))
+                    } else {
+                        style
+                    }
+                })
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    move |this, ev: &gpui::DragMoveEvent<ExternalPaths>, _, cx| {
+                        let count = ev.drag(cx).paths().len();
+                        let ok = count > 0 && this.pane(Side::Remote).is_usable();
+                        let inside = ev.bounds.contains(&ev.event.position);
+                        let next = if ok && inside {
+                            Some((Side::Remote, count))
+                        } else if this.hover_drop.is_some_and(|(s, _)| s == Side::Remote) {
+                            None
+                        } else {
+                            return;
+                        };
+                        if this.hover_drop != next {
+                            this.hover_drop = next;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop::<ExternalPaths>(cx.listener(
+                    move |this, paths: &ExternalPaths, window, cx| {
+                        this.hover_drop = None;
+                        let list = paths.paths().to_vec();
+                        if list.is_empty() || !this.pane(Side::Remote).is_usable() {
+                            cx.notify();
+                            return;
+                        }
+                        cx.spawn_in(window, async move |this, cx| {
+                            let (entries, truncated) = files::Lane::entries_from_local_paths(list).await;
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if truncated {
+                                    window.push_notification(
+                                        Notification::new()
+                                            .message(match i18n::live() {
+                                                Lang::ZhCn => format!(
+                                                    "单次最多拖入 {} 项，超出部分已忽略",
+                                                    files::Lane::MAX_DROP_ITEMS
+                                                ),
+                                                Lang::En => format!(
+                                                    "Up to {} items per drop; extra items were skipped",
+                                                    files::Lane::MAX_DROP_ITEMS
+                                                ),
+                                            })
+                                            .with_type(NotificationType::Warning),
+                                        cx,
+                                    );
+                                }
+                                this.send_entries(entries, Side::Remote, window, cx);
+                            });
+                        })
+                        .detach();
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(side == Side::Local, |this| {
+                this.on_drop::<ExternalPaths>(cx.listener(
+                    move |this, paths: &ExternalPaths, window, cx| {
+                        this.hover_drop = None;
+                        if !this.pane(Side::Local).is_usable() {
+                            return;
+                        }
+                        if let [only] = paths.paths() {
+                            let only = only.clone();
+                            let only_bg = only.clone();
+                            cx.spawn_in(window, async move |this, cx| {
+                                let is_dir = files::background(async move { Ok(only_bg.is_dir()) })
+                                    .await
+                                    .unwrap_or(false);
+                                if is_dir {
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        if this.pane(Side::Local).is_usable() {
+                                            this.go(Side::Local, Place::Local(only), window, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    },
+                ))
+            })
             .child(
                 row()
                     .flex_none()
@@ -1202,6 +1859,68 @@ impl Files {
                     .child(self.render_body(side, cx)),
             )
             .child(self.render_foot(side, cx))
+            .when_some(active_drop_count, |this, count| {
+                let (ico, heading, sub) = match side {
+                    Side::Remote => (
+                        "upload",
+                        match i18n::live() {
+                            Lang::ZhCn => format!("松开鼠标上传至 {cur_path}"),
+                            Lang::En => format!("Drop to upload to {cur_path}"),
+                        },
+                        match i18n::live() {
+                            Lang::ZhCn => format!("待传 {count} 项 · 支持访达 / 资源管理器直拖与双栏互拖"),
+                            Lang::En => format!("{count} item(s) · OS file drop & cross-pane drag supported"),
+                        },
+                    ),
+                    Side::Local => (
+                        "download",
+                        match i18n::live() {
+                            Lang::ZhCn => format!("松开鼠标下载至 {cur_path}"),
+                            Lang::En => format!("Drop to download to {cur_path}"),
+                        },
+                        match i18n::live() {
+                            Lang::ZhCn => format!("待传 {count} 项 · 同名冲突按策略询问"),
+                            Lang::En => format!("{count} item(s) · prompts on name conflicts"),
+                        },
+                    ),
+                };
+                this.child(
+                    row()
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .bottom(px(50.))
+                        .p(px(12.))
+                        .gap(px(12.))
+                        .rounded(px(10.))
+                        .bg(rgb(p.active))
+                        .border_1()
+                        .border_color(rgb(p.primary))
+                        .shadow(shadow(p.shadow_dialog, 4., 16.))
+                        .child(
+                            row()
+                                .flex_none()
+                                .size(px(36.))
+                                .rounded(px(9.))
+                                .bg(rgb(p.primary_b))
+                                .justify_center()
+                                .child(icon(ico, 18., ON_PRIMARY)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    text(heading, 13., p.primary)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate(),
+                                )
+                                .child(text(sub, 11., p.text_2).truncate()),
+                        ),
+                )
+            });
+        div().flex_1().min_w_0().flex().child(card_el)
     }
 
     fn render_head(&self, side: Side, cx: &mut Context<Self>) -> Div {
@@ -1269,7 +1988,14 @@ impl Files {
             ("list", side as usize),
             pane.entries.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|index| this.render_entry(side, index, cx)).collect()
+                let chosen_arc: Arc<[Entry]> = if this.pane(side).picked.is_empty() {
+                    Arc::from([])
+                } else {
+                    Arc::from(this.pane(side).chosen())
+                };
+                range
+                    .map(|index| this.render_entry(side, index, &chosen_arc, cx))
+                    .collect()
             }),
         )
         .size_full()
@@ -1281,7 +2007,13 @@ impl Files {
             .into_any_element()
     }
 
-    fn render_entry(&self, side: Side, index: usize, cx: &mut Context<Self>) -> Div {
+    fn render_entry(
+        &self,
+        side: Side,
+        index: usize,
+        chosen_arc: &Arc<[Entry]>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = theme::current(cx);
         let pane = self.pane(side);
         let entry = &pane.entries[index];
@@ -1379,6 +2111,19 @@ impl Files {
                 cx.notify();
             }),
         );
+        let drag_payload = pane.is_usable().then(|| PaneDrag {
+            files_id: cx.entity_id(),
+            from_side: side,
+            entries: if picked {
+                chosen_arc.clone()
+            } else {
+                Arc::from([entry.clone()])
+            },
+        });
+        let line = line
+            .when_some(drag_payload, |this, payload| {
+                this.on_drag(payload, |drag, _, _, cx| cx.new(|_| DragGhostView::new(drag)))
+            });
         div().w_full().px(px(8.)).child(line)
     }
 
@@ -1682,6 +2427,136 @@ fn tool(
     if on { clickable(p, this).on_click(go) } else { this.opacity(0.4).cursor_not_allowed() }
 }
 
+impl Files {
+    fn render_watch_bar(&self, cx: &mut Context<Self>) -> Div {
+        let p = theme::current(cx);
+        let first_label = self.watches.first().map(|w| w.editor_label.as_str());
+        let same_editor = self
+            .watches
+            .iter()
+            .all(|w| Some(w.editor_label.as_str()) == first_label);
+        let editor_label = if same_editor {
+            first_label.unwrap_or("External")
+        } else {
+            i18n::tr("外部编辑器", "External")
+        };
+        let n = self.watches.len();
+        let has_conflict = self.watches.iter().any(|w| w.status == WatchStatus::Conflict);
+        let heading = match i18n::live() {
+            Lang::ZhCn => format!("外部监听 ({editor_label} · {n})"),
+            Lang::En => format!("External Watch ({editor_label} · {n})"),
+        };
+        card(p)
+            .flex_none()
+            .h(px(40.))
+            .px(px(12.))
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .overflow_hidden()
+            .child(icon("square-pen", 15., p.primary))
+            .child(text(heading, 12., p.text).font_weight(FontWeight::SEMIBOLD).flex_none())
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .children(self.watches.iter().map(|w| {
+                        let (ico, bg, fg, msg) = match &w.status {
+                            WatchStatus::Watching => (
+                                "eye",
+                                p.badge,
+                                p.text_2,
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("{} · 监听中", w.name),
+                                    Lang::En => format!("{} · watching", w.name),
+                                },
+                            ),
+                            WatchStatus::Syncing => (
+                                "refresh-cw",
+                                p.active,
+                                p.primary,
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("{} · 回传中", w.name),
+                                    Lang::En => format!("{} · syncing", w.name),
+                                },
+                            ),
+                            WatchStatus::Synced(t) => (
+                                "circle-check",
+                                p.ok_soft,
+                                p.ok_text,
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("{} · {t} 已回传", w.name),
+                                    Lang::En => format!("{} · synced {t}", w.name),
+                                },
+                            ),
+                            WatchStatus::Conflict => (
+                                "triangle-alert",
+                                p.warn_soft,
+                                p.warn_text,
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("{} · 远端已被修改", w.name),
+                                    Lang::En => format!("{} · remote changed", w.name),
+                                },
+                            ),
+                            WatchStatus::Failed(why) => (
+                                "triangle-alert",
+                                p.danger_soft,
+                                p.danger_text,
+                                format!("{} · {why}", w.name),
+                            ),
+                        };
+                        let w_id = w.id;
+                        row()
+                            .flex_none()
+                            .max_w(px(250.))
+                            .h(px(22.))
+                            .pl(px(7.))
+                            .pr(px(3.))
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .bg(rgb(bg))
+                            .child(icon(ico, 11., fg))
+                            .child(text(msg, 11., fg).truncate())
+                            .child(
+                                div()
+                                    .id(("watch-pill-stop", w_id))
+                                    .flex_none()
+                                    .size(px(15.))
+                                    .rounded(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.65))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.stop_watch(w_id, cx)
+                                    }))
+                                    .child(icon("x", 9.5, fg)),
+                            )
+                    })),
+            )
+            .when(has_conflict, |this| {
+                this.child(
+                    button("watch-overwrite", i18n::tr("确认覆盖", "Overwrite"))
+                        .small()
+                        .danger()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.resolve_watch_conflicts(window, cx)
+                        }))
+                        .build(p),
+                )
+            })
+            .child(
+                button("watch-stop", i18n::tr("停止监听", "Stop Watch"))
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_all_watches(cx)))
+                    .build(p),
+            )
+    }
+}
+
 impl Render for Files {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
@@ -1693,6 +2568,7 @@ impl Render for Files {
             .gap(px(12.))
             .p(px(12.))
             .bg(rgb(p.page))
+            .when(!self.watches.is_empty(), |this| this.child(self.render_watch_bar(cx)))
             .child(
                 row()
                     .flex_1()
