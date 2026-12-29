@@ -1562,10 +1562,28 @@ pub mod testing {
     #[cfg(unix)]
     use tokio::process::{Child, Command};
 
-    #[cfg(target_os = "macos")]
-    const SERVER: &str = "/usr/libexec/sftp-server";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    const SERVER: &str = "/usr/lib/openssh/sftp-server";
+    #[cfg(unix)]
+    fn find_sftp_server() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "/usr/libexec/sftp-server"
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            const CANDIDATES: &[&str] = &[
+                "/usr/lib/openssh/sftp-server",
+                "/usr/libexec/openssh/sftp-server",
+                "/usr/lib/ssh/sftp-server",
+                "/usr/libexec/sftp-server",
+                "/usr/lib64/misc/sftp-server",
+            ];
+            CANDIDATES
+                .iter()
+                .copied()
+                .find(|p| std::path::Path::new(p).is_file())
+                .unwrap_or(CANDIDATES[0])
+        }
+    }
 
     /// 只能碰本地文件的。
     pub fn offline() -> Lane {
@@ -1587,7 +1605,7 @@ pub mod testing {
     #[cfg(unix)]
     pub async fn lane_that(swaps: bool) -> (Arc<Lane>, Child) {
         use std::process::Stdio;
-        let mut server = Command::new(SERVER)
+        let mut server = Command::new(find_sftp_server())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

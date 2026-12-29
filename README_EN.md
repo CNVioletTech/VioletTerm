@@ -2,13 +2,13 @@
 
 > **[中文](README.md) | English**
 
-A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS** and **Windows**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–80 MB** RAM (~22 MB in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, multi-tab command broadcast & live synchronized input, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
+A cross-platform, open-source desktop terminal and server manager built natively with **Rust + GPUI** for **macOS (Apple Silicon & Intel)**, **Windows**, and **Linux (Wayland / X11)**. Powered by native GPU rendering (zero Electron / zero WebView), it starts fast, idles at **~70–85 MB** RAM (~25–30 MB private memory in Windows Task Manager), and ships out of the box with **SSH, SFTP, Telnet, Serial/COM, and RDP** support, inline **Zmodem (`rz`/`sz`) & `trzsz`** transfers, multi-tab command broadcast & live synchronized input, agentless Linux monitoring, built-in port forwarding, an offline-first AI ops assistant, and an optional self-hosted end-to-end encrypted cloud sync server.
 
 [![CI](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.3.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.4.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
-![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-informational.svg)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-informational.svg)
 
 ---
 
@@ -35,17 +35,18 @@ A cross-platform, open-source desktop terminal and server manager built natively
   - **SSH**: Password, Ed25519 / ECDSA / RSA private keys, passphrase-protected keys, local **SSH Agent** (`SSH_AUTH_SOCK` on macOS/Unix; `openssh-ssh-agent` named pipe & Pageant on Windows) with opt-in isolated `ForwardAgent`, multi-round **2FA / `keyboard-interactive`** prompt modal + optional OS-keychain **TOTP** (RFC 6238) autofill, visual multi-hop **`ProxyJump` chains** (cycle/depth checks + per-hop host-key verification), and scrollback-preserving **in-place reconnect** (`Enter` or exponential backoff) with configurable keepalive.
   - **Standalone SFTP**: Jump straight into the dual-pane file manager for storage-only nodes.
   - **Telnet**: Full RFC 854 / 1073 / 1091 / 1143 negotiation for routers, switches, and network gear.
-  - **Serial / Console**: Native macOS `termios` and Windows Overlapped COM support with configurable baud rate, data bits, parity, stop bits, and flow control.
-  - **RDP Remote Desktop**: X.224 reachability probe plus native client launch (Microsoft Windows App on macOS; `mstsc.exe` with Win32 DPAPI credential encryption on Windows).
-  - **Local Terminal**: Built-in macOS PTY and Windows ConPTY tabs.
+  - **Serial / Console**: Native macOS/Linux `termios` and Windows Overlapped COM support with configurable baud rate, data bits, parity, stop bits, and flow control.
+  - **RDP Remote Desktop**: X.224 reachability probe plus native client launch (Microsoft Windows App on macOS; `mstsc.exe` with Win32 DPAPI credential encryption on Windows; Remmina or FreeRDP on Linux).
+  - **Local Terminal**: Built-in macOS/Linux PTY and Windows ConPTY tabs.
 - **Host Management, Migration & Backup**: Nested host groups, inline rename/delete, instant search, recent connections, and pre-connect reachability checks; one-click migration from **OpenSSH (safe `Include` & `ProxyJump` expansion), FinalShell, Xshell (`.xsh`), MobaXterm (`.mxtsessions`), and standard CSV** with deduplication and OS keychain storage for imported secrets; plus local end-to-end encrypted backup and restore (`.vtbak`). Upgrading from legacy `ssh-tool` automatically migrates data directories and keychain entries without deleting the old folder.
 - **Proxy Support**: Built-in **SOCKS5** and **HTTP CONNECT** proxy tunneling for SSH, SFTP, and Telnet connections.
 
 ### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring
 - **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, live font scaling, copy-on-select, right-click context menu (Copy / Paste / Select All / Find / Clear), write-only **OSC 52** remote clipboard (1 MB cap, toggleable), and `⌘`/`Ctrl`+click URL opening (`http://`/`https://`).
 - **Safe Quick Commands**: Store frequent ops snippets—clicking **only inserts into the prompt and never auto-executes**, with automatic protection when fullscreen TUI apps (`vim`, `top`, etc.) are active.
-- **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
-- **Dual-Pane SFTP File Manager**: Side-by-side local/remote browsing, sorting, multi-select, mkdir/rename/delete, recursive directory upload/download, live throughput, and conflict resolution. Prompts before closing active transfers and automatically cleans up remote `.part` temporary files on cancel or disconnect.
+- **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows / Linux) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
+- **Dual-Pane SFTP, Inline Editing & Drag-and-Drop**: Side-by-side local/remote browsing with permission columns & `chmod` modal, symlink `readlink` & broken-link badges, new empty file, copy full path, hidden-file toggle, local/remote bookmarks, and **OSC 7 Follow Terminal**. Includes a **2 MiB built-in editor**, external editor live save-back (`0700`/`0600` temp files with conflict protection), OS drag-in & dual-pane drag-drop transfers, and automatic `.part` cleanup on cancel or disconnect.
+- **Inline Terminal `rz`/`sz` (Zmodem) & `trzsz`**: Pure-Rust Zmodem and `trzsz` (`trz`/`tsz`) transfers across SSH, Telnet, local PTY, and Serial sessions with `0600` `.part` non-overwriting writes, drag-to-terminal 3-action menu, download folder settings, and live progress card.
 - **Agentless Real-Time Monitoring**: No remote agent required—samples Linux CPU, memory, network I/O, and local disk utilization every 3 seconds with live charts and >80% threshold highlights.
 
 ### Built-In Port Forwarding
@@ -72,7 +73,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 ## Security Design
 
-- **OS Keychain Isolation**: Host passwords, key passphrases, TOTP secrets, proxy passwords, AI API keys, and sync tokens live in macOS Keychain or Windows Credential Manager—never written in plaintext to JSON config files.
+- **OS Keychain Isolation**: Host passwords, key passphrases, TOTP secrets, proxy passwords, AI API keys, and sync tokens live in macOS Keychain, Windows Credential Manager, or Linux Secret Service (`oo7`)—never written in plaintext to JSON config files.
 - **MITM Protection**: First connections require explicit server host-key fingerprint verification stored in an isolated `known_hosts` (verified independently for every jump hop); changed fingerprints immediately abort before credentials are sent.
 - **Hardened HTTP Clients**: AI, cloud sync, and update-checker HTTP clients disable HTTP redirects (`Policy::none()`) and enforce strict timeouts, URL whitelists, and response size caps.
 - **Memory Zeroization**: Derived E2EE keys, sync tokens, and secret payloads use `zeroize` to wipe memory on lock or exit.
@@ -83,11 +84,12 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CNVioletTech/VioletTerm/releases/latest)**:
 
-- **macOS (Apple Silicon, macOS 14+)**: Download `VioletTerm-*-arm64.dmg` and drag **VioletTerm** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
+- **macOS (Apple Silicon & Intel, macOS 14+)**: Download `VioletTerm-*-arm64.dmg` or `VioletTerm-*-x64.dmg` and drag **VioletTerm** into `/Applications`. As a personal open-source build without Apple notarization, if Gatekeeper blocks the first launch, allow it under **System Settings → Privacy & Security → Open Anyway**, or run:
   ```bash
   xattr -cr "/Applications/VioletTerm.app"
   ```
 - **Windows (x64)**: Available as a per-user installer (`-setup.exe`, no admin privileges needed) or portable archive (`-portable.zip`). If Windows SmartScreen appears, click **More info → Run anyway**, or build directly from source.
+- **Linux (Wayland / X11)**: Available as `.deb` and `.tar.gz` archives (`x86_64` built in CI; `arm64`/`x86_64` via `scripts/package-linux.sh`). Use `gnome-keyring` or `kwallet` for Secret Service storage; add your user to `dialout` (or `uucp`) and re-login for serial port access.
 
 ---
 
@@ -96,6 +98,7 @@ Grab the latest prebuilt binaries from **[GitHub Releases](https://github.com/CN
 ### Prerequisites
 - **Rust**: Latest stable toolchain (Edition 2024)
 - **macOS**: macOS 14+ (Apple Silicon / Intel)
+- **Linux**: Ubuntu 24.04+ / Debian 12+ (Wayland / X11, with `libxkbcommon`, `libxcb`, `libwayland`, `libvulkan1`)
 - **Windows**: Windows 10 / 11 (`x86_64`), GNU toolchain (`x86_64-pc-windows-gnu`) + MinGW-w64 `windres`; [NSIS 3](https://nsis.sourceforge.io/) if building the installer
 
 > Note: `.cargo/config.toml` sets the default build target directory to `../../../Library/Caches/ssh-tool-target` to keep multi-GB build artifacts out of synced folders on macOS. Override with `CARGO_TARGET_DIR=target` as needed.
@@ -110,8 +113,21 @@ cargo test
 cargo build --release
 ./scripts/bundle-mac.sh release
 
-# 3. Package release .dmg
+# 3. Package release .dmg (use TARGET=x86_64-apple-darwin for Intel Macs)
 ./scripts/package-mac.sh
+```
+
+### Linux Build & Packaging (`.deb` + `.tar.gz`)
+
+```bash
+# Ubuntu / Debian dependencies
+sudo apt-get install -y pkg-config binutils libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libwayland-dev libfontconfig1-dev libvulkan-dev openssh-sftp-server dpkg-dev
+
+# Run unit tests and build .deb + .tar.gz
+CARGO_TARGET_DIR=target cargo test --locked
+CARGO_TARGET_DIR=target ./scripts/package-linux.sh
 ```
 
 ### Windows Build & Packaging
@@ -171,24 +187,29 @@ violetterm/
 │   ├── migrate.rs      # Multi-app migration (OpenSSH / FinalShell / Xshell / MobaXterm / CSV)
 │   ├── backup.rs       # Local E2EE backup & restore (.vtbak, Argon2id + AES-256-GCM)
 │   ├── update.rs       # Hardened GitHub Releases update checker (no redirects, URL whitelist)
-│   ├── files.rs        # Dual-pane local & SFTP remote file browser
+│   ├── files.rs        # Dual-pane local & SFTP file browser (perms/symlinks/bookmarks/OSC 7)
+│   ├── editor.rs       # Built-in 2 MiB editor & external editor 0700/0600 save-back
 │   ├── transfer.rs     # Batch & recursive directory transfer engine
+│   ├── zmodem.rs       # Pure-Rust Zmodem (rz/sz) protocol state machine
+│   ├── trzsz.rs        # Pure-Rust trzsz (trz/tsz) protocol implementation
+│   ├── term_transfer.rs # Terminal stream router & safe .part writer
+│   ├── trash.rs        # Cross-platform Trash (macOS / Windows / FreeDesktop Trash v1.0)
 │   ├── monitor.rs      # Agentless Linux system metrics collector & parser
 │   ├── forward.rs      # Built-in -L / -R / -D port forwarding & SOCKS5
 │   ├── proxy.rs        # SOCKS5 / HTTP CONNECT proxy tunneling
-│   ├── pty.rs          # Local terminal (macOS PTY / Windows ConPTY)
+│   ├── pty.rs          # Local terminal (macOS / Linux PTY / Windows ConPTY)
 │   ├── telnet.rs       # Telnet RFC protocol state machine
 │   ├── serial.rs       # Cross-platform Serial / Console I/O
 │   ├── rdp.rs          # RDP X.224 probe & native client launcher
 │   ├── ai.rs           # Local ops guide, OpenAI SSE & Cloud AI quota stream parser
 │   ├── sync_crypto.rs  # Argon2id + AES-256-GCM E2EE & three-way smart merge
 │   ├── sync.rs         # Cloud sync & Cloud AI HTTP client
-│   ├── secret.rs       # Cross-platform OS keychain wrapper (FIFO queue + legacy migration)
+│   ├── secret.rs       # Cross-platform OS keychain wrapper (Keychain / CredMgr / Linux oo7)
 │   ├── i18n.rs         # OS locale detection & live English / Simplified Chinese switching
 │   └── store.rs        # Host, group, snippet & settings persistence + legacy dir migration
 ├── server/             # Standalone self-hosted E2EE sync & AI relay server (Rust + SQLite)
-├── assets/             # App icons (.icns / .ico), SVG icons & Windows resources
-├── scripts/            # macOS & Windows build, packaging & automated verification scripts
+├── assets/             # App icons (.icns / .ico), Linux desktop entry/icon & Windows resources
+├── scripts/            # macOS, Linux & Windows build, packaging & automated verification scripts
 └── docs/screenshots/   # README preview screenshots
 ```
 

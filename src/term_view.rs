@@ -87,15 +87,29 @@ pub fn init(cx: &mut App) {
 }
 
 fn font(bold: bool, italic: bool) -> Font {
-    let (family, cjk) = if cfg!(target_os = "macos") {
-        ("Menlo", "PingFang SC")
-    } else {
-        ("Consolas", "Microsoft YaHei")
-    };
+    #[cfg(target_os = "macos")]
+    let (family, fallbacks): (&str, &[&str]) = ("Menlo", &["PingFang SC"]);
+    #[cfg(target_os = "linux")]
+    let (family, fallbacks): (&str, &[&str]) = (
+        "Noto Sans Mono",
+        &[
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Ubuntu Mono",
+            "Noto Sans Mono CJK SC",
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei Mono",
+        ],
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (family, fallbacks): (&str, &[&str]) = ("Consolas", &["Microsoft YaHei"]);
     Font {
         family: family.into(),
         features: FontFeatures::disable_ligatures(),
-        fallbacks: Some(FontFallbacks::from_fonts(vec![cjk.into()])),
+        fallbacks: Some(FontFallbacks::from_fonts(
+            fallbacks.iter().map(|s| (*s).into()).collect(),
+        )),
         weight: if bold { FontWeight::BOLD } else { FontWeight::NORMAL },
         style: if italic { FontStyle::Italic } else { FontStyle::Normal },
     }

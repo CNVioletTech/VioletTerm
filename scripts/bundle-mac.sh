@@ -1,13 +1,24 @@
 #!/bin/sh
 # 把编译好的程序包成 Mac 应用。
 # 用法：scripts/bundle-mac.sh [debug|release]，先跑对应的 cargo build。
-# 可用 SIGN_IDENTITY 指定签名证书（默认优先用本机已装的 Apple Development，没有就临时签名 "-"）。
+# 可用 TARGET 指定交叉目标（如 x86_64-apple-darwin）；用 SIGN_IDENTITY 指定签名证书（默认优先本机开发者证书，没有就临时签名 "-"）。
 set -eu
 kind=${1:-release}
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 target=${CARGO_TARGET_DIR:-"$HOME/Library/Caches/ssh-tool-target"}
+target_triple=${TARGET:-}
 version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$repo/Cargo.toml" | head -1)
-app="$target/$kind/VioletTerm.app"
+if [ -n "$target_triple" ]; then
+  bin="$target/$target_triple/$kind/violetterm"
+  app="$target/$target_triple/$kind/VioletTerm.app"
+else
+  bin="$target/$kind/violetterm"
+  app="$target/$kind/VioletTerm.app"
+fi
+if [ ! -f "$bin" ]; then
+  echo "错误：找不到编译产物 $bin" >&2
+  exit 1
+fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/zh-Hans.lproj"
 cat > "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<S
@@ -36,7 +47,7 @@ cat > "$app/Contents/Info.plist" <<P
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
-cp "$target/$kind/violetterm" "$app/Contents/MacOS/violetterm"
+cp "$bin" "$app/Contents/MacOS/violetterm"
 cp "$repo/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 
 sign=${SIGN_IDENTITY:-}
@@ -52,7 +63,7 @@ fi
 if [ -z "$sign" ]; then
   sign="-"
 fi
-if [ "$sign" != "-" ] && security find-identity -v -p codesigning 2>/dev/null | grep -F "\"Developer ID Application:" | grep -F -q -- "$sign"; then
+if [ "$sign" != "-" ] && security find-identity -v -p codesigning 2>/dev/null | awk -v s="$sign" '$2 == s && /"Developer ID Application:/ { ok=1 } END { exit !ok }'; then
   codesign --force --options runtime --timestamp --sign "$sign" "$app"
 else
   codesign --force --sign "$sign" "$app"

@@ -427,54 +427,28 @@ fn is_safe_existing_launch_dir(dir: &Path) -> bool {
 fn ensure_launch_dir() -> Result<PathBuf, String> {
     let dir = launch_dir();
     match fs::symlink_metadata(&dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(i18n::tr(
-                    "临时 RDP 目录不是普通文件夹，已拒绝写入",
-                    "Temporary RDP path is not a regular directory; refusing to write",
-                )
-                .into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-                if meta.uid() != unsafe { libc::geteuid() } {
-                    return Err(i18n::tr(
-                        "临时 RDP 目录不属于当前用户，已拒绝写入",
-                        "Temporary RDP directory is not owned by the current user; refusing to write",
-                    )
-                    .into());
-                }
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                    match i18n::live() {
-                        Lang::ZhCn => format!("设置临时 RDP 目录权限失败：{err}"),
-                        Lang::En => {
-                            format!("Failed to set temporary RDP directory permissions: {err}")
-                        }
-                    }
-                })?;
-            }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(i18n::tr(
+                "临时 RDP 目录不是普通文件夹，已拒绝写入",
+                "Temporary RDP path is not a regular directory; refusing to write",
+            )
+            .into());
         }
+        Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&dir)
-                    .map_err(|err| match i18n::live() {
-                        Lang::ZhCn => format!("创建临时目录失败：{err}"),
-                        Lang::En => format!("Failed to create temporary directory: {err}"),
-                    })?;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-                    match i18n::live() {
-                        Lang::ZhCn => format!("设置临时 RDP 目录权限失败：{err}"),
-                        Lang::En => {
-                            format!("Failed to set temporary RDP directory permissions: {err}")
-                        }
+                use std::os::unix::fs::DirBuilderExt as _;
+                match fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        return Err(match i18n::live() {
+                            Lang::ZhCn => format!("创建临时目录失败：{create_err}"),
+                            Lang::En => format!("Failed to create temporary directory: {create_err}"),
+                        });
                     }
-                })?;
+                }
             }
             #[cfg(not(unix))]
             {
@@ -488,6 +462,46 @@ fn ensure_launch_dir() -> Result<PathBuf, String> {
             return Err(match i18n::live() {
                 Lang::ZhCn => format!("检查临时目录失败：{err}"),
                 Lang::En => format!("Failed to inspect temporary directory: {err}"),
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::{
+            fd::AsRawFd as _,
+            unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+        };
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("打开临时 RDP 目录失败：{err}"),
+                Lang::En => format!("Failed to open temporary RDP directory: {err}"),
+            })?;
+        let meta = dir_file.metadata().map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("检查临时 RDP 目录失败：{err}"),
+            Lang::En => format!("Failed to inspect temporary RDP directory: {err}"),
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(i18n::tr(
+                "临时 RDP 目录不是普通文件夹，已拒绝写入",
+                "Temporary RDP path is not a regular directory; refusing to write",
+            )
+            .into());
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(i18n::tr(
+                "临时 RDP 目录不属于当前用户，已拒绝写入",
+                "Temporary RDP directory is not owned by the current user; refusing to write",
+            )
+            .into());
+        }
+        if unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(match i18n::live() {
+                Lang::ZhCn => format!("设置临时 RDP 目录权限失败：{err}"),
+                Lang::En => format!("Failed to set temporary RDP directory permissions: {err}"),
             });
         }
     }
@@ -607,6 +621,8 @@ pub fn launch(host: &Host, password: Option<&str>) -> Result<LaunchOutcome, Stri
         let rdp_file = write_temp_rdp_file(&content)?;
         let client_name = if cfg!(target_os = "macos") {
             "Microsoft Windows App"
+        } else if cfg!(target_os = "linux") {
+            "Remmina"
         } else {
             i18n::tr("远程桌面连接（mstsc.exe）", "Remote Desktop Connection (mstsc.exe)")
         };
@@ -636,6 +652,8 @@ pub fn launch(host: &Host, password: Option<&str>) -> Result<LaunchOutcome, Stri
     let client = detect_client().ok_or_else(|| {
         if cfg!(target_os = "macos") {
             copy::get().rdp_mac_missing.to_string()
+        } else if cfg!(target_os = "linux") {
+            copy::get().rdp_linux_missing.to_string()
         } else {
             copy::get().rdp_win_missing.to_string()
         }
@@ -949,7 +967,102 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    use std::{
+        ffi::{CString, OsString},
+        os::unix::ffi::OsStrExt as _,
+        process::{Command, Stdio},
+    };
+
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("Remmina", "remmina"),
+        ("FreeRDP 3", "xfreerdp3"),
+        ("FreeRDP", "xfreerdp"),
+        ("FreeRDP 3 (SDL)", "sdl-freerdp3"),
+        ("FreeRDP (SDL)", "sdl-freerdp"),
+    ];
+
+    const FIXED_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/snap/bin"];
+
+    fn is_executable_file(path: &Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    }
+
+    fn search_dirs() -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = FIXED_DIRS.iter().map(PathBuf::from).collect();
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for entry in std::env::split_paths(&path_env) {
+                if entry.is_absolute() && !dirs.iter().any(|d| d == &entry) {
+                    dirs.push(entry);
+                }
+            }
+        }
+        dirs
+    }
+
+    pub(super) fn detect_in_dirs(dirs: &[PathBuf]) -> Option<ClientInfo> {
+        for &(name, bin) in CANDIDATES {
+            for dir in dirs {
+                let candidate = dir.join(bin);
+                if is_executable_file(&candidate) {
+                    return Some(ClientInfo {
+                        name,
+                        path: candidate,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn client_args(client_name: &str, canon_rdp: &Path) -> Vec<OsString> {
+        if client_name == "Remmina" {
+            vec![OsString::from("-c"), canon_rdp.as_os_str().to_owned()]
+        } else {
+            vec![canon_rdp.as_os_str().to_owned()]
+        }
+    }
+
+    pub fn detect_client_fast() -> Option<ClientInfo> {
+        detect_in_dirs(&search_dirs())
+    }
+
+    pub fn detect_client() -> Option<ClientInfo> {
+        detect_client_fast()
+    }
+
+    pub fn spawn_client(client: &ClientInfo, rdp_file: &Path) -> Result<(), String> {
+        let abs_rdp = fs::canonicalize(rdp_file).map_err(|err| match i18n::live() {
+            Lang::ZhCn => format!("定位临时 RDP 文件失败：{err}"),
+            Lang::En => format!("Failed to locate temporary RDP file: {err}"),
+        })?;
+        let args = client_args(client.name, &abs_rdp);
+        Command::new(&client.path)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| match i18n::live() {
+                Lang::ZhCn => format!("无法启动 {}：{err}", client.name),
+                Lang::En => format!("Failed to launch {}: {err}", client.name),
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod platform {
     use super::*;
 
@@ -1117,5 +1230,51 @@ mod tests {
             .collect();
         unsafe { LocalFree(out_blob.pbData.cast()) };
         assert_eq!(String::from_utf16(&units).unwrap(), secret);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_rdp_detection_priority_and_safe_args() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "vt-rdp-linux-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 不可执行文件必须忽略。
+        let non_exec = dir.join("remmina");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(platform::detect_in_dirs(&[dir.clone()]).is_none());
+
+        // 有 xfreerdp3 时应被检测到，参数不含密码。
+        let xfree = dir.join("xfreerdp3");
+        fs::write(&xfree, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&xfree, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = platform::detect_in_dirs(&[dir.clone()]).unwrap();
+        assert_eq!(found.name, "FreeRDP 3");
+        let rdp_path = Path::new("/tmp/rdp-sample.rdp");
+        let args = platform::client_args(found.name, rdp_path);
+        assert_eq!(args, vec![std::ffi::OsString::from("/tmp/rdp-sample.rdp")]);
+
+        // remmina 可执行时优先级高于 xfreerdp3，且使用 -c <path>。
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = platform::detect_in_dirs(&[dir.clone()]).unwrap();
+        assert_eq!(found.name, "Remmina");
+        let args = platform::client_args(found.name, rdp_path);
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("/tmp/rdp-sample.rdp")
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

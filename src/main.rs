@@ -146,6 +146,9 @@ fn main() {
 
             let bounds = Bounds::centered(None, size(px(1180.), px(761.)), cx);
             let options = WindowOptions {
+                app_id: Some("tech.cnviolet.violetterm".into()),
+                window_decorations: cfg!(target_os = "linux")
+                    .then_some(gpui::WindowDecorations::Client),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(620.))),
                 titlebar: Some(TitlebarOptions {

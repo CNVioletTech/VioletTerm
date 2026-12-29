@@ -874,6 +874,9 @@ impl AppView {
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
         let windows = cfg!(target_os = "windows");
+        let show_csd_controls = windows
+            || (cfg!(target_os = "linux")
+                && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
         let tab = |id: SharedString, active: bool| {
             let tile_hover = p.tile;
             row()
@@ -920,7 +923,7 @@ impl AppView {
                             .min_w_0()
                             .items_end()
                             .pl(px(10.))
-                            .pr(px(if windows { 8. } else { 12. }))
+                            .pr(px(if show_csd_controls { 8. } else { 12. }))
                             .gap(px(4.))
                             .when(!self.sidebar, |this| {
                                 // 左栏收起后，给 Mac 的红黄绿按钮让位。
@@ -1068,15 +1071,19 @@ impl AppView {
                             ),
                     ),
             )
-            .when(windows, |this| this.child(self.window_controls(window, cx)))
+            .when(show_csd_controls, |this| this.child(self.window_controls(window, cx)))
     }
 
-    /// Windows 右上角的最小化、最大化/还原、关闭三个按钮。
-    /// 交给系统的 WindowControlArea：悬停最大化会出 Windows 11 分屏菜单，点关闭走 on_window_should_close。
+    /// Windows / Linux CSD 右上角的最小化、最大化/还原、关闭按钮。
+    /// 交给系统的 WindowControlArea：悬停最大化会出分屏菜单，点关闭走 on_window_should_close。
     fn window_controls(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let p = theme::current(cx);
         let hover_bg = p.active;
         let close_bg = 0xe81123;
+        let windows = cfg!(target_os = "windows");
+        let caps = window.window_controls();
+        let show_min = windows || caps.minimize;
+        let show_max = windows || caps.maximize;
         let control = |id: &'static str, icon_name: gpui_component::IconName, area: WindowControlArea, close: bool| {
             let base_fg = p.text_2;
             row()
@@ -1104,8 +1111,12 @@ impl AppView {
         row()
             .flex_none()
             .h_full()
-            .child(control("win-min", gpui_component::IconName::WindowMinimize, WindowControlArea::Min, false))
-            .child(control("win-max", max_icon, WindowControlArea::Max, false))
+            .when(show_min, |this| {
+                this.child(control("win-min", gpui_component::IconName::WindowMinimize, WindowControlArea::Min, false))
+            })
+            .when(show_max, |this| {
+                this.child(control("win-max", max_icon, WindowControlArea::Max, false))
+            })
             .child(control("win-close", gpui_component::IconName::WindowClose, WindowControlArea::Close, true))
     }
 }
@@ -1117,7 +1128,7 @@ impl Render for AppView {
             Some(session) => self.session_page(session, window, cx).into_any_element(),
             None => self.home_page(cx).into_any_element(),
         };
-        let family = if cfg!(target_os = "macos") {
+        let family = if cfg!(any(target_os = "macos", target_os = "linux")) {
             ".SystemUIFont"
         } else {
             "Microsoft YaHei UI"

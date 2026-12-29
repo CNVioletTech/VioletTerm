@@ -10,7 +10,13 @@ use gpui_component::ThemeMode;
 use std::borrow::Cow;
 
 /// 命令、路径这些要一个字一个字对得上的，用等宽字体。
-pub const MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" };
+pub const MONO: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(target_os = "linux") {
+    "DejaVu Sans Mono"
+} else {
+    "Consolas"
+};
 
 gpui_kit_assets::icon_assets!(
     Icons,

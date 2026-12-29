@@ -117,6 +117,7 @@ pub struct Copy {
     pub rdp_note: &'static str,
     pub rdp_mac_missing: &'static str,
     pub rdp_win_missing: &'static str,
+    pub rdp_linux_missing: &'static str,
     pub serial_no_files: &'static str,
     pub serial_no_monitor: &'static str,
 }
@@ -231,10 +232,13 @@ static ZH: Copy = Copy {
     serial_hint: "交换机 Console 常用参数：9600 bps、8 数据位、无校验、1 停止位。请先接好 USB 转串口线，并确认没有被其他软件占用。",
     #[cfg(target_os = "macos")]
     rdp_note: "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用 Microsoft Windows App 打开远程桌面，若客户端弹出凭据提示，请按提示登录。",
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     rdp_note: "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用系统自带远程桌面（mstsc.exe），已保存密码会以本机加密凭据传入。",
+    #[cfg(not(any(target_os = "macos", windows)))]
+    rdp_note: "密码只保存在系统钥匙串中，不会写进配置文件或命令行。连接时会调用本机 Remmina 或 FreeRDP 打开远程桌面，若客户端弹出凭据提示，请按提示登录。",
     rdp_mac_missing: "未检测到 Microsoft Windows App（原 Microsoft Remote Desktop）。请先前往 Mac App Store 免费安装「Windows App」，装好后再点连接。",
     rdp_win_missing: "找不到系统自带远程桌面程序（mstsc.exe），请确认系统已启用远程桌面客户端。",
+    rdp_linux_missing: "未检测到 Remmina 或 FreeRDP（xfreerdp3 / xfreerdp / sdl-freerdp3 / sdl-freerdp）。请用系统包管理器安装 remmina 或 freerdp 后再点连接。",
     serial_no_files: "串口连接不支持远程文件管理",
     serial_no_monitor: "串口连接不支持服务器监控",
 };
@@ -349,10 +353,13 @@ static EN: Copy = Copy {
     serial_hint: "Common switch Console defaults: 9600 bps, 8 data bits, No parity, 1 stop bit. Plug in your USB-to-serial adapter and ensure no other app holds the port.",
     #[cfg(target_os = "macos")]
     rdp_note: "Passwords stay in your OS keychain, never in config files or CLI args. Launches Microsoft Windows App for remote desktop; sign in if prompted.",
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     rdp_note: "Passwords stay in your OS keychain, never in config files or CLI args. Launches Windows Remote Desktop (mstsc.exe) with locally encrypted credentials.",
+    #[cfg(not(any(target_os = "macos", windows)))]
+    rdp_note: "Passwords stay in your OS keychain, never in config files or CLI args. Launches local Remmina or FreeRDP for remote desktop; sign in if prompted.",
     rdp_mac_missing: "Microsoft Windows App (formerly Microsoft Remote Desktop) was not found. Install \"Windows App\" free from the Mac App Store, then try again.",
     rdp_win_missing: "Windows Remote Desktop (mstsc.exe) was not found. Ensure the system RDP client is available.",
+    rdp_linux_missing: "Remmina or FreeRDP (xfreerdp3 / xfreerdp / sdl-freerdp3 / sdl-freerdp) was not found. Install remmina or freerdp with your package manager, then try again.",
     serial_no_files: "Remote file management is not available for Serial connections",
     serial_no_monitor: "Server monitoring is not available for Serial connections",
 };
@@ -395,5 +402,6 @@ mod tests {
         }
         assert!(!ZH.banner_title.is_empty() && !EN.banner_title.is_empty());
         assert!(!ZH.rdp_note.is_empty() && !EN.rdp_note.is_empty());
+        assert!(!ZH.rdp_linux_missing.is_empty() && !EN.rdp_linux_missing.is_empty());
     }
 }

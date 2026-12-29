@@ -548,7 +548,15 @@ impl AppView {
         let host_context = if include_ctx {
             let env_label = match &session.kind {
                 SessionKind::Local { shell } => {
-                    let os = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
+                    let os = if cfg!(target_os = "macos") {
+                        "macOS"
+                    } else if cfg!(target_os = "linux") {
+                        "Linux"
+                    } else if cfg!(windows) {
+                        "Windows"
+                    } else {
+                        "Desktop"
+                    };
                     if shell.is_empty() {
                         match i18n::live() {
                             Lang::ZhCn => format!("本机终端（{os}）"),

@@ -430,7 +430,7 @@ impl AppView {
                             p.danger_text,
                         ))
                     });
-                let client_status = if cfg!(target_os = "macos") {
+                let client_status = if cfg!(any(target_os = "macos", target_os = "linux")) {
                     match form.rdp_client_found {
                         Some(name) => Some(
                             row()
@@ -450,10 +450,17 @@ impl AppView {
                                 .gap(px(5.))
                                 .child(icon("triangle-alert", 13.5, p.warn_text))
                                 .child(text(
-                                    i18n::tr(
-                                        "未检测到 Microsoft Windows App，连接前请先从 Mac App Store 安装",
-                                        "Microsoft Windows App not found — install it from the Mac App Store first",
-                                    ),
+                                    if cfg!(target_os = "macos") {
+                                        i18n::tr(
+                                            "未检测到 Microsoft Windows App，连接前请先从 Mac App Store 安装",
+                                            "Microsoft Windows App not found — install it from the Mac App Store first",
+                                        )
+                                    } else {
+                                        i18n::tr(
+                                            "未检测到 Remmina 或 FreeRDP，连接前请先用包管理器安装",
+                                            "Remmina or FreeRDP not found — install one with your package manager first",
+                                        )
+                                    },
                                     11.5,
                                     p.warn_text,
                                 )),

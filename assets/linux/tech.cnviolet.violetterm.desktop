@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=VioletTerm
+Name[zh_CN]=紫薇终端
+GenericName=SSH Terminal
+GenericName[zh_CN]=SSH 运维终端
+Comment=Cross-platform Rust + GPUI desktop SSH / SFTP / Telnet / Serial / RDP terminal
+Comment[zh_CN]=跨平台开源 Rust + GPUI 桌面 SSH / SFTP / Telnet / 串口 / RDP 运维终端
+Exec=violetterm
+Icon=tech.cnviolet.violetterm
+Terminal=false
+Categories=System;TerminalEmulator;Network;
+Keywords=ssh;sftp;telnet;serial;rdp;terminal;zmodem;trzsz;
+StartupWMClass=tech.cnviolet.violetterm
+StartupNotify=true

@@ -140,10 +140,16 @@ mod platform {
         | ((b'T' as libc::c_ulong) << 8)
         | 2;
 
-    struct OwnedFd(RawFd);
+    struct OwnedFd(RawFd, bool);
     impl Drop for OwnedFd {
         fn drop(&mut self) {
             if self.0 >= 0 {
+                if self.1 {
+                    unsafe {
+                        // Linux 下关闭 tty 时若对端仍持有 fd，TIOCEXCL 不会自动解除，需显式 TIOCNXCL。
+                        let _ = libc::ioctl(self.0, libc::TIOCNXCL as _);
+                    }
+                }
                 unsafe {
                     libc::close(self.0);
                 }
@@ -168,7 +174,7 @@ mod platform {
         }
         set_nonblock_cloexec(fds[0]);
         set_nonblock_cloexec(fds[1]);
-        Ok((OwnedFd(fds[0]), OwnedFd(fds[1])))
+        Ok((OwnedFd(fds[0], false), OwnedFd(fds[1], false)))
     }
 
     pub fn list_ports() -> Vec<SerialPortInfo> {
@@ -181,21 +187,30 @@ mod platform {
             #[cfg(target_os = "macos")]
             let matched = name.starts_with("cu.");
             #[cfg(not(target_os = "macos"))]
-            let matched = name.starts_with("ttyUSB")
-                || name.starts_with("ttyACM")
-                || name.starts_with("ttyS");
+            let matched = {
+                if name.starts_with("ttyS") {
+                    // Linux 内核默认暴露大量未接硬件的 ttyS* 占位节点，只保留真正有设备节点的串口。
+                    std::path::Path::new(&format!("/sys/class/tty/{name}/device")).exists()
+                } else {
+                    name.starts_with("ttyUSB")
+                        || name.starts_with("ttyACM")
+                        || name.starts_with("ttyAMA")
+                        || name.starts_with("rfcomm")
+                }
+            };
             if !matched {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
             let priority = if lower.contains("usb")
+                || lower.contains("acm")
                 || lower.contains("slab")
                 || lower.contains("wch")
                 || lower.contains("pl2303")
                 || lower.contains("ftdi")
             {
                 0
-            } else if lower.contains("bluetooth") {
+            } else if lower.contains("bluetooth") || lower.contains("rfcomm") {
                 2
             } else {
                 1
@@ -220,11 +235,19 @@ mod platform {
                 "Serial device not found. Check the cable and click Refresh.",
             )
             .into(),
-            Some(libc::EACCES) | Some(libc::EPERM) => i18n::tr(
-                "没有权限打开这个串口设备",
-                "Permission denied opening serial device",
-            )
-            .into(),
+            Some(libc::EACCES) | Some(libc::EPERM) => {
+                #[cfg(target_os = "macos")]
+                let msg = i18n::tr(
+                    "没有权限打开这个串口设备",
+                    "Permission denied opening serial device",
+                );
+                #[cfg(not(target_os = "macos"))]
+                let msg = i18n::tr(
+                    "没有权限打开串口设备（Linux 请将当前用户加入 dialout 或 uucp 组后重新登录：sudo usermod -aG dialout $USER）",
+                    "Permission denied opening serial device (on Linux, add your user to dialout or uucp and re-login: sudo usermod -aG dialout $USER)",
+                );
+                msg.into()
+            }
             Some(libc::EBUSY) => i18n::tr(
                 "串口已被其他程序占用，请先关闭占用的软件",
                 "Serial port is in use by another application. Close it and try again.",
@@ -278,7 +301,7 @@ mod platform {
         if raw < 0 {
             return Err(map_open_error(io::Error::last_os_error()));
         }
-        let fd = OwnedFd(raw);
+        let mut fd = OwnedFd(raw, false);
 
         // 确认是字符设备且是 TTY，绝不打开普通文件或命名管道。
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -294,8 +317,8 @@ mod platform {
         }
 
         // 获取独占访问，防止两个会话/进程同时读写同一个串口。
-        unsafe {
-            let _ = libc::ioctl(fd.0, libc::TIOCEXCL as _);
+        if unsafe { libc::ioctl(fd.0, libc::TIOCEXCL as _) } == 0 {
+            fd.1 = true;
         }
 
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };

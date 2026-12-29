@@ -43,8 +43,10 @@ jobs:
             exit 1
           fi
           rc_ver=$(sed -n 's/.*VALUE "FileVersion", "\([^"]*\)".*/\1/p' assets/windows.rc | head -1)
-          if [ "$rc_ver" != "$desktop_ver" ]; then
-            echo "Version mismatch: Cargo.toml=$desktop_ver assets/windows.rc=$rc_ver" >&2
+          rc_prod=$(sed -n 's/.*VALUE "ProductVersion", "\([^"]*\)".*/\1/p' assets/windows.rc | head -1)
+          nsis_ver=$(sed -n 's/^[[:space:]]*!define VERSION "\([^"]*\)".*/\1/p' scripts/windows/installer.nsi | head -1)
+          if [ "$rc_ver" != "$desktop_ver" ] || [ "$rc_prod" != "$desktop_ver" ] || [ "$nsis_ver" != "$desktop_ver" ]; then
+            echo "Version mismatch: Cargo.toml=$desktop_ver rc=$rc_ver/$rc_prod nsis=$nsis_ver" >&2
             exit 1
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
@@ -62,7 +64,7 @@ jobs:
           echo "version=$desktop_ver" >> "$GITHUB_OUTPUT"
 
   build-macos:
-    name: Package macOS ARM64 (.dmg)
+    name: Package macOS (ARM64 & Intel x64)
     needs: meta
     runs-on: macos-latest
     env:
@@ -82,13 +84,64 @@ jobs:
           cargo fetch --locked
           cargo test --locked
 
-      - name: Build and package macOS DMG (no selftest)
+      - name: Build and package macOS ARM64 DMG (no selftest)
         run: ./scripts/package-mac.sh "${{ github.workspace }}/dist"
+
+      - name: Build and package macOS Intel x64 DMG (no selftest)
+        env:
+          TARGET: x86_64-apple-darwin
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo fetch --locked --target x86_64-apple-darwin
+          ./scripts/package-mac.sh "${{ github.workspace }}/dist"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-arm64
-          path: dist/VioletTerm-*-arm64.dmg
+          name: macos-universal-artifacts
+          path: |
+            dist/VioletTerm-*-arm64.dmg
+            dist/VioletTerm-*-x64.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Package Linux x86_64 (.deb + .tar.gz)
+    needs: meta
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libvulkan-dev \
+            openssh-sftp-server dpkg-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch dependencies & run Linux tests
+        run: |
+          cargo fetch --locked
+          cargo test --locked
+
+      - name: Build and package Linux .deb & .tar.gz (no selftest)
+        run: ./scripts/package-linux.sh "${{ github.workspace }}/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/VioletTerm-*-linux-x86_64.deb
+            dist/VioletTerm-*-linux-x86_64.tar.gz
           if-no-files-found: error
 
   build-windows:
@@ -234,7 +287,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [meta, build-macos, build-windows, build-server]
+    needs: [meta, build-macos, build-linux, build-windows, build-server]
     runs-on: ubuntu-latest
     permissions:
       contents: write

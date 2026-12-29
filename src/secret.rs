@@ -46,7 +46,7 @@ const SERVICE: &str = if cfg!(feature = "selftest") {
 } else {
     "violetterm"
 };
-const LEGACY_SERVICE: Option<&str> = if cfg!(feature = "selftest") {
+const LEGACY_SERVICE: Option<&str> = if cfg!(any(feature = "selftest", target_os = "linux")) {
     None
 } else {
     Some("ssh-tool")
@@ -208,7 +208,227 @@ fn use_system_store() -> Result<()> {
     keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
     #[cfg(target_os = "windows")]
     keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+    #[cfg(target_os = "linux")]
+    keyring_core::set_default_store(linux_store::Oo7Store::new()?);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux_store {
+    use keyring_core::{
+        Entry, Error, Result,
+        api::{Credential, CredentialApi, CredentialPersistence, CredentialStoreApi},
+    };
+    use std::{any::Any, collections::HashMap, sync::Arc};
+
+    const APP_ATTR: &str = "tech.cnviolet.violetterm";
+    const VENDOR: &str = "tech.cnviolet.violetterm.oo7";
+
+    #[derive(Clone)]
+    enum Backend {
+        Host,
+        #[cfg(test)]
+        File {
+            path: std::path::PathBuf,
+            secret: oo7::Secret,
+        },
+    }
+
+    impl Backend {
+        async fn open(&self) -> oo7::Result<oo7::Keyring> {
+            match self {
+                Self::Host => oo7::Keyring::new().await,
+                #[cfg(test)]
+                Self::File { path, secret } => {
+                    oo7::Keyring::sandboxed_with_path(path, secret.clone()).await
+                }
+            }
+        }
+    }
+
+    fn map_err(err: oo7::Error) -> Error {
+        Error::PlatformFailure(Box::new(err))
+    }
+
+    fn match_exact(
+        attrs: &HashMap<String, String>,
+        service: &str,
+        account: &str,
+    ) -> bool {
+        attrs.get("application").map(String::as_str) == Some(APP_ATTR)
+            && attrs.get("service").map(String::as_str) == Some(service)
+            && attrs.get("account").map(String::as_str) == Some(account)
+    }
+
+    async fn find_exact_items(
+        kr: &oo7::Keyring,
+        service: &str,
+        account: &str,
+    ) -> Result<Vec<oo7::Item>> {
+        let query = [
+            ("application", APP_ATTR),
+            ("service", service),
+            ("account", account),
+        ];
+        let items = kr.search_items(&query).await.map_err(map_err)?;
+        let mut matched = Vec::new();
+        for item in items {
+            let attrs = item.attributes().await.map_err(map_err)?;
+            if match_exact(&attrs, service, account) {
+                matched.push(item);
+            }
+        }
+        Ok(matched)
+    }
+
+    pub struct Oo7Store {
+        backend: Backend,
+        id: String,
+    }
+
+    impl Oo7Store {
+        pub fn new() -> Result<Arc<Self>> {
+            Ok(Arc::new(Self {
+                backend: Backend::Host,
+                id: "secret-service-oo7-0.7.3".into(),
+            }))
+        }
+
+        #[cfg(test)]
+        pub fn sandboxed(path: std::path::PathBuf, secret: oo7::Secret) -> Arc<Self> {
+            Arc::new(Self {
+                backend: Backend::File { path, secret },
+                id: "sandboxed-oo7-test".into(),
+            })
+        }
+    }
+
+    impl CredentialStoreApi for Oo7Store {
+        fn vendor(&self) -> String {
+            VENDOR.into()
+        }
+
+        fn id(&self) -> String {
+            self.id.clone()
+        }
+
+        fn build(
+            &self,
+            service: &str,
+            user: &str,
+            _modifiers: Option<&HashMap<&str, &str>>,
+        ) -> Result<Entry> {
+            if service.is_empty() {
+                return Err(Error::Invalid("service".into(), "cannot be empty".into()));
+            }
+            if user.is_empty() {
+                return Err(Error::Invalid("user".into(), "cannot be empty".into()));
+            }
+            let cred = Arc::new(Oo7Cred {
+                backend: self.backend.clone(),
+                service: service.to_string(),
+                account: user.to_string(),
+            });
+            Ok(Entry::new_with_credential(cred))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn persistence(&self) -> CredentialPersistence {
+            CredentialPersistence::UntilDelete
+        }
+    }
+
+    #[derive(Clone)]
+    struct Oo7Cred {
+        backend: Backend,
+        service: String,
+        account: String,
+    }
+
+    impl std::fmt::Debug for Oo7Cred {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Oo7Cred")
+                .field("service", &self.service)
+                .field("account", &self.account)
+                .finish()
+        }
+    }
+
+    impl CredentialApi for Oo7Cred {
+        fn set_secret(&self, secret: &[u8]) -> Result<()> {
+            futures::executor::block_on(async {
+                let kr = self.backend.open().await.map_err(map_err)?;
+                kr.unlock().await.map_err(map_err)?;
+                let attrs = [
+                    ("application", APP_ATTR),
+                    ("service", self.service.as_str()),
+                    ("account", self.account.as_str()),
+                ];
+                let label = format!("VioletTerm: {} ({})", self.service, self.account);
+                kr.create_item(&label, &attrs, oo7::Secret::blob(secret), true)
+                    .await
+                    .map_err(map_err)?;
+                Ok(())
+            })
+        }
+
+        fn get_secret(&self) -> Result<Vec<u8>> {
+            futures::executor::block_on(async {
+                let kr = self.backend.open().await.map_err(map_err)?;
+                kr.unlock().await.map_err(map_err)?;
+                let mut items = find_exact_items(&kr, &self.service, &self.account).await?;
+                match items.len() {
+                    0 => Err(Error::NoEntry),
+                    1 => {
+                        let item = items.pop().unwrap();
+                        if item.is_locked().await.unwrap_or(false) {
+                            item.unlock().await.map_err(map_err)?;
+                        }
+                        let sec = item.secret().await.map_err(map_err)?;
+                        Ok(sec.as_bytes().to_vec())
+                    }
+                    _ => Err(Error::Ambiguous(Vec::new())),
+                }
+            })
+        }
+
+        fn delete_credential(&self) -> Result<()> {
+            futures::executor::block_on(async {
+                let kr = self.backend.open().await.map_err(map_err)?;
+                kr.unlock().await.map_err(map_err)?;
+                let mut items = find_exact_items(&kr, &self.service, &self.account).await?;
+                match items.len() {
+                    0 => Err(Error::NoEntry),
+                    1 => items.pop().unwrap().delete().await.map_err(map_err),
+                    _ => Err(Error::Ambiguous(Vec::new())),
+                }
+            })
+        }
+
+        fn get_credential(&self) -> Result<Option<Arc<Credential>>> {
+            futures::executor::block_on(async {
+                let kr = self.backend.open().await.map_err(map_err)?;
+                kr.unlock().await.map_err(map_err)?;
+                let items = find_exact_items(&kr, &self.service, &self.account).await?;
+                match items.len() {
+                    0 => Err(Error::NoEntry),
+                    1 => Ok(None),
+                    _ => Err(Error::Ambiguous(Vec::new())),
+                }
+            })
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            Some((self.service.clone(), self.account.clone()))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +565,72 @@ mod tests {
             None
         );
 
+        if let Some(prev) = prev {
+            keyring_core::set_default_store(prev);
+        } else {
+            keyring_core::unset_default_store();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_oo7_store_roundtrip_and_isolation() {
+        let _guard = KEYCHAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = keyring_core::get_default_store();
+
+        let dir = std::env::temp_dir().join(format!(
+            "vt-oo7-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = linux_store::Oo7Store::sandboxed(
+            dir.join("keyring.db"),
+            oo7::Secret::blob([0x42u8; 64]),
+        );
+        keyring_core::set_default_store(store);
+
+        let svc = "vt-oo7-svc";
+        let acct_a = "password ops@[alpha.example]:22";
+        let acct_b = "password ops@[beta.example]:22";
+
+        // 缺失返回 None，不报错。
+        assert_eq!(Slot::read_with_fallback(svc, None, acct_a, false).unwrap(), None);
+        // 写入并读回（含中文与特殊符号）。
+        Slot::entry_raw_opts(svc, acct_a, false)
+            .unwrap()
+            .set_password("秘密!@#123")
+            .unwrap();
+        assert_eq!(
+            Slot::read_with_fallback(svc, None, acct_a, false)
+                .unwrap()
+                .as_deref(),
+            Some("秘密!@#123")
+        );
+        // 不同账号严格隔离。
+        assert_eq!(Slot::read_with_fallback(svc, None, acct_b, false).unwrap(), None);
+        // 覆盖写。
+        Slot::entry_raw_opts(svc, acct_a, false)
+            .unwrap()
+            .set_password("updated-secret")
+            .unwrap();
+        assert_eq!(
+            Slot::read_with_fallback(svc, None, acct_a, false)
+                .unwrap()
+                .as_deref(),
+            Some("updated-secret")
+        );
+        // 删除后读回 None。
+        Slot::delete_with_legacy(svc, None, acct_a, false).unwrap();
+        assert_eq!(Slot::read_with_fallback(svc, None, acct_a, false).unwrap(), None);
+        // 空 service / account 被拒绝。
+        assert!(Slot::entry_raw_opts("", acct_a, false).is_err());
+        assert!(Slot::entry_raw_opts(svc, "", false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
         if let Some(prev) = prev {
             keyring_core::set_default_store(prev);
         } else {

@@ -173,6 +173,8 @@ fn client_os_meta() -> String {
         "macOS".into()
     } else if cfg!(windows) {
         "Windows".into()
+    } else if cfg!(target_os = "linux") {
+        "Linux".into()
     } else {
         "Desktop".into()
     }

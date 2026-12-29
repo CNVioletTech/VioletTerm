@@ -68,6 +68,39 @@ jobs:
       - name: Run macOS unit tests
         run: cargo test --locked
 
+      - name: Check Intel macOS target compiles
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo check --locked --target x86_64-apple-darwin
+
+  linux:
+    name: Desktop (Linux x86_64)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libvulkan-dev \
+            openssh-sftp-server dpkg-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check selftest feature compiles
+        run: cargo check --locked --features selftest
+
+      - name: Run Linux unit tests
+        run: cargo test --locked
+
   windows:
     name: Desktop (Windows x64 GNU)
     runs-on: windows-latest

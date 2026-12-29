@@ -923,6 +923,20 @@ async fn show(
     Ok(())
 }
 
+/// Linux（Wayland / X11）暂不通过原生接口注入输入法事件，仅保留验收桩以保持 `--features selftest` 可编译。
+#[cfg(not(any(target_os = "macos", windows)))]
+mod ime {
+    use super::*;
+
+    pub(super) async fn check(
+        _view: &Entity<TerminalView>,
+        _shared: &Arc<Shared>,
+        _cx: &mut Cx,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// 用这台电脑上真的拼音输入法打字：模拟真实按键，让输入法自己拼、自己上屏。
 /// 只在我们的窗口在最前面时才按键，免得打到别的程序里。
 #[cfg(target_os = "windows")]
