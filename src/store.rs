@@ -1685,6 +1685,19 @@ pub fn sanitize_external_editor(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_download_dir(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.len() <= 512 {
+        cleaned
+    } else {
+        cleaned[..cleaned.floor_char_boundary(512)].to_string()
+    }
+}
+
 /// 用户自己调的东西。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1729,6 +1742,12 @@ pub struct Settings {
     /// 自定义本机外部编辑器路径或命令名（仅存本机，留空走系统默认）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub external_editor: String,
+    /// 终端 `sz`/`tsz` 下载时是否每次弹出目录选择框（默认直接存至默认下载目录）。
+    #[serde(default)]
+    pub term_ask_download_dir: bool,
+    /// 终端 `sz`/`tsz` 默认下载目录（仅存本机，留空回退系统下载目录）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub term_download_dir: String,
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
@@ -1781,6 +1800,8 @@ impl Default for Settings {
             local_bookmarks: Vec::new(),
             sftp_edit_mode: SftpEditMode::Builtin,
             external_editor: String::new(),
+            term_ask_download_dir: false,
+            term_download_dir: String::new(),
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
         }
@@ -1809,10 +1830,30 @@ impl Settings {
         }
         sanitize_bookmarks(&mut self.local_bookmarks);
         self.external_editor = sanitize_external_editor(&self.external_editor);
+        self.term_download_dir = sanitize_download_dir(&self.term_download_dir);
         self.sync.sanitize();
         self.ai.sanitize();
         if self.ai.mode == AiMode::Cloud && !self.sync.is_logged_in() {
             self.ai.mode = AiMode::Local;
+        }
+    }
+
+    pub fn effective_term_download_dir(&self) -> PathBuf {
+        let custom = self.term_download_dir.trim();
+        if !custom.is_empty() {
+            if custom == "~" {
+                return std::env::home_dir().unwrap_or_else(data_dir);
+            }
+            if let Some(rest) = custom.strip_prefix("~/").or_else(|| custom.strip_prefix("~\\"))
+                && let Some(home) = std::env::home_dir()
+            {
+                return home.join(rest);
+            }
+            PathBuf::from(custom)
+        } else {
+            dirs::download_dir()
+                .or_else(std::env::home_dir)
+                .unwrap_or_else(data_dir)
         }
     }
 
@@ -2554,6 +2595,8 @@ mod tests {
             local_bookmarks: Vec::new(),
             sftp_edit_mode: SftpEditMode::Builtin,
             external_editor: String::new(),
+            term_ask_download_dir: true,
+            term_download_dir: "/tmp/vt-dl".into(),
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);
@@ -2587,6 +2630,17 @@ mod tests {
             "/usr/bin/code"
         );
         assert!(sanitize_external_editor(&"a".repeat(600)).len() == 512);
+        assert!(!old.term_ask_download_dir && old.term_download_dir.is_empty());
+        assert_eq!(sanitize_download_dir("  /tmp/dl\r\n\x00 "), "/tmp/dl");
+        assert_eq!(sanitize_download_dir(&"b".repeat(600)).len(), 512);
+        let mut dl_custom = Settings::default();
+        dl_custom.term_ask_download_dir = true;
+        dl_custom.term_download_dir = "/tmp/vt-downloads".into();
+        dl_custom.save(&dir).unwrap();
+        let dl_loaded = Settings::open(&dir);
+        assert!(dl_loaded.term_ask_download_dir);
+        assert_eq!(dl_loaded.term_download_dir, "/tmp/vt-downloads");
+        assert_eq!(dl_loaded.effective_term_download_dir(), PathBuf::from("/tmp/vt-downloads"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

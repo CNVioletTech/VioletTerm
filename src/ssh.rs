@@ -1344,9 +1344,10 @@ async fn shell(
         };
         match message {
             Some(ChannelMsg::Data { data }) => {
-                osc_cwd.feed(&data, |cwd| shared.set_osc_cwd(cwd));
-                parser.advance(&mut *shared.term.lock(), &data);
-                shared.wake();
+                if !shared.has_active_transfer() {
+                    osc_cwd.feed(&data, |cwd| shared.set_osc_cwd(cwd));
+                }
+                shared.ingest_output(&mut parser, &data);
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
                 parser.advance(&mut *shared.term.lock(), &data);

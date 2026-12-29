@@ -314,6 +314,9 @@ impl TerminalView {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.shared.has_active_transfer() {
+            return;
+        }
         // Ctrl+L：让服务器那边的程序自己重画。
         self.type_bytes(vec![0x0c], cx);
         cx.emit(UserInput::Raw(&[0x0c]));
@@ -324,12 +327,16 @@ impl TerminalView {
         mode.contains(TermMode::ALT_SCREEN) || mode.intersects(TermMode::MOUSE_MODE)
     }
 
+    pub fn is_busy_for_inject(&self) -> bool {
+        self.is_fullscreen_or_mouse() || self.shared.has_active_transfer()
+    }
+
     /// 填一条快捷命令或 AI 建议命令，绝不替用户运行（剥除换行、控制与 BiDi 伪装字符）。
-    /// 返回填了没有：vim、top 等全屏或鼠标接管程序会把字母当成操作，那时不填。
+    /// 返回填了没有：vim、top 等全屏/鼠标接管程序或内联传文件期间安全拦截。
     pub fn fill_shortcut(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
         // 可能是在菜单里按回车选的，手还没松开。
         self.enter_down = false;
-        let free = !self.is_fullscreen_or_mouse();
+        let free = !self.is_busy_for_inject();
         if free {
             let safe = crate::ai::sanitize_terminal_line(line);
             if !safe.is_empty() {
@@ -342,7 +349,7 @@ impl TerminalView {
     /// 把“同步键盘”收到的输入按当前目标终端自己的 TermMode 独立编码并发送。
     /// 目标处于全屏/鼠标模式，或未开启括号粘贴却收到多行同步粘贴时，安全跳过并返回原因。
     pub fn apply_synced_input(&mut self, input: &UserInput, cx: &mut Context<Self>) -> SyncOutcome {
-        if self.is_fullscreen_or_mouse() {
+        if self.is_busy_for_inject() {
             return SyncOutcome::SkippedFullscreen;
         }
         self.enter_down = false;
@@ -383,7 +390,7 @@ impl TerminalView {
         if bytes.is_empty() {
             return true;
         }
-        if self.is_fullscreen_or_mouse() {
+        if self.is_busy_for_inject() {
             return false;
         }
         self.enter_down = false;
@@ -450,6 +457,9 @@ impl TerminalView {
     }
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if self.shared.has_active_transfer() {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.user_paste(&text, cx);
         }
@@ -530,6 +540,17 @@ impl TerminalView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // 内联文件传输进行中：屏蔽普通按键防污染协议流，仅放行 Esc / Ctrl+C 取消传输。
+        if self.shared.has_active_transfer() {
+            let is_cancel = event.keystroke.key == "escape"
+                || (event.keystroke.modifiers.control && event.keystroke.key == "c");
+            if is_cancel {
+                self.shared.cancel_active_transfer();
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         // 正在拼字时，回车、退格、方向键都归输入法管。
         if self.composing.is_some() {
             return;
@@ -647,11 +668,17 @@ impl TerminalView {
         let mode = self.mode();
         let times = lines.unsigned_abs() as usize;
         if mode.contains(TermMode::SGR_MOUSE) && mode.intersects(TermMode::MOUSE_MODE) {
+            if self.shared.has_active_transfer() {
+                return;
+            }
             let (cell, _) = self.cell_at(event.position, 0);
             let button = if lines > 0 { 64 } else { 65 };
             let report = format!("\x1b[<{button};{};{}M", cell.column.0 + 1, cell.line.0 + 1);
             self.send(report.repeat(times).into_bytes());
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            if self.shared.has_active_transfer() {
+                return;
+            }
             let arrow = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => "\x1bOA",
                 (true, false) => "\x1b[A",
@@ -995,6 +1022,11 @@ impl EntityInputHandler for TerminalView {
 
     /// 输入法被打断（比如切走窗口）：按系统习惯，拼到一半的内容直接上屏。
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.shared.has_active_transfer() {
+            self.composing = None;
+            cx.notify();
+            return;
+        }
         if let Some(composing) = self.composing.take() {
             if !composing.text.is_empty() {
                 let normalized = composing.text.replace("\r\n", "\r").replace('\n', "\r");
@@ -1005,6 +1037,9 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
+        if self.shared.has_active_transfer() {
+            return;
+        }
         if let Some(text) = item.text() {
             self.user_paste(&text, cx);
         }
@@ -1018,6 +1053,10 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.composing = None;
+        if self.shared.has_active_transfer() {
+            cx.notify();
+            return;
+        }
         if text.is_empty() {
             cx.notify();
         } else {
@@ -1100,6 +1139,13 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll))
             .on_action(cx.listener(|this, SendBytes(text): &SendBytes, _, cx| {
+                if this.shared.has_active_transfer() {
+                    if *text == "\x03" {
+                        this.shared.cancel_active_transfer();
+                    }
+                    cx.notify();
+                    return;
+                }
                 if this.composing.is_none() {
                     this.type_bytes(text.as_bytes().to_vec(), cx);
                     cx.emit(UserInput::Raw(text.as_bytes()));

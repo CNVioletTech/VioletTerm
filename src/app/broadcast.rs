@@ -154,7 +154,7 @@ impl AppView {
             && self.session(active_id).is_some_and(|s| {
                 s.supports_terminal()
                     && matches!(s.status, Status::Connected)
-                    && !s.view.read(cx).is_fullscreen_or_mouse()
+                    && !s.view.read(cx).is_busy_for_inject()
             })
     }
 
@@ -218,7 +218,7 @@ impl AppView {
                 s.supports_terminal()
                     && matches!(s.status, Status::Connected)
                     && self.broadcast.targets.contains(&s.id)
-                    && !s.view.read(cx).is_fullscreen_or_mouse()
+                    && !s.view.read(cx).is_busy_for_inject()
             })
             .map(|s| s.id)
             .collect()
@@ -239,7 +239,7 @@ impl AppView {
             && self.session(id).is_some_and(|s| {
                 s.supports_terminal()
                     && matches!(s.status, Status::Connected)
-                    && !s.view.read(cx).is_fullscreen_or_mouse()
+                    && !s.view.read(cx).is_busy_for_inject()
             })
     }
 
@@ -916,7 +916,7 @@ impl AppView {
             let sid = s.id;
             let connected = matches!(s.status, Status::Connected);
             let checked = connected && self.broadcast.targets.contains(&sid);
-            let fullscreen = checked && s.view.read(cx).is_fullscreen_or_mouse();
+            let fullscreen = checked && s.view.read(cx).is_busy_for_inject();
             let is_current = active_id == Some(sid);
             let title = s.title().to_string();
             let note = if !connected {

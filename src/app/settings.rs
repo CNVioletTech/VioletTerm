@@ -45,11 +45,13 @@ pub(super) struct Prefs {
     pub tab: SettingsTab,
     pub fp_search: Entity<InputState>,
     pub ext_editor: Entity<InputState>,
+    pub term_dl_dir: Entity<InputState>,
     pub known_hosts: Vec<KnownHostEntry>,
     pub slider: Entity<SliderState>,
     _slider: Subscription,
     _fp_search: Subscription,
     _ext_editor: Subscription,
+    _term_dl_dir: Subscription,
 }
 
 impl AppView {
@@ -111,6 +113,26 @@ impl AppView {
                 cx.notify();
             }
         });
+        let dl_placeholder = dirs::download_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "~/Downloads".into());
+        let term_dl_dir = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved.term_download_dir.clone())
+                .placeholder(match i18n::live() {
+                    Lang::ZhCn => format!("留空默认保存到 {dl_placeholder}"),
+                    Lang::En => format!("Leave empty for default ({dl_placeholder})"),
+                })
+        });
+        let _term_dl_dir = cx.subscribe(&term_dl_dir, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(Dialog::Settings(prefs)) = &mut this.dialog
+            {
+                prefs.draft.term_download_dir =
+                    store::sanitize_download_dir(&input.read(cx).value());
+                cx.notify();
+            }
+        });
         let known_hosts = self.known.list().unwrap_or_default();
         self.dialog = Some(Dialog::Settings(Prefs {
             draft: saved.clone(),
@@ -118,11 +140,13 @@ impl AppView {
             tab,
             fp_search,
             ext_editor,
+            term_dl_dir,
             known_hosts,
             slider,
             _slider,
             _fp_search,
             _ext_editor,
+            _term_dl_dir,
         }));
         window.focus(&self.dialog_focus, cx);
         cx.notify();
@@ -191,6 +215,47 @@ impl AppView {
         };
         prefs.draft.sftp_edit_mode = mode;
         cx.notify();
+    }
+
+    pub(super) fn set_term_ask_download_dir(&mut self, ask: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.term_ask_download_dir = ask;
+        cx.notify();
+    }
+
+    pub(super) fn browse_term_download_dir(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                i18n::tr("选择终端默认下载目录", "Select Default Download Folder").into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.pop() else {
+                return;
+            };
+            let clean = store::sanitize_download_dir(&chosen.to_string_lossy());
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(Dialog::Settings(prefs)) = &mut this.dialog {
+                    prefs.draft.term_download_dir = clean.clone();
+                    let input = prefs.term_dl_dir.clone();
+                    input.update(cx, |state, cx| state.set_value(clean, window, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn browse_external_editor(
@@ -1151,6 +1216,144 @@ impl AppView {
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.browse_external_editor(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
+                    ),
+            )
+            .child(
+                text(
+                    i18n::tr(
+                        "终端内联传文件 (rz/sz · trzsz)",
+                        "Terminal File Transfer (rz/sz · trzsz)",
+                    ),
+                    13.,
+                    p.text,
+                )
+                .mt(px(2.))
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(
+                col()
+                    .gap(px(7.))
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(12.))
+                            .min_h(px(46.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(p.control_line))
+                            .bg(rgb(p.control))
+                            .child(icon("download", 17., p.primary))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        text(
+                                            i18n::tr("下载保存位置", "Download Destination"),
+                                            12.5,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(text(
+                                        i18n::tr(
+                                            "远端执行 sz / tsz 时直接存至默认目录或每次询问",
+                                            "Save directly or prompt for folder on sz / tsz",
+                                        ),
+                                        11.5,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(7.))
+                                    .bg(rgb(p.field))
+                                    .border_1()
+                                    .border_color(rgb(p.field_line))
+                                    .children(
+                                        [
+                                            (
+                                                "term-dl-default",
+                                                false,
+                                                i18n::tr("默认目录", "Default Folder"),
+                                            ),
+                                            (
+                                                "term-dl-ask",
+                                                true,
+                                                i18n::tr("每次询问", "Always Ask"),
+                                            ),
+                                        ]
+                                        .into_iter()
+                                        .map(|(id, ask, lbl)| {
+                                            let on = draft.term_ask_download_dir == ask;
+                                            row()
+                                                .id(id)
+                                                .h(px(24.))
+                                                .px(px(9.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .when(on, |r| {
+                                                    r.bg(rgb(p.card))
+                                                        .shadow(shadow(p.shadow_tab, 1., 3.))
+                                                })
+                                                .child(
+                                                    text(
+                                                        lbl,
+                                                        11.5,
+                                                        if on { p.primary } else { p.text_2 },
+                                                    )
+                                                    .font_weight(if on {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    }),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_term_ask_download_dir(ask, cx)
+                                                }))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(p.control_line))
+                            .bg(rgb(p.control))
+                            .child(
+                                text(
+                                    i18n::tr("默认下载目录", "Download Folder"),
+                                    12.,
+                                    p.text_2,
+                                )
+                                .flex_none()
+                                .w(px(96.)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    gpui::Styled::h(Input::new(&prefs.term_dl_dir), px(28.))
+                                        .font_family(MONO)
+                                        .text_size(px(11.5)),
+                                ),
+                            )
+                            .child(
+                                button("browse-term-dl", i18n::tr("浏览…", "Browse…"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_term_download_dir(window, cx)
                                     }))
                                     .build(p),
                             ),

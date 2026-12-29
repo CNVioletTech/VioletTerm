@@ -23,13 +23,16 @@ mod sync;
 mod sync_crypto;
 mod telnet;
 mod term;
+mod term_transfer;
 mod term_view;
 mod theme;
 mod totp;
 mod transfer;
 mod trash;
+mod trzsz;
 mod ui;
 mod update;
+mod zmodem;
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,

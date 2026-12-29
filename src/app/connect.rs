@@ -895,6 +895,11 @@ impl AppView {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
                         });
                     }
+                    if let Some((trigger, wire)) = redraw.take_pending_transfer() {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.start_inline_transfer(id, trigger, wire, window, cx);
+                        });
+                    }
                     if screen.update(cx, |_, cx| cx.notify()).is_err() {
                         break;
                     }
@@ -930,6 +935,10 @@ impl AppView {
             monitor: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1157,6 +1166,10 @@ impl AppView {
             monitor,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1239,6 +1252,10 @@ impl AppView {
             monitor: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1402,6 +1419,10 @@ impl AppView {
             monitor,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
             _view_sel,
             _view_input,
             _view_menu,
@@ -1565,6 +1586,11 @@ impl AppView {
                 if let Some(cwd) = redraw.take_osc_cwd() {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.on_terminal_osc_cwd(id, cwd, window, cx);
+                    });
+                }
+                if let Some((trigger, wire)) = redraw.take_pending_transfer() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.start_inline_transfer(id, trigger, wire, window, cx);
                     });
                 }
                 if screen.update(cx, |_, cx| cx.notify()).is_err() {

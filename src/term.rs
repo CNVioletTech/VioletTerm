@@ -169,12 +169,14 @@ impl EventListener for Listener {
 pub struct Shared {
     pub term: FairMutex<Term<Listener>>,
     size: Mutex<TermSize>,
-    dirty: AtomicBool,
+    dirty: Arc<AtomicBool>,
     /// 内容每变一次加一，查找结果靠它判断过没过时。
-    revision: AtomicUsize,
+    revision: Arc<AtomicUsize>,
     osc52: Arc<Mutex<Option<String>>>,
     osc_cwd: Mutex<Option<String>>,
     osc_cwd_seq: AtomicU64,
+    transfer_router: crate::term_transfer::StreamRouter,
+    transfer_state: Arc<crate::term_transfer::TransferState>,
     commands: Arc<Mutex<mpsc::UnboundedSender<Command>>>,
     ui: Arc<Mutex<ui_mpsc::UnboundedSender<UiEvent>>>,
 }
@@ -192,6 +194,23 @@ impl Shared {
         let osc52 = Arc::new(Mutex::new(None));
         let commands = Arc::new(Mutex::new(commands));
         let ui = Arc::new(Mutex::new(ui));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let revision = Arc::new(AtomicUsize::new(0));
+        let transfer_state = Arc::new(crate::term_transfer::TransferState::new());
+        {
+            let ui_w = ui.clone();
+            let dirty_w = dirty.clone();
+            let rev_w = revision.clone();
+            transfer_state.set_wake(move || {
+                rev_w.fetch_add(1, Ordering::Relaxed);
+                if !dirty_w.swap(true, Ordering::AcqRel) {
+                    let _ = ui_w
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .unbounded_send(UiEvent::Wakeup);
+                }
+            });
+        }
         let listener = Listener {
             commands: commands.clone(),
             osc52: osc52.clone(),
@@ -200,14 +219,111 @@ impl Shared {
         Self {
             term: FairMutex::new(Term::new(config, &size, listener)),
             size: Mutex::new(size),
-            dirty: AtomicBool::new(false),
-            revision: AtomicUsize::new(0),
+            dirty,
+            revision,
             osc52,
             osc_cwd: Mutex::new(None),
             osc_cwd_seq: AtomicU64::new(0),
+            transfer_router: crate::term_transfer::StreamRouter::new(),
+            transfer_state,
             commands,
             ui,
         }
+    }
+
+    /// 将远端原始字节流送入协议嗅探器：普通字节直通终端，命中 `rz`/`sz`/`trz`/`tsz` 后分流至管道。
+    pub fn ingest_output(
+        &self,
+        parser: &mut alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >,
+        bytes: &[u8],
+    ) {
+        let mut wrote_term = false;
+        let triggered = self.transfer_router.ingest(bytes, |plain| {
+            if !plain.is_empty() {
+                let mut term = self.term.lock();
+                parser.advance(&mut *term, plain);
+                wrote_term = true;
+            }
+        });
+        if triggered || wrote_term {
+            self.wake();
+        }
+    }
+
+    /// 传输结束或取消后，把协议末尾残余的普通文本安全写回终端屏幕。
+    pub fn ingest_plain_tail(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        {
+            let mut term = self.term.lock();
+            parser.advance(&mut *term, bytes);
+        }
+        self.wake();
+    }
+
+    pub fn transfer_state(&self) -> Arc<crate::term_transfer::TransferState> {
+        self.transfer_state.clone()
+    }
+
+    pub fn has_active_transfer(&self) -> bool {
+        self.transfer_state.is_active() || self.transfer_router.has_active_pipe()
+    }
+
+    pub fn release_transfer_pipe_for(&self, tid: u64) {
+        if self.transfer_state.current_id().is_none_or(|cur| cur == tid) {
+            self.transfer_router.release_pipe();
+        }
+    }
+
+    pub fn cancel_active_transfer(&self) {
+        self.transfer_state.request_cancel();
+    }
+
+    pub fn abort_transfer_on_disconnect(&self) {
+        self.transfer_router.release_pipe();
+        self.transfer_state.abort_on_disconnect();
+    }
+
+    pub fn send_raw_bytes(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            let _ = self
+                .commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Command::Input(bytes));
+        }
+    }
+
+    /// 取出新检测到的内联传输请求及其有界双向管道。
+    pub fn take_pending_transfer(
+        &self,
+    ) -> Option<(
+        crate::term_transfer::TransferTrigger,
+        crate::term_transfer::WireChannel,
+    )> {
+        let (trigger, rx, queued, overflow) = self.transfer_router.take_pending()?;
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let cmds = self.commands.clone();
+        crate::ssh::runtime().spawn(async move {
+            while let Some(chunk) = out_rx.recv().await {
+                if cmds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(Command::Input(chunk))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut wire = crate::term_transfer::WireChannel::from_parts(rx, out_tx, queued, overflow);
+        wire.set_cancel_rx(self.transfer_state.cancel_rx());
+        Some((trigger, wire))
     }
 
     pub fn set_osc_cwd(&self, path: String) {
@@ -232,6 +348,7 @@ impl Shared {
     ) {
         *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = commands;
         *self.ui.lock().unwrap_or_else(|e| e.into_inner()) = ui;
+        self.abort_transfer_on_disconnect();
         self.dirty.store(false, Ordering::Release);
     }
 

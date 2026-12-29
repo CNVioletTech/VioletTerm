@@ -388,8 +388,7 @@ mod platform {
                         match master.read(&mut read_buf) {
                             Ok(0) => break 'io,
                             Ok(n) => {
-                                parser.advance(&mut *shared.term.lock(), &read_buf[..n]);
-                                shared.wake();
+                                shared.ingest_output(&mut parser, &read_buf[..n]);
                             }
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -849,10 +848,9 @@ mod platform {
                         Ok(n) => {
                             let deadline = {
                                 let mut p = parser.lock().unwrap();
-                                p.advance(&mut *read_shared.term.lock(), &buf[..n]);
+                                read_shared.ingest_output(&mut p, &buf[..n]);
                                 p.sync_timeout().sync_timeout()
                             };
-                            read_shared.wake();
                             if let Some(prev) = sync_timer.take() {
                                 prev.abort();
                             }

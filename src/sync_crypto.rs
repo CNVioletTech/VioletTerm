@@ -493,6 +493,8 @@ pub struct SyncedSettings {
     pub sftp_follow_terminal: bool,
     #[serde(default)]
     pub sftp_edit_mode: crate::store::SftpEditMode,
+    #[serde(default)]
+    pub term_ask_download_dir: bool,
     pub ai: AiConfig,
 }
 
@@ -520,6 +522,7 @@ impl SyncedSettings {
             sftp_show_hidden: s.sftp_show_hidden,
             sftp_follow_terminal: s.sftp_follow_terminal,
             sftp_edit_mode: s.sftp_edit_mode,
+            term_ask_download_dir: s.term_ask_download_dir,
             ai: s.ai.clone(),
         }
     }
@@ -544,6 +547,7 @@ impl SyncedSettings {
         dst.sftp_show_hidden = self.sftp_show_hidden;
         dst.sftp_follow_terminal = self.sftp_follow_terminal;
         dst.sftp_edit_mode = self.sftp_edit_mode;
+        dst.term_ask_download_dir = self.term_ask_download_dir;
         dst.ai = self.ai.clone();
         dst.ai.sanitize();
     }

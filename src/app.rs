@@ -25,6 +25,7 @@ pub mod selftest;
 mod session;
 mod settings;
 mod shortcuts;
+mod term_transfer;
 
 use crate::{
     i18n::{self, Lang},
@@ -183,6 +184,14 @@ struct Session {
     ai: AiPane,
     /// 非 OSC 7 Shell 执行 `cd` 后的延迟目录探测任务。
     cwd_probe: Option<Task<()>>,
+    /// 外部文件拖入空闲终端后弹出的快捷菜单状态。
+    pending_drop: Option<term_transfer::PendingTermDrop>,
+    /// 从拖拽菜单选择 `trz`/`rz` 上传后暂存的本地文件（20s 有效）。
+    staged_upload: Option<(Vec<std::path::PathBuf>, Instant)>,
+    /// 已手动关闭的终端内联传输卡片编号。
+    transfer_card_dismissed_id: u64,
+    /// 当前会话正在执行的终端内联传输 UI 收尾任务。
+    transfer_task: Option<Task<()>>,
     _view_sel: Subscription,
     _view_input: Subscription,
     _view_menu: Subscription,
@@ -254,12 +263,17 @@ impl Session {
 
     fn unfinished(&self, cx: &App) -> usize {
         self.files.as_ref().map_or(0, |files| files.read(cx).unfinished())
+            + usize::from(self.view.read(cx).shared_handle().has_active_transfer())
     }
 
     /// 断开了：文件和监控都放手，连接才真的关掉。
     fn let_go(&mut self, cx: &mut App) {
         self.link = None;
         self.pending_auth = None;
+        self.pending_drop = None;
+        self.staged_upload = None;
+        self.transfer_task = None;
+        self.view.read(cx).shared_handle().abort_transfer_on_disconnect();
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.disconnected(cx));
         }
@@ -625,6 +639,9 @@ impl AppView {
             }
             if session.pending_key.is_some() {
                 return self.answer_key(id, false, cx);
+            }
+            if session.pending_drop.is_some() {
+                return self.dismiss_term_drop(id, cx);
             }
         }
         if let Some(Dialog::Forwards(mgr)) = &self.dialog

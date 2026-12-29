@@ -496,11 +496,7 @@ pub fn connect(
                                 }
                             }
                             if !display.is_empty() {
-                                {
-                                    let mut term = shared.term.lock();
-                                    processor.advance(&mut *term, &display);
-                                }
-                                shared.wake();
+                                shared.ingest_output(&mut processor, &display);
                             }
                         }
                         Err(err) => {

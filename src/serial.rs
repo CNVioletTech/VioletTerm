@@ -543,11 +543,7 @@ mod platform {
                         libc::read(fd.0, read_buf.as_mut_ptr().cast(), read_buf.len())
                     };
                     if n > 0 {
-                        {
-                            let mut term = shared.term.lock();
-                            processor.advance(&mut *term, &read_buf[..n as usize]);
-                        }
-                        shared.wake();
+                        shared.ingest_output(&mut processor, &read_buf[..n as usize]);
                     } else if n == 0 {
                         let _ = ui.unbounded_send(Event::Failed(Failure::Lost(
                             i18n::tr("串口已断开", "Serial port disconnected").into(),
@@ -1018,11 +1014,7 @@ mod platform {
                     };
                     if ok != 0 {
                         if got > 0 {
-                            {
-                                let mut term = shared.term.lock();
-                                processor.advance(&mut *term, &read_buf[..got as usize]);
-                            }
-                            shared.wake();
+                            shared.ingest_output(&mut processor, &read_buf[..got as usize]);
                             continue;
                         }
                         // ReadIntervalTimeout = MAXDWORD 下缓冲区为空会立刻返回 0 字节，改等 1 字节触发事件。
@@ -1034,11 +1026,7 @@ mod platform {
                         };
                         if ok1 != 0 {
                             if got1 > 0 {
-                                {
-                                    let mut term = shared.term.lock();
-                                    processor.advance(&mut *term, &read_buf[..got1 as usize]);
-                                }
-                                shared.wake();
+                                shared.ingest_output(&mut processor, &read_buf[..got1 as usize]);
                             }
                             continue;
                         }
@@ -1152,11 +1140,7 @@ mod platform {
                         break;
                     }
                     if got > 0 {
-                        {
-                            let mut term = shared.term.lock();
-                            processor.advance(&mut *term, &read_buf[..got as usize]);
-                        }
-                        shared.wake();
+                        shared.ingest_output(&mut processor, &read_buf[..got as usize]);
                     }
                 } else if write_idx.is_some_and(|i| res == WAIT_OBJECT_0 + i) {
                     write_pending = false;

@@ -105,7 +105,7 @@ impl AppView {
                 && self.session(session).is_some_and(|s| {
                     s.supports_terminal()
                         && matches!(s.status, Status::Connected)
-                        && !s.view.read(cx).is_fullscreen_or_mouse()
+                        && !s.view.read(cx).is_busy_for_inject()
                 });
             if !source_ready {
                 self.warn(copy::get().shortcut_busy, window, cx);

@@ -124,7 +124,21 @@ impl AppView {
                 },
             )));
 
-        let (state, tone, back) = if session
+        let transfer_snap = session
+            .view
+            .read(cx)
+            .shared_handle()
+            .transfer_state()
+            .snapshot()
+            .filter(|s| s.id != session.transfer_card_dismissed_id);
+        let transferring = transfer_snap.as_ref().is_some_and(|s| s.phase.is_active());
+        let (state, tone, back) = if transferring {
+            (
+                i18n::tr("传输中", "Transferring"),
+                p.ok_text,
+                p.ok_soft,
+            )
+        } else if session
             .reconnect
             .as_ref()
             .is_some_and(|rc| !rc.paused && rc.remaining_secs > 0)
@@ -188,9 +202,12 @@ impl AppView {
             )
             .child(small(subtitle).flex_1().min_w_0().truncate())
             .when(in_terminal, |this| {
-                this.child(small(format!("{} × {}", size.cols, size.rows)))
-                    .child(small("UTF-8".into()))
-                    .child(small("xterm-256color".into()))
+                this.child(small(
+                    i18n::tr("rz/sz + trzsz 已就绪", "rz/sz + trzsz ready").into(),
+                ))
+                .child(small(format!("{} × {}", size.cols, size.rows)))
+                .child(small("UTF-8".into()))
+                .child(small("xterm-256color".into()))
             })
             .when(session.tab == Tab::Files && !sftp && self.settings.sftp_follow_terminal, |this| {
                 let remote_path = session
@@ -205,9 +222,22 @@ impl AppView {
                 this.child(small(lbl).max_w(px(320.)).truncate())
             });
         let synced_here = in_terminal && self.is_tab_live_synced(id, cx);
+        let drop_card = in_terminal
+            .then(|| session.pending_drop.as_ref())
+            .flatten()
+            .map(|drop| self.render_term_drop_menu(session, drop, cx));
+        let transfer_card = in_terminal
+            .then(|| transfer_snap.as_ref())
+            .flatten()
+            .map(|snap| self.render_term_transfer_card(session, snap, cx));
         let body = div().relative().flex_1().min_h_0();
         let body = match session.tab {
             Tab::Terminal if synced_here => body
+                .on_drop::<gpui::ExternalPaths>(cx.listener(
+                    move |this, paths: &gpui::ExternalPaths, window, cx| {
+                        this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
+                    },
+                ))
                 .child(
                     col()
                         .size_full()
@@ -222,7 +252,9 @@ impl AppView {
                                 .pl(px(14.))
                                 .pr(px(6.))
                                 .child(view)
-                                .children(self.find_bar(session, cx)),
+                                .children(self.find_bar(session, cx))
+                                .children(drop_card)
+                                .children(transfer_card),
                         ),
                 )
                 // 用浮层描边，避免切换同步时改变终端像素尺寸触发多余 SIGWINCH。
@@ -238,8 +270,15 @@ impl AppView {
                 .pt(px(8.))
                 .pl(px(14.))
                 .pr(px(6.))
+                .on_drop::<gpui::ExternalPaths>(cx.listener(
+                    move |this, paths: &gpui::ExternalPaths, window, cx| {
+                        this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
+                    },
+                ))
                 .child(view)
-                .children(self.find_bar(session, cx)),
+                .children(self.find_bar(session, cx))
+                .children(drop_card)
+                .children(transfer_card),
             Tab::Files => body.children(session.files.clone()),
             Tab::Monitor => match session.monitor.as_ref() {
                 Some(monitor) => match monitor.read(cx).trouble() {
