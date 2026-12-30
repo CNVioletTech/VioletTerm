@@ -187,8 +187,51 @@ impl AppView {
         had_sync && !self.broadcast.sync_keys
     }
 
+    #[allow(dead_code)]
     pub(super) fn broadcast_terminal_sessions(&self) -> Vec<&Session> {
         self.sessions.iter().filter(|s| s.supports_terminal()).collect()
+    }
+
+    pub(super) fn broadcast_terminal_panes(&self) -> Vec<(usize, usize, &Session)> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            let leaves = tab.tree.leaves();
+            let total = leaves.len();
+            for (idx, sid) in leaves.into_iter().enumerate() {
+                if let Some(s) = self.session(sid)
+                    && s.supports_terminal()
+                {
+                    out.push((idx + 1, total, s));
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn select_active_tab_panes_broadcast(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let ids: HashSet<usize> = tab
+            .tree
+            .leaves()
+            .into_iter()
+            .filter(|sid| {
+                self.session(*sid)
+                    .is_some_and(|s| s.supports_terminal() && matches!(s.status, Status::Connected))
+            })
+            .collect();
+        if !ids.is_empty() {
+            self.broadcast.targets = ids;
+        }
+        if self.prune_broadcast_targets(cx) {
+            self.refresh_broadcast_placeholder(window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn broadcast_connected_ids(&self) -> Vec<usize> {
@@ -536,7 +579,7 @@ impl AppView {
             return;
         }
         // 非 OSC 7 的默认 Linux Shell 兜底：开启「跟随终端」且在 SSH 终端按回车时，220ms 后静默探测新目录。
-        if self.settings.sftp_follow_terminal
+        if self.should_follow_terminal_cwd(source_id)
             && !self.has_modal()
             && let Some(session) = self.session(source_id)
             && session.host().is_some_and(|h| h.protocol == Protocol::Ssh)
@@ -569,7 +612,7 @@ impl AppView {
                     let probe = cx.spawn_in(window, async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(220)).await;
                         let _ = this.update_in(cx, |this, window, cx| {
-                            if !this.settings.sftp_follow_terminal {
+                            if !this.should_follow_terminal_cwd(source_id) {
                                 return;
                             }
                             let Some(session) = this.session(source_id) else {
@@ -823,7 +866,20 @@ impl AppView {
         let synced_names: Vec<String> = self
             .broadcast_runnable_ids(cx)
             .into_iter()
-            .filter_map(|id| self.session(id).map(|s| s.title().to_string()))
+            .filter_map(|id| {
+                let s = self.session(id)?;
+                if let Some(tab) = self.tab_of_session(id) {
+                    let leaves = tab.tree.leaves();
+                    if leaves.len() > 1 {
+                        let idx = leaves.iter().position(|&sid| sid == id).map_or(1, |i| i + 1);
+                        return Some(match i18n::live() {
+                            Lang::ZhCn => format!("{}·窗格{idx}", s.title()),
+                            Lang::En => format!("{}·#{idx}", s.title()),
+                        });
+                    }
+                }
+                Some(s.title().to_string())
+            })
             .collect();
         let n = synced_names.len();
         let joined = match i18n::live() {
@@ -887,13 +943,27 @@ impl AppView {
     pub(super) fn broadcast_bar(&self, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let sync_on = self.broadcast.sync_keys && self.active_source_ready_for_sync(cx);
-        let all_tabs = self.broadcast_terminal_sessions();
+        let tab_panes = self.broadcast_terminal_panes();
         let connected_total = self.broadcast_connected_ids().len();
         let selected_connected = self.broadcast_connected_selected_ids().len();
         let runnable = self.broadcast_runnable_ids(cx).len();
         let skipped = selected_connected.saturating_sub(runnable);
         let active_id = self.active_terminal_session_id();
-        let compact = all_tabs.len() >= 5;
+        let compact = tab_panes.len() >= 5;
+        let active_tab_connected_panes = self
+            .active_tab()
+            .map(|t| {
+                t.tree
+                    .leaves()
+                    .into_iter()
+                    .filter(|sid| {
+                        self.session(*sid).is_some_and(|s| {
+                            s.supports_terminal() && matches!(s.status, Status::Connected)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
 
         let count_text = if sync_on {
             match i18n::live() {
@@ -912,18 +982,25 @@ impl AppView {
             }
         };
 
-        let chip = |s: &Session| {
+        let chip = |s: &Session, pane_idx: usize, pane_total: usize| {
             let sid = s.id;
             let connected = matches!(s.status, Status::Connected);
             let checked = connected && self.broadcast.targets.contains(&sid);
             let fullscreen = checked && s.view.read(cx).is_busy_for_inject();
             let is_current = active_id == Some(sid);
-            let title = s.title().to_string();
+            let title = if pane_total > 1 {
+                match i18n::live() {
+                    Lang::ZhCn => format!("{} · 窗格{pane_idx}", s.title()),
+                    Lang::En => format!("{} · #{pane_idx}", s.title()),
+                }
+            } else {
+                s.title().to_string()
+            };
             let note = if !connected {
                 Some(i18n::tr("· 已断开", "· Offline"))
             } else if fullscreen {
                 Some(i18n::tr("· 跳过", "· Skip"))
-            } else if is_current && !compact {
+            } else if is_current && !compact && pane_total == 1 {
                 Some(i18n::tr("· 当前", "· Current"))
             } else {
                 None
@@ -983,7 +1060,7 @@ impl AppView {
                 })
                 .child(
                     text(title, if compact { 11. } else { 11.5 }, fg)
-                        .max_w(px(140.))
+                        .max_w(px(166.))
                         .truncate()
                         .when(checked, |this| this.font_weight(FontWeight::MEDIUM)),
                 )
@@ -1037,12 +1114,50 @@ impl AppView {
                     .min_w_0()
                     .gap(px(if compact { 4. } else { 5. }))
                     .overflow_x_scroll()
-                    .children(all_tabs.into_iter().map(chip)),
+                    .children(
+                        tab_panes
+                            .into_iter()
+                            .map(|(pane_idx, pane_total, s)| chip(s, pane_idx, pane_total)),
+                    ),
             )
             .child(
                 row()
                     .flex_none()
                     .gap(px(5.))
+                    .when(active_tab_connected_panes.len() > 1, |this| {
+                        let tab_all_on = active_tab_connected_panes
+                            .iter()
+                            .all(|sid| self.broadcast.targets.contains(sid));
+                        this.child(
+                            clickable(
+                                p,
+                                row()
+                                    .id("mexec-tab-panes")
+                                    .flex_none()
+                                    .h(px(25.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if tab_all_on {
+                                        p.primary
+                                    } else {
+                                        p.control_line
+                                    }))
+                                    .bg(rgb(if tab_all_on { p.active } else { p.control })),
+                            )
+                            .child(
+                                text(
+                                    i18n::tr("分屏全选", "Tab Panes"),
+                                    11.5,
+                                    if tab_all_on { p.primary } else { p.text_2 },
+                                )
+                                .font_weight(FontWeight::MEDIUM),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_active_tab_panes_broadcast(window, cx)
+                            })),
+                        )
+                    })
                     .child(
                         clickable(
                             p,

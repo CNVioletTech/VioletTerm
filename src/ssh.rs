@@ -144,6 +144,8 @@ pub enum Event {
     LocalStarted(String),
     /// 终端内容变了，该重画了。
     Wakeup,
+    /// 在已有 SSH 连接上复用通道打开新分屏被拒绝（如 MaxSessions 1），由界面无感回退为独立连接。
+    ReuseChannelDenied,
     Closed,
     Failed(Failure),
 }
@@ -746,6 +748,52 @@ pub fn connect_plan(
     });
 }
 
+/// 在已有 SSH 连接上复用多路通道秒开第二个终端窗格；若连接已断或服务端拒绝（如 MaxSessions 1）则回报 `ReuseChannelDenied`。
+pub fn connect_on_link(
+    link: Arc<Link>,
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    let events = ui.clone();
+    runtime().spawn(async move {
+        let gone = async {
+            while !ui.is_closed() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let work = async {
+            if link.is_closed() {
+                let _ = events.unbounded_send(Event::ReuseChannelDenied);
+                return None;
+            }
+            let channel = match tokio::time::timeout(
+                Duration::from_secs(PATIENCE),
+                link.handle().channel_open_session(),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = events.unbounded_send(Event::ReuseChannelDenied);
+                    return None;
+                }
+            };
+            Some(shell_on_channel(link, channel, shared, commands, events.clone()).await)
+        };
+        let end = tokio::select! {
+            end = work => end,
+            _ = gone => return,
+        };
+        if let Some(res) = end {
+            let _ = ui.unbounded_send(match res {
+                Ok(()) => Event::Closed,
+                Err(why) => Event::Failed(why),
+            });
+        }
+    });
+}
+
 /// 打开一条只用于端口转发的后台 SSH 连接（支持跳板机，不开终端也不探测 SFTP）。
 pub fn connect_tunnel_plan(
     mut plan: SshPlan,
@@ -1290,11 +1338,22 @@ async fn authenticate_hop(
 async fn shell(
     link: Arc<Link>,
     shared: Arc<Shared>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
 ) -> Result<(), Failure> {
     let lost = |err: russh::Error| Failure::Lost(err.to_string());
     let channel = link.handle().channel_open_session().await.map_err(lost)?;
+    shell_on_channel(link, channel, shared, commands, ui).await
+}
+
+async fn shell_on_channel(
+    link: Arc<Link>,
+    channel: Channel<client::Msg>,
+    shared: Arc<Shared>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) -> Result<(), Failure> {
+    let lost = |err: russh::Error| Failure::Lost(err.to_string());
     let size = shared.size();
     channel
         .request_pty(true, "xterm-256color", size.cols as u32, size.rows as u32, 0, 0, &[])

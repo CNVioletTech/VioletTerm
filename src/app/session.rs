@@ -1,8 +1,11 @@
-//! 会话页：终端、文件管理、监控三个页签，右上角工具和状态栏。快捷命令那一排在 shortcuts 里。
+//! 会话页：终端（支持单标签最多 4 个自由分屏窗格）、文件管理、监控三个页签，右上角工具和状态栏。快捷命令那一排在 shortcuts 里。
 
-use super::*;
+use super::{
+    tabs::{SplitAxis, SplitDrag, SplitNode},
+    *,
+};
 use crate::{copy, i18n::{self, Lang}, monitor::Trouble, theme};
-use gpui::{AnyElement, Div, FontWeight, Stateful};
+use gpui::{AnyElement, CursorStyle, Div, FontWeight, MouseButton, Stateful, canvas};
 use gpui_component::tooltip::Tooltip;
 
 fn disabled_tab(this: Stateful<Div>, note: &'static str) -> Stateful<Div> {
@@ -23,6 +26,24 @@ impl AppView {
         let view = session.view.clone();
         let finding = session.find.is_some();
         let in_terminal = session.tab == Tab::Terminal;
+        let tab_entry = self.tab_of_session(id);
+        let leaves = tab_entry
+            .map(|t| t.tree.leaves())
+            .unwrap_or_else(|| vec![id]);
+        let is_split = leaves.len() > 1;
+        let tab_id = tab_entry.map(|t| t.tab_id).unwrap_or(0);
+        let can_split = leaves.len() < MAX_SPLIT_PANES;
+
+        let any_term = leaves
+            .iter()
+            .any(|&sid| self.session(sid).is_some_and(|s| !s.is_sftp()));
+        let any_files = leaves
+            .iter()
+            .any(|&sid| self.session(sid).is_some_and(|s| s.supports_files()));
+        let any_monitor = leaves
+            .iter()
+            .any(|&sid| self.session(sid).is_some_and(|s| s.supports_monitor()));
+
         let tab = |id: &'static str, name: &str, label: &'static str, active: bool| {
             let tone = if active { p.primary } else { p.text_2 };
             row()
@@ -41,7 +62,9 @@ impl AppView {
         let telnet = session.is_telnet();
         let serial = session.is_serial();
         let c = copy::get();
-        let files_tip = if local {
+        let files_tip = if any_files {
+            None
+        } else if local {
             Some(c.local_no_files)
         } else if telnet {
             Some(c.telnet_no_files)
@@ -50,7 +73,9 @@ impl AppView {
         } else {
             None
         };
-        let monitor_tip = if local {
+        let monitor_tip = if any_monitor {
+            None
+        } else if local {
             Some(c.local_no_monitor)
         } else if sftp {
             Some(c.sftp_no_monitor)
@@ -61,16 +86,26 @@ impl AppView {
         } else {
             None
         };
+        let split_right_tip = if cfg!(target_os = "macos") {
+            i18n::tr("向右分屏 (⌘D)", "Split Right (⌘D)")
+        } else {
+            i18n::tr("向右分屏 (Ctrl+Shift+D)", "Split Right (Ctrl+Shift+D)")
+        };
+        let split_down_tip = if cfg!(target_os = "macos") {
+            i18n::tr("向下分屏 (⌘⇧D)", "Split Down (⌘⇧D)")
+        } else {
+            i18n::tr("向下分屏 (Alt+Shift+D)", "Split Down (Alt+Shift+D)")
+        };
         let tools = row()
             .h(px(48.))
             .flex_none()
             .min_w_0()
             .overflow_x_hidden()
             .px(px(14.))
-            .gap(px(6.))
+            .gap(px(5.))
             .border_b_1()
             .border_color(rgb(p.line))
-            .child(if sftp {
+            .child(if !any_term {
                 disabled_tab(tab("t-term", "square-terminal", i18n::tr("终端", "Terminal"), false), c.sftp_no_term)
             } else {
                 clickable(p, tab("t-term", "square-terminal", i18n::tr("终端", "Terminal"), in_terminal)).on_click(
@@ -98,8 +133,49 @@ impl AppView {
             .child(div().flex_1())
             // 这几个是终端的工具，在别的页签里收起来。
             .when(in_terminal, |this| {
-                this.children(self.terminal_tools(id, finding, &view, cx))
-                    .child(self.broadcast_tool_button(cx))
+                this.child(
+                    clickable(
+                        p,
+                        icon_button_in(p, "t-split-h", "columns-2", 15.5, is_split),
+                    )
+                    .when(!can_split, |b| b.opacity(0.45).cursor_not_allowed())
+                    .tooltip(move |window, cx| Tooltip::new(split_right_tip).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.split_pane_same(id, SplitAxis::Horizontal, window, cx)
+                    })),
+                )
+                .child(
+                    clickable(p, icon_button(p, "t-split-v", "rows-2", 15.5))
+                        .when(!can_split, |b| b.opacity(0.45).cursor_not_allowed())
+                        .tooltip(move |window, cx| Tooltip::new(split_down_tip).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.split_pane_same(id, SplitAxis::Vertical, window, cx)
+                        })),
+                )
+                .child(
+                    clickable(p, icon_button(p, "t-split-pick", "split", 15.5))
+                        .when(!can_split, |b| b.opacity(0.45).cursor_not_allowed())
+                        .tooltip(|window, cx| {
+                            Tooltip::new(i18n::tr("在分屏打开其他主机…", "Split with Host…")).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if !can_split {
+                                return;
+                            }
+                            this.open_menu(
+                                Owner::SplitPicker {
+                                    tab_id,
+                                    target_sid: id,
+                                    axis: SplitAxis::Horizontal,
+                                },
+                                At::Button(event.position()),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .children(self.terminal_tools(id, finding, &view, cx))
+                .child(self.broadcast_tool_button(cx))
             })
             .when(session.supports_forwards(), |this| {
                 let host_id = session.host().map(|h| h.id);
@@ -181,7 +257,25 @@ impl AppView {
                 Lang::En => format!(" · via {}", jh.name),
             })
             .unwrap_or_default();
-        let subtitle = format!("{}{jump_suffix}", session.subtitle());
+        let pane_pos = leaves.iter().position(|&sid| sid == id).map_or(1, |i| i + 1);
+        let subtitle = if in_terminal && is_split {
+            match i18n::live() {
+                Lang::ZhCn => format!(
+                    "焦点窗格 {pane_pos}/{}：{}{}（上限 {MAX_SPLIT_PANES} 窗格 · 拖分隔线调比例）",
+                    leaves.len(),
+                    session.subtitle(),
+                    jump_suffix
+                ),
+                Lang::En => format!(
+                    "Pane {pane_pos}/{}: {}{} (max {MAX_SPLIT_PANES} · drag divider to resize)",
+                    leaves.len(),
+                    session.subtitle(),
+                    jump_suffix
+                ),
+            }
+        } else {
+            format!("{}{jump_suffix}", session.subtitle())
+        };
         let size = view.read(cx).size();
         let small = |content: String| text(content, 11.5, p.text_3);
         let status = row()
@@ -221,72 +315,124 @@ impl AppView {
                 };
                 this.child(small(lbl).max_w(px(320.)).truncate())
             });
-        let synced_here = in_terminal && self.is_tab_live_synced(id, cx);
-        let drop_card = in_terminal
-            .then(|| session.pending_drop.as_ref())
-            .flatten()
-            .map(|drop| self.render_term_drop_menu(session, drop, cx));
-        let transfer_card = in_terminal
-            .then(|| transfer_snap.as_ref())
-            .flatten()
-            .map(|snap| self.render_term_transfer_card(session, snap, cx));
-        let body = div().relative().flex_1().min_h_0();
+
+        let any_synced = in_terminal
+            && leaves
+                .iter()
+                .any(|&sid| self.is_tab_live_synced(sid, cx));
+
         let body = match session.tab {
-            Tab::Terminal if synced_here => body
-                .on_drop::<gpui::ExternalPaths>(cx.listener(
-                    move |this, paths: &gpui::ExternalPaths, window, cx| {
-                        this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
+            Tab::Terminal if is_split => {
+                let tree_el = tab_entry
+                    .map(|entry| {
+                        self.render_split_node(
+                            tab_id,
+                            &entry.tree,
+                            &leaves,
+                            entry.focused,
+                            can_split,
+                            cx,
+                        )
+                    })
+                    .unwrap_or_else(|| div().flex_1().into_any_element());
+                col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(p.page))
+                    .when(any_synced, |this| this.child(self.sync_keys_banner(cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .p(px(6.))
+                            .child(tree_el),
+                    )
+                    .into_any_element()
+            }
+            Tab::Terminal => {
+                let synced_here = self.is_tab_live_synced(id, cx);
+                let drop_card = session
+                    .pending_drop
+                    .as_ref()
+                    .map(|drop| self.render_term_drop_menu(session, drop, cx));
+                let transfer_card = transfer_snap
+                    .as_ref()
+                    .map(|snap| self.render_term_transfer_card(session, snap, cx));
+                let base = div().relative().flex_1().min_h_0();
+                if synced_here {
+                    base.on_drop::<gpui::ExternalPaths>(cx.listener(
+                        move |this, paths: &gpui::ExternalPaths, window, cx| {
+                            this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
+                        },
+                    ))
+                    .child(
+                        col()
+                            .size_full()
+                            .child(self.sync_keys_banner(cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .bg(rgb(p.term_bg))
+                                    .pt(px(8.))
+                                    .pl(px(14.))
+                                    .pr(px(6.))
+                                    .child(view)
+                                    .children(self.find_bar(session, cx))
+                                    .children(drop_card)
+                                    .children(transfer_card),
+                            ),
+                    )
+                    // 用浮层描边，避免切换同步时改变终端像素尺寸触发多余 SIGWINCH。
+                    .child(div().absolute().inset_0().border_2().border_color(rgb(p.warn)))
+                    .children(self.notice(session, cx))
+                    .into_any_element()
+                } else {
+                    base.bg(rgb(p.term_bg))
+                        .pt(px(8.))
+                        .pl(px(14.))
+                        .pr(px(6.))
+                        .on_drop::<gpui::ExternalPaths>(cx.listener(
+                            move |this, paths: &gpui::ExternalPaths, window, cx| {
+                                this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
+                            },
+                        ))
+                        .child(view)
+                        .children(self.find_bar(session, cx))
+                        .children(drop_card)
+                        .children(transfer_card)
+                        .children(self.notice(session, cx))
+                        .into_any_element()
+                }
+            }
+            Tab::Files => div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .children(session.files.clone())
+                .children(self.notice(session, cx))
+                .into_any_element(),
+            Tab::Monitor => {
+                let inner = match session.monitor.as_ref() {
+                    Some(monitor) => match monitor.read(cx).trouble() {
+                        Some(why) => Some(self.no_monitor(session, why, cx).into_any_element()),
+                        None => Some(monitor.clone().into_any_element()),
                     },
-                ))
-                .child(
-                    col()
-                        .size_full()
-                        .child(self.sync_keys_banner(cx))
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .bg(rgb(p.term_bg))
-                                .pt(px(8.))
-                                .pl(px(14.))
-                                .pr(px(6.))
-                                .child(view)
-                                .children(self.find_bar(session, cx))
-                                .children(drop_card)
-                                .children(transfer_card),
-                        ),
-                )
-                // 用浮层描边，避免切换同步时改变终端像素尺寸触发多余 SIGWINCH。
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(rgb(p.warn)),
-                ),
-            Tab::Terminal => body
-                .bg(rgb(p.term_bg))
-                .pt(px(8.))
-                .pl(px(14.))
-                .pr(px(6.))
-                .on_drop::<gpui::ExternalPaths>(cx.listener(
-                    move |this, paths: &gpui::ExternalPaths, window, cx| {
-                        this.on_terminal_external_drop(id, paths.paths().to_vec(), window, cx);
-                    },
-                ))
-                .child(view)
-                .children(self.find_bar(session, cx))
-                .children(drop_card)
-                .children(transfer_card),
-            Tab::Files => body.children(session.files.clone()),
-            Tab::Monitor => match session.monitor.as_ref() {
-                Some(monitor) => match monitor.read(cx).trouble() {
-                    Some(why) => body.child(self.no_monitor(session, why, cx)),
-                    None => body.child(monitor.clone()),
-                },
-                None => body,
-            },
+                    None => None,
+                };
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .children(inner)
+                    .children(self.notice(session, cx))
+                    .into_any_element()
+            }
         };
 
         let main_col = col()
@@ -295,12 +441,26 @@ impl AppView {
             .min_h_0()
             .bg(rgb(p.card))
             .child(tools)
-            .child(body.children(self.notice(session, cx)))
+            .child(body)
             .when(in_terminal && self.broadcast.open, |this| {
                 this.child(self.broadcast_bar(cx))
             })
             .when(in_terminal, |this| this.child(self.shortcut_bar(id, cx)))
             .child(status);
+
+        // 任一分屏窗格在后台握手时触发指纹确认或 2FA 弹窗，优先展示当前焦点窗格。
+        let modal_session = {
+            let mut order = vec![id];
+            for &sid in &leaves {
+                if sid != id {
+                    order.push(sid);
+                }
+            }
+            order.into_iter().find_map(|sid| {
+                self.session(sid)
+                    .filter(|s| s.pending_key.is_some() || s.pending_auth.is_some())
+            })
+        };
 
         div()
             .relative()
@@ -310,25 +470,417 @@ impl AppView {
             .bg(rgb(p.card))
             .child(main_col)
             .when(session.ai.open, |this| this.child(self.ai_drawer(session, window, cx)))
-            .children(session.pending_key.as_ref().and_then(|pending| {
+            .children(modal_session.and_then(|ms| {
+                let mid = ms.id;
+                let pending = ms.pending_key.as_ref()?;
                 let server = if !pending.server.is_empty() {
                     pending.server.clone()
                 } else {
-                    let host = session.host()?;
+                    let host = ms.host()?;
                     format!("{}:{}", host.addr, host.port)
                 };
                 Some(self.key_dialog(server, pending, cx, move |this, trust, cx| {
-                    this.answer_key(id, trust, cx)
+                    this.answer_key(mid, trust, cx)
                 }))
             }))
-            .children(session.pending_auth.as_ref().map(|auth| {
-                self.auth_dialog(
+            .children(modal_session.and_then(|ms| {
+                let mid = ms.id;
+                let auth = ms.pending_auth.as_ref()?;
+                Some(self.auth_dialog(
                     auth,
                     cx,
-                    move |this, window, cx| this.submit_session_auth(id, window, cx),
-                    move |this, window, cx| this.cancel_session_auth(id, window, cx),
-                )
+                    move |this, window, cx| this.submit_session_auth(mid, window, cx),
+                    move |this, window, cx| this.cancel_session_auth(mid, window, cx),
+                ))
             }))
+    }
+
+    fn render_split_node(
+        &self,
+        tab_id: usize,
+        node: &SplitNode,
+        leaves: &[usize],
+        focused_sid: usize,
+        can_split: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme::current(cx);
+        match node {
+            SplitNode::Leaf(pane_id) => {
+                self.render_split_pane(tab_id, *pane_id, leaves, focused_sid, can_split, cx)
+            }
+            SplitNode::Branch {
+                id: branch_id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let branch_id = *branch_id;
+                let axis = *axis;
+                let ratio = *ratio;
+                let first_el =
+                    self.render_split_node(tab_id, first, leaves, focused_sid, can_split, cx);
+                let second_el =
+                    self.render_split_node(tab_id, second, leaves, focused_sid, can_split, cx);
+                let bounds_map = self.branch_bounds.clone();
+                let dragging = self
+                    .split_drag
+                    .is_some_and(|d| d.tab_id == tab_id && d.branch_id == branch_id);
+                let pill_rest = if dragging { p.primary } else { p.control_line };
+                let pill_hover = p.primary;
+
+                let divider = match axis {
+                    SplitAxis::Horizontal => row()
+                        .id(("split-div", branch_id))
+                        .flex_none()
+                        .w(px(7.))
+                        .h_full()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeColumn)
+                        .hover(move |s| s.bg(gpui::rgba((pill_hover & 0x00ff_ffff) << 8 | 0x20)))
+                        .child(div().w(px(3.)).h(px(38.)).rounded(px(2.)).bg(rgb(pill_rest)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.reset_split_ratio(tab_id, branch_id, cx);
+                                } else {
+                                    this.split_drag = Some(SplitDrag {
+                                        tab_id,
+                                        branch_id,
+                                        axis,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    SplitAxis::Vertical => col()
+                        .id(("split-div", branch_id))
+                        .flex_none()
+                        .h(px(7.))
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeRow)
+                        .hover(move |s| s.bg(gpui::rgba((pill_hover & 0x00ff_ffff) << 8 | 0x20)))
+                        .child(div().h(px(3.)).w(px(44.)).rounded(px(2.)).bg(rgb(pill_rest)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.reset_split_ratio(tab_id, branch_id, cx);
+                                } else {
+                                    this.split_drag = Some(SplitDrag {
+                                        tab_id,
+                                        branch_id,
+                                        axis,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                };
+
+                let first_wrap = div()
+                    .flex()
+                    .when(axis == SplitAxis::Horizontal, |d| d.h_full())
+                    .when(axis == SplitAxis::Vertical, |d| d.w_full())
+                    .flex_basis(px(0.))
+                    .flex_grow(ratio)
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(first_el);
+                let second_wrap = div()
+                    .flex()
+                    .when(axis == SplitAxis::Horizontal, |d| d.h_full())
+                    .when(axis == SplitAxis::Vertical, |d| d.w_full())
+                    .flex_basis(px(0.))
+                    .flex_grow((1.0 - ratio).max(0.05))
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(second_el);
+
+                let container = match axis {
+                    // 不能用 row()：row() 自带 items_center()，会把左右分屏窗格的高度压扁成标题栏高度！
+                    SplitAxis::Horizontal => div().flex().flex_1().size_full().min_w_0().min_h_0(),
+                    SplitAxis::Vertical => {
+                        div().flex().flex_col().flex_1().size_full().min_w_0().min_h_0()
+                    }
+                };
+                container
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                bounds_map.borrow_mut().insert(branch_id, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(first_wrap)
+                    .child(divider)
+                    .child(second_wrap)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_split_pane(
+        &self,
+        _tab_id: usize,
+        pane_id: usize,
+        leaves: &[usize],
+        focused_sid: usize,
+        can_split: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme::current(cx);
+        let Some(pane) = self.session(pane_id) else {
+            return div().flex_1().into_any_element();
+        };
+        let is_focused = pane_id == focused_sid;
+        let synced_here = self.is_tab_live_synced(pane_id, cx);
+        let checked_broadcast = self.broadcast.open
+            && matches!(pane.status, Status::Connected)
+            && self.broadcast.targets.contains(&pane_id);
+        let idx_1 = leaves.iter().position(|&sid| sid == pane_id).map_or(1, |i| i + 1);
+        let transfer_snap = pane
+            .view
+            .read(cx)
+            .shared_handle()
+            .transfer_state()
+            .snapshot()
+            .filter(|s| s.id != pane.transfer_card_dismissed_id);
+        let drop_card = pane
+            .pending_drop
+            .as_ref()
+            .map(|drop| self.render_term_drop_menu(pane, drop, cx));
+        let transfer_card = transfer_snap
+            .as_ref()
+            .map(|snap| self.render_term_transfer_card(pane, snap, cx));
+        let bounds_map = self.pane_bounds.clone();
+
+        let status_dot = match pane.status {
+            Status::Connected => p.ok,
+            Status::Connecting => p.warn,
+            Status::Closed => p.idle,
+            Status::Failed(_) => p.danger,
+        };
+        let pane_label = if pane.is_local() {
+            pane.subtitle()
+        } else {
+            match pane.host() {
+                Some(h) => format!("{} · {}", h.name, h.addr),
+                None => pane.title().to_string(),
+            }
+        };
+        let close_hover = p.active_hover;
+        let header_bg = if is_focused { p.active } else { p.side };
+        let header_line = if is_focused { p.primary } else { p.line };
+        let header = row()
+            .flex_none()
+            .w_full()
+            .h(px(26.))
+            .px(px(7.))
+            .gap(px(5.))
+            .overflow_hidden()
+            .bg(rgb(header_bg))
+            .border_b_1()
+            .border_color(if is_focused {
+                gpui::rgba((header_line & 0x00ff_ffff) << 8 | 0x48)
+            } else {
+                gpui::rgb(header_line).into()
+            })
+            .child(
+                row()
+                    .flex_none()
+                    .justify_center()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .bg(rgb(if is_focused { p.primary_b } else { p.badge }))
+                    .child(
+                        text(
+                            idx_1.to_string(),
+                            10.,
+                            if is_focused { ON_PRIMARY } else { p.text_2 },
+                        )
+                        .font_weight(FontWeight::BOLD),
+                    ),
+            )
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(rgb(status_dot)))
+            .child(
+                text(pane_label, 11., if is_focused { p.text } else { p.text_2 })
+                    .font_weight(if is_focused {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .max_w(px(210.))
+                    .truncate(),
+            )
+            .when(is_focused, |this| {
+                this.child(
+                    row()
+                        .flex_none()
+                        .h(px(16.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(p.card))
+                        .child(text(i18n::tr("焦点", "Focused"), 9.5, p.primary).font_weight(FontWeight::SEMIBOLD)),
+                )
+            })
+            .when(synced_here, |this| {
+                this.child(
+                    row()
+                        .flex_none()
+                        .h(px(16.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(p.warn_soft))
+                        .child(text(i18n::tr("同步中", "Synced"), 9.5, p.warn_text).font_weight(FontWeight::SEMIBOLD)),
+                )
+            })
+            .when(!synced_here && checked_broadcast, |this| {
+                this.child(
+                    row()
+                        .flex_none()
+                        .h(px(16.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(p.warn_soft))
+                        .child(text(i18n::tr("已选群发", "In Batch"), 9.5, p.warn_text)),
+                )
+            })
+            .child(div().flex_1().min_w(px(2.)))
+            .when(can_split && pane.supports_terminal(), |this| {
+                this.child(
+                    row()
+                        .id(("pane-split-h", pane_id))
+                        .flex_none()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(close_hover)))
+                        .child(icon("columns-2", 11.5, p.text_3))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane_same(pane_id, SplitAxis::Horizontal, window, cx);
+                        })),
+                )
+                .child(
+                    row()
+                        .id(("pane-split-v", pane_id))
+                        .flex_none()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(close_hover)))
+                        .child(icon("rows-2", 11.5, p.text_3))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane_same(pane_id, SplitAxis::Vertical, window, cx);
+                        })),
+                )
+            })
+            .child(
+                row()
+                    .id(("pane-close", pane_id))
+                    .flex_none()
+                    .justify_center()
+                    .size(px(18.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(close_hover)))
+                    .child(icon("x", 11.5, p.text_3))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.ask_close_pane(pane_id, window, cx);
+                    })),
+            );
+
+        col()
+            .id(("split-pane", pane_id))
+            .relative()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(7.))
+            .overflow_hidden()
+            .bg(rgb(p.term_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_pane(pane_id, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_pane(pane_id, window, cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_map.borrow_mut().insert(pane_id, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .bg(rgb(p.term_bg))
+                    .pt(px(5.))
+                    .pl(px(9.))
+                    .pr(px(5.))
+                    .on_drop::<gpui::ExternalPaths>(cx.listener(
+                        move |this, paths: &gpui::ExternalPaths, window, cx| {
+                            this.on_terminal_external_drop(pane_id, paths.paths().to_vec(), window, cx);
+                        },
+                    ))
+                    .child(pane.view.clone())
+                    .children(self.find_bar(pane, cx))
+                    .children(drop_card)
+                    .children(transfer_card)
+                    .children(self.notice(pane, cx)),
+            )
+            // 浮层描边，避免切换焦点或同步时触发多余 SIGWINCH。
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(7.))
+                    .map(|this| {
+                        if synced_here {
+                            this.border_2().border_color(rgb(p.warn))
+                        } else if is_focused {
+                            this.border_2().border_color(gpui::rgba((p.primary & 0x00ff_ffff) << 8 | 0xcc))
+                        } else {
+                            this.border_1().border_color(rgb(p.line))
+                        }
+                    }),
+            )
+            .into_any_element()
     }
 
     /// 看不了监控时的说明。
@@ -340,11 +892,11 @@ impl AppView {
             Trouble::NotLinux => (c.not_linux_title, c.not_linux_body),
             _ => (c.monitor_silent_title, c.monitor_silent_body),
         };
-        let back = button("back", i18n::tr("回到终端", "Back to Terminal")).icon("square-terminal").on_click(cx.listener(
+        let back = button(("back", id), i18n::tr("回到终端", "Back to Terminal")).icon("square-terminal").on_click(cx.listener(
             move |this, _, window, cx| this.switch(id, Tab::Terminal, window, cx),
         ));
         let monitor = session.monitor.clone();
-        let again = button("again", i18n::tr("重试", "Retry")).icon("refresh-cw").on_click(move |_, _, cx| {
+        let again = button(("again", id), i18n::tr("重试", "Retry")).icon("refresh-cw").on_click(move |_, _, cx| {
             if let Some(monitor) = &monitor {
                 monitor.update(cx, |monitor, cx| monitor.start(cx));
             }
@@ -376,10 +928,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> [Stateful<Div>; 3] {
         let p = theme::current(cx);
-        let find = clickable(p, icon_button_in(p, "find", "search", 16., finding)).on_click(cx.listener(
+        let find = clickable(p, icon_button_in(p, ("find", id), "search", 16., finding)).on_click(cx.listener(
             move |this, _, window, cx| {
                 if finding {
-                    this.close_find(window, cx)
+                    this.close_find_for(id, window, cx)
                 } else {
                     this.open_find(window, cx)
                 }
@@ -411,7 +963,7 @@ impl AppView {
         } else {
             i18n::tr("重新连接", "Reconnect")
         };
-        let retry = button("retry", retry_label)
+        let retry = button(("retry", id), retry_label)
             .icon("rotate-ccw")
             .primary()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -420,7 +972,7 @@ impl AppView {
             .build(p);
         let bottom = |content: String, warn_style: bool, show_stop: bool, retry_btn: gpui::Stateful<gpui::Div>| {
             let stop_btn = show_stop.then(|| {
-                button("stop-reconnect", i18n::tr("停止重试", "Stop Retry"))
+                button(("stop-reconnect", id), i18n::tr("停止重试", "Stop Retry"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_auto_reconnect(id, cx)
                     }))

@@ -276,6 +276,7 @@ pub(super) struct Files {
     pub local_bookmarks: Vec<String>,
     pub remote_bookmarks: Vec<String>,
     /// 没连上时是 None。浏览和传输各走一条。
+    current_link: Option<Arc<Link>>,
     browse: Option<Arc<Lane>>,
     moving: Option<Arc<Lane>>,
     pub panes: [Pane; 2],
@@ -563,6 +564,7 @@ impl Files {
             follow_terminal: false,
             local_bookmarks: Vec::new(),
             remote_bookmarks: Vec::new(),
+            current_link: None,
             browse: None,
             moving: None,
             panes: [Pane::new(Side::Local, window, cx), Pane::new(Side::Remote, window, cx)],
@@ -1076,6 +1078,16 @@ impl Files {
     }
 
     pub fn connected(&mut self, link: Arc<Link>, cx: &mut Context<Self>) {
+        if self.browse.is_some()
+            && self.moving.is_some()
+            && self
+                .current_link
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &link))
+        {
+            return;
+        }
+        self.current_link = Some(link.clone());
         self.browse = Some(Lane::new(link.clone()));
         let moving = Lane::new(link);
         let left = self.left.take();
@@ -1096,6 +1108,7 @@ impl Files {
 
     /// 断开了。正在传的停下来，能删的半截文件会删掉，并清空外部编辑临时目录。
     pub fn disconnected(&mut self, cx: &mut Context<Self>) {
+        self.current_link = None;
         self.browse = None;
         self.moving = None;
         self.follow_task = None;

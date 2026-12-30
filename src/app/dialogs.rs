@@ -66,7 +66,7 @@ impl AppView {
             Dialog::Settings(prefs) => self.settings_dialog(prefs, window, cx),
             Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, window, cx),
             Dialog::Account(modal) => self.account_dialog(modal, window, cx),
-            Dialog::Close(id) => self.busy_tab_dialog(*id, cx),
+            Dialog::Close(target) => self.busy_tab_dialog(target, cx),
         };
         let checking = match self.dialog.as_ref()? {
             Dialog::Form(Form { test: Some(test), .. }) => test.pending_key.as_ref().map(|pending| {
@@ -1167,15 +1167,23 @@ impl AppView {
 
     /// 关标签时还有东西在传。弹窗开着的时候数目会跟着变，
     /// 可能刚好都结束了，也许传完了，也许没传成，所以标题不说“传完了”。
-    fn busy_tab_dialog(&self, id: usize, cx: &mut Context<Self>) -> Div {
+    fn busy_tab_dialog(&self, target: &CloseTarget, cx: &mut Context<Self>) -> Div {
         let p = theme::current(cx);
         let c = copy::get();
-        let left = self.session(id).map_or(0, |session| session.unfinished(cx));
+        let left = self.close_target_count(target, cx);
+        let is_pane = matches!(target, CloseTarget::Pane(_));
         let head = match left {
             0 => c.close_over_title.to_string(),
             left => c.close_busy_title.replace("{n}", &left.to_string()),
         };
-        let close = button("go", i18n::tr("关掉标签", "Close Tab"));
+        let close = button(
+            "go",
+            if is_pane {
+                i18n::tr("关掉窗格", "Close Pane")
+            } else {
+                i18n::tr("关掉标签", "Close Tab")
+            },
+        );
         dialog(p, 440.)
             .p(px(24.))
             .gap(px(14.))

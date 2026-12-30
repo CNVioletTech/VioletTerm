@@ -25,6 +25,7 @@ pub mod selftest;
 mod session;
 mod settings;
 mod shortcuts;
+mod tabs;
 mod term_transfer;
 
 use crate::{
@@ -60,8 +61,11 @@ use menu::{At, Doomed, OpenMenu, Owner};
 use monitor::Monitor;
 use settings::{Prefs, UpdateState};
 use shortcuts::AskShortcut;
+use tabs::{CloseTarget, FocusDir, MAX_SPLIT_PANES, SplitAxis, SplitDrag, TabColor, TabDrag, TabDragGhost, TabEntry};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -82,7 +86,14 @@ actions!(
         ZoomReset,
         PickAll,
         ToggleBroadcast,
-        CloseBroadcast
+        CloseBroadcast,
+        SplitRight,
+        SplitDown,
+        FocusPaneLeft,
+        FocusPaneRight,
+        FocusPaneUp,
+        FocusPaneDown,
+        CloseActivePane
     ]
 );
 
@@ -119,6 +130,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, Some("SshTool")),
         KeyBinding::new("cmd-0", ZoomReset, Some("SshTool")),
         KeyBinding::new("cmd-shift-b", ToggleBroadcast, Some("SshTool")),
+        KeyBinding::new("cmd-d", SplitRight, Some("SshTool")),
+        KeyBinding::new("cmd-shift-d", SplitDown, Some("SshTool")),
+        KeyBinding::new("cmd-alt-left", FocusPaneLeft, Some("SshTool")),
+        KeyBinding::new("cmd-alt-right", FocusPaneRight, Some("SshTool")),
+        KeyBinding::new("cmd-alt-up", FocusPaneUp, Some("SshTool")),
+        KeyBinding::new("cmd-alt-down", FocusPaneDown, Some("SshTool")),
+        KeyBinding::new("cmd-shift-w", CloseActivePane, Some("SshTool")),
         KeyBinding::new("cmd-a", PickAll, Some("SshFiles")),
     ]);
     #[cfg(not(target_os = "macos"))]
@@ -133,6 +151,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, Some("SshTool")),
         KeyBinding::new("ctrl-0", ZoomReset, Some("SshTool")),
         KeyBinding::new("ctrl-shift-b", ToggleBroadcast, Some("SshTool")),
+        KeyBinding::new("ctrl-shift-d", SplitRight, Some("SshTool")),
+        KeyBinding::new("alt-shift-d", SplitDown, Some("SshTool")),
+        KeyBinding::new("alt-shift-left", FocusPaneLeft, Some("SshTool")),
+        KeyBinding::new("alt-shift-right", FocusPaneRight, Some("SshTool")),
+        KeyBinding::new("alt-shift-up", FocusPaneUp, Some("SshTool")),
+        KeyBinding::new("alt-shift-down", FocusPaneDown, Some("SshTool")),
+        KeyBinding::new("ctrl-shift-w", CloseActivePane, Some("SshTool")),
         KeyBinding::new("ctrl-a", PickAll, Some("SshFiles")),
     ]);
     cx.bind_keys([
@@ -195,7 +220,6 @@ struct Session {
     _view_sel: Subscription,
     _view_input: Subscription,
     _view_menu: Subscription,
-    _wishes: Option<Subscription>,
     _events: Task<()>,
 }
 
@@ -261,12 +285,7 @@ impl Session {
         }
     }
 
-    fn unfinished(&self, cx: &App) -> usize {
-        self.files.as_ref().map_or(0, |files| files.read(cx).unfinished())
-            + usize::from(self.view.read(cx).shared_handle().has_active_transfer())
-    }
-
-    /// 断开了：文件和监控都放手，连接才真的关掉。
+    /// 断开了：通知当前 `Files`/`Monitor` 断开，但保留 `files_wishes` 至销毁时统一裁剪。
     fn let_go(&mut self, cx: &mut App) {
         self.link = None;
         self.pending_auth = None;
@@ -303,8 +322,8 @@ enum Dialog {
     Settings(Prefs),
     AiSettings(AiSettingsModal),
     Account(AccountModal),
-    /// 关标签，可是还有东西在传。
-    Close(usize),
+    /// 关标签或分屏窗格，可是还有东西在传。
+    Close(CloseTarget),
 }
 
 /// 首页列表里看哪些主机。
@@ -331,9 +350,18 @@ pub struct AppView {
     /// 启动时读不出主机列表的原因。这时不允许保存，免得盖掉原文件。
     broken: Option<SharedString>,
     sessions: Vec<Session>,
-    /// 正在看的会话编号，None 就是首页。
+    /// 顶栏标签页列表（每个标签内含 1..=4 个终端分屏窗格，叶子 `sid` 与 `sessions` 严格双射）。
+    tabs: Vec<TabEntry>,
+    /// 正在看的焦点窗格编号（`Session::id`），None 就是首页。
     active: Option<usize>,
     next_id: usize,
+    next_tab_id: usize,
+    next_branch_id: usize,
+    /// 当前正在拖拽调整比例的分割线。
+    split_drag: Option<SplitDrag>,
+    /// 最近一帧各分屏窗格和分屏容器的几何范围（供方向键切换焦点与拖拽比例计算）。
+    pane_bounds: Rc<RefCell<HashMap<usize, gpui::Bounds<gpui::Pixels>>>>,
+    branch_bounds: Rc<RefCell<HashMap<usize, gpui::Bounds<gpui::Pixels>>>>,
     filter: Filter,
     settings: Settings,
     /// 系统现在是不是深色模式。
@@ -361,6 +389,9 @@ pub struct AppView {
     menu: Option<OpenMenu>,
     /// 正在等系统钥匙串给密码。
     unlocking: Option<Task<()>>,
+    /// 每个 `Files` 实体的观察与 Wish 订阅，按 `EntityId` 保存在 `AppView` 上，
+    /// 避免关闭原始分屏窗格后共享 `Files` 的兄弟窗格丢失订阅。
+    files_wishes: HashMap<gpui::EntityId, (Subscription, Subscription)>,
     /// 当前已登录的端到端加密云同步会话（令牌与派生密钥仅驻留内存并在锁定/退出时零化）。
     sync_session: Option<SyncSession>,
     /// 单调递增的云同步账号代次（登录/退出/401 时递增），防止旧异步回调误伤新会话。
@@ -445,8 +476,14 @@ impl AppView {
             forward_key_focus: cx.focus_handle(),
             broken,
             sessions: Vec::new(),
+            tabs: Vec::new(),
             active: None,
             next_id: 0,
+            next_tab_id: 1,
+            next_branch_id: 1,
+            split_drag: None,
+            pane_bounds: Rc::new(RefCell::new(HashMap::new())),
+            branch_bounds: Rc::new(RefCell::new(HashMap::new())),
             filter: Filter::All,
             settings,
             system_dark,
@@ -464,6 +501,7 @@ impl AppView {
             dialog_focus: cx.focus_handle(),
             menu: None,
             unlocking: None,
+            files_wishes: HashMap::new(),
             sync_session: None,
             sync_session_gen: 0,
             broadcast: BroadcastState::default(),
@@ -478,7 +516,8 @@ impl AppView {
 
     /// 供进程强退前兜底：把所有还在传的停下来，让服务器上的半截文件有机会删掉，并停掉端口转发。
     pub fn has_unfinished(&self, cx: &App) -> bool {
-        self.unfinished_all(cx) > 0 || self.active_forwards_count() > 0
+        let all_sids: Vec<usize> = self.sessions.iter().map(|s| s.id).collect();
+        self.unfinished_for_sessions(&all_sids, cx) > 0 || self.active_forwards_count() > 0
     }
 
     pub fn is_force_quitting(&self) -> bool {
@@ -498,18 +537,25 @@ impl AppView {
     }
 
     pub(super) fn has_modal(&self) -> bool {
-        self.dialog.is_some()
+        if self.dialog.is_some()
             || self.quitting.is_some()
             || self.pending_forward_key().is_some()
             || self.pending_forward_auth_rule().is_some()
-            || self
-                .active
-                .and_then(|id| self.session(id))
+        {
+            return true;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        tab.tree.leaves().into_iter().any(|sid| {
+            self.session(sid)
                 .is_some_and(|s| s.pending_key.is_some() || s.pending_auth.is_some())
+        })
     }
 
     fn unfinished_all(&self, cx: &App) -> usize {
-        self.sessions.iter().map(|session| session.unfinished(cx)).sum()
+        let all_sids: Vec<usize> = self.sessions.iter().map(|s| s.id).collect();
+        self.unfinished_for_sessions(&all_sids, cx)
     }
 
     fn has_busy_work(&self, cx: &App) -> bool {
@@ -541,8 +587,19 @@ impl AppView {
     }
 
     fn show(&mut self, id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if id.is_none() {
+            self.split_drag = None;
+        }
         self.active = id;
-        self.prune_broadcast_targets(cx);
+        if let Some(sid) = id
+            && let Some(tab_id) = self.tab_id_of_session(sid)
+            && let Some(tab) = self.tab_mut(tab_id)
+        {
+            tab.focused = sid;
+        }
+        if self.prune_broadcast_targets(cx) {
+            self.refresh_broadcast_placeholder(window, cx);
+        }
         match id.and_then(|id| self.session(id)) {
             Some(session) => {
                 let term_view = (session.tab == Tab::Terminal).then(|| session.view.clone());
@@ -566,35 +623,88 @@ impl AppView {
         cx.notify();
     }
 
-    /// 在终端、文件管理和监控之间切换。
+    /// 在终端、文件管理和监控之间切换；分屏标签里若焦点窗格不支持文件/监控，自动切到同标签里支持的兄弟窗格。
     fn switch(&mut self, id: usize, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session_mut(id) else {
+        let Some(tab_id) = self.tab_id_of_session(id) else {
             return;
         };
-        if tab == Tab::Files && !session.supports_files() {
-            return;
-        }
-        if tab == Tab::Monitor && !session.supports_monitor() {
-            return;
-        }
-        if session.is_sftp() && tab != Tab::Files {
-            return;
-        }
-        session.tab = tab;
-        match tab {
-            Tab::Terminal => {}
+        let leaves = self.tab(tab_id).map(|t| t.tree.leaves()).unwrap_or_default();
+        let target_sid = match tab {
+            Tab::Terminal => {
+                if self.session(id).is_some_and(|s| !s.is_sftp()) {
+                    Some(id)
+                } else {
+                    leaves
+                        .iter()
+                        .copied()
+                        .find(|&sid| self.session(sid).is_some_and(|s| !s.is_sftp()))
+                }
+            }
             Tab::Files => {
-                if let Some(files) = session.files.clone() {
-                    files.update(cx, |files, cx| files.shown(window, cx));
+                if self.session(id).is_some_and(|s| s.supports_files()) {
+                    Some(id)
+                } else {
+                    leaves
+                        .iter()
+                        .copied()
+                        .find(|&sid| {
+                            self.session(sid)
+                                .is_some_and(|s| s.supports_files() && matches!(s.status, Status::Connected))
+                        })
+                        .or_else(|| {
+                            leaves
+                                .iter()
+                                .copied()
+                                .find(|&sid| self.session(sid).is_some_and(|s| s.supports_files()))
+                        })
                 }
             }
             Tab::Monitor => {
-                if let Some(monitor) = session.monitor.clone() {
-                    monitor.update(cx, |monitor, cx| monitor.shown(cx));
+                if self.session(id).is_some_and(|s| s.supports_monitor()) {
+                    Some(id)
+                } else {
+                    leaves
+                        .iter()
+                        .copied()
+                        .find(|&sid| {
+                            self.session(sid)
+                                .is_some_and(|s| s.supports_monitor() && matches!(s.status, Status::Connected))
+                        })
+                        .or_else(|| {
+                            leaves
+                                .iter()
+                                .copied()
+                                .find(|&sid| self.session(sid).is_some_and(|s| s.supports_monitor()))
+                        })
+                }
+            }
+        };
+        let Some(target_sid) = target_sid else {
+            return;
+        };
+        if self.session(target_sid).is_some_and(|s| s.is_sftp()) && tab != Tab::Files {
+            return;
+        }
+        self.set_tab_view_mode(tab_id, tab, cx);
+        if let Some(t) = self.tab_mut(tab_id) {
+            t.focused = target_sid;
+        }
+        if let Some(session) = self.session(target_sid) {
+            match tab {
+                Tab::Terminal => {}
+                Tab::Files => {
+                    if let Some(files) = session.files.clone() {
+                        files.update(cx, |files, cx| files.shown(window, cx));
+                    }
+                }
+                Tab::Monitor => {
+                    if let Some(monitor) = session.monitor.clone() {
+                        monitor.update(cx, |monitor, cx| monitor.shown(cx));
+                    }
                 }
             }
         }
-        self.show(Some(id), window, cx);
+        self.show(Some(target_sid), window, cx);
     }
 
     /// 首页的“文件管理”：去最近打开的那个连着的 SSH / SFTP 会话。
@@ -631,17 +741,26 @@ impl AppView {
             return self.cancel_forward_auth(rule_id, window, cx);
         }
         if self.dialog.is_none()
-            && let Some(id) = self.active
-            && let Some(session) = self.session(id)
+            && let Some(tab) = self.active_tab()
         {
-            if session.pending_auth.is_some() {
-                return self.cancel_session_auth(id, window, cx);
+            let mut order = vec![tab.focused];
+            for sid in tab.tree.leaves() {
+                if sid != tab.focused {
+                    order.push(sid);
+                }
             }
-            if session.pending_key.is_some() {
-                return self.answer_key(id, false, cx);
-            }
-            if session.pending_drop.is_some() {
-                return self.dismiss_term_drop(id, cx);
+            for sid in order {
+                if let Some(session) = self.session(sid) {
+                    if session.pending_auth.is_some() {
+                        return self.cancel_session_auth(sid, window, cx);
+                    }
+                    if session.pending_key.is_some() {
+                        return self.answer_key(sid, false, cx);
+                    }
+                    if session.pending_drop.is_some() {
+                        return self.dismiss_term_drop(sid, cx);
+                    }
+                }
             }
         }
         if let Some(Dialog::Forwards(mgr)) = &self.dialog
@@ -735,17 +854,10 @@ impl AppView {
         self.show(None, window, cx);
     }
 
-    /// 点了标签上的叉：还有东西在传就先问一句。
+    /// 点了标签上的叉：还有东西在传就先问一句（已锁定标签会拦下提示）。
+    #[cfg(feature = "selftest")]
     fn ask_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session(id) else {
-            return;
-        };
-        if session.unfinished(cx) == 0 {
-            return self.close_session(id, window, cx);
-        }
-        self.dialog = Some(Dialog::Close(id));
-        window.focus(&self.dialog_focus, cx);
-        cx.notify();
+        self.ask_close_pane(id, window, cx);
     }
 
     /// 点了窗口的关闭按钮（Mac 红点、Windows 右上角叉、任务栏关闭）。返回 true 才真的关。
@@ -794,9 +906,11 @@ impl AppView {
     }
 
     fn close_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Dialog::Close(id)) = self.dialog.take() {
-            self.show(self.active, window, cx);
-            self.close_session(id, window, cx);
+        if let Some(Dialog::Close(target)) = self.dialog.take() {
+            match target {
+                CloseTarget::Pane(sid) => self.close_pane_now(sid, window, cx),
+                CloseTarget::Tabs(tab_ids) => self.close_tabs_now(&tab_ids, window, cx),
+            }
         }
     }
 
@@ -853,22 +967,9 @@ impl AppView {
         window.remove_window();
     }
 
+    #[cfg(feature = "selftest")]
     fn close_session(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.sessions.iter().position(|s| s.id == id) else {
-            return;
-        };
-        // 正在传的马上停下，半截文件在后台删掉，不等别处松手。
-        let mut doomed = self.sessions.remove(index);
-        doomed.reconnect = None;
-        doomed.let_go(cx);
-        self.broadcast.targets.remove(&id);
-        if self.active == Some(id) {
-            let next = self.sessions.get(index).or(self.sessions.last()).map(|s| s.id);
-            self.show(next, window, cx);
-        } else {
-            self.prune_broadcast_targets(cx);
-        }
-        cx.notify();
+        self.close_pane_now(id, window, cx);
     }
 
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -954,19 +1055,76 @@ impl AppView {
                                                 this.show(None, window, cx)
                                             })),
                                     )
-                                    .children(self.sessions.iter().map(|session| {
-                                        let id = session.id;
-                                        let active = self.active == Some(id);
-                                        let synced = self.is_tab_live_synced(id, cx);
-                                        tab(format!("tab-{id}").into(), active)
-                                            .child(div().size(px(8.)).rounded_full().bg(rgb(
-                                                match session.status {
-                                                    Status::Connected => p.ok,
-                                                    Status::Connecting => p.warn,
-                                                    Status::Closed => p.idle,
-                                                    Status::Failed(_) => p.danger,
+                                    .children(self.tabs.iter().map(|tab_entry| {
+                                        let tab_id = tab_entry.tab_id;
+                                        let leaves = tab_entry.tree.leaves();
+                                        let focused_sid = tab_entry.focused;
+                                        let first_sid = leaves.first().copied().unwrap_or(focused_sid);
+                                        let Some(primary) = self.session(first_sid) else {
+                                            return div().id(("tab-empty", tab_id)).into_any_element();
+                                        };
+                                        let active = self
+                                            .active
+                                            .is_some_and(|sid| tab_entry.tree.contains(sid));
+                                        let synced = leaves
+                                            .iter()
+                                            .any(|&sid| self.is_tab_live_synced(sid, cx));
+                                        let tab_title: SharedString = if leaves.len() > 1 {
+                                            format!("{} ({})", primary.title(), leaves.len()).into()
+                                        } else {
+                                            primary.title().to_string().into()
+                                        };
+                                        let has_failed = leaves.iter().any(|&sid| {
+                                            self.session(sid)
+                                                .is_some_and(|s| matches!(s.status, Status::Failed(_)))
+                                        });
+                                        let has_connecting = leaves.iter().any(|&sid| {
+                                            self.session(sid)
+                                                .is_some_and(|s| matches!(s.status, Status::Connecting))
+                                        });
+                                        let all_closed = leaves.iter().all(|&sid| {
+                                            self.session(sid)
+                                                .is_some_and(|s| matches!(s.status, Status::Closed))
+                                        });
+                                        let dot_color = if has_failed {
+                                            p.danger
+                                        } else if has_connecting {
+                                            p.warn
+                                        } else if all_closed {
+                                            p.idle
+                                        } else {
+                                            tab_entry.color.map_or(p.ok, TabColor::hex)
+                                        };
+                                        let locked = tab_entry.locked;
+                                        let drag_payload = TabDrag {
+                                            tab_id,
+                                            title: tab_title.clone(),
+                                            color: tab_entry.color,
+                                        };
+                                        let accent_bar = tab_entry.color;
+                                        let drag_border = p.primary;
+                                        tab(format!("tab-{tab_id}").into(), active)
+                                            .relative()
+                                            .px(px(14.))
+                                            .gap(px(6.))
+                                            .on_drag(drag_payload, |drag, _, _, cx| {
+                                                cx.new(|_| TabDragGhost::new(drag))
+                                            })
+                                            .drag_over::<TabDrag>(move |style, _, _, _| {
+                                                style.border_l_2().border_color(rgb(drag_border))
+                                            })
+                                            .on_drop::<TabDrag>(cx.listener(
+                                                move |this, dragged: &TabDrag, _, cx| {
+                                                    this.move_tab_before(dragged.tab_id, tab_id, cx);
                                                 },
-                                            )))
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(8.))
+                                                    .rounded_full()
+                                                    .bg(rgb(dot_color)),
+                                            )
                                             .when(synced, |this| {
                                                 this.child(
                                                     row()
@@ -978,10 +1136,28 @@ impl AppView {
                                                         .child(icon("radio", 11., p.warn_text)),
                                                 )
                                             })
-                                            .child(text(session.title().to_string(), 13., tone(active)))
                                             .child(
+                                                text(tab_title, 12.5, tone(active))
+                                                    .max_w(px(210.))
+                                                    .truncate(),
+                                            )
+                                            .child(if locked {
                                                 row()
-                                                    .id(("close-tab", id))
+                                                    .id(("lock-tab", tab_id))
+                                                    .justify_center()
+                                                    .size(px(18.))
+                                                    .rounded(px(5.))
+                                                    .hover(move |style| style.bg(rgb(close_hover)))
+                                                    .child(icon("lock", 12., p.text_3))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.warn_tab_locked(window, cx);
+                                                        },
+                                                    ))
+                                            } else {
+                                                row()
+                                                    .id(("close-tab", tab_id))
                                                     .justify_center()
                                                     .size(px(18.))
                                                     .rounded(px(5.))
@@ -990,21 +1166,54 @@ impl AppView {
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             cx.stop_propagation();
-                                                            this.ask_close(id, window, cx);
+                                                            this.ask_close_tab(tab_id, window, cx);
                                                         },
-                                                    )),
+                                                    ))
+                                            })
+                                            .when_some(accent_bar, |this, c| {
+                                                this.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(10.))
+                                                        .right(px(10.))
+                                                        .bottom_0()
+                                                        .h(px(2.))
+                                                        .rounded_t(px(2.))
+                                                        .bg(rgb(c.hex())),
+                                                )
+                                            })
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Right,
+                                                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_menu(
+                                                        Owner::Tab(tab_id),
+                                                        At::Pointer(ev.position),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
                                             )
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.show(Some(id), window, cx)
+                                                this.show(Some(focused_sid), window, cx)
                                             }))
+                                            .into_any_element()
                                     }))
                                     .child(
-                                        row().flex_none().h(px(42.)).child(
-                                            clickable(p, icon_button(p, "add-tab", "plus", 17.))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_form(None, window, cx)
-                                                })),
-                                        ),
+                                        row()
+                                            .flex_none()
+                                            .h(px(42.))
+                                            .on_drop::<TabDrag>(cx.listener(
+                                                |this, dragged: &TabDrag, _, cx| {
+                                                    this.move_tab_to_end(dragged.tab_id, cx);
+                                                },
+                                            ))
+                                            .child(
+                                                clickable(p, icon_button(p, "add-tab", "plus", 17.))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_form(None, window, cx)
+                                                    })),
+                                            ),
                                     )
                                     // 空白处用来拖动窗口；Windows 上双击还能最大化/还原。
                                     .child(
@@ -1012,6 +1221,11 @@ impl AppView {
                                             .flex_1()
                                             .min_w(px(20.))
                                             .h_full()
+                                            .on_drop::<TabDrag>(cx.listener(
+                                                |this, dragged: &TabDrag, _, cx| {
+                                                    this.move_tab_to_end(dragged.tab_id, cx);
+                                                },
+                                            ))
                                             .window_control_area(WindowControlArea::Drag),
                                     ),
                             )
@@ -1167,6 +1381,57 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &ToggleBroadcast, window, cx| {
                 this.toggle_broadcast(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                if let Some(sid) = this.active {
+                    this.split_pane_same(sid, SplitAxis::Horizontal, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                if let Some(sid) = this.active {
+                    this.split_pane_same(sid, SplitAxis::Vertical, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneLeft, window, cx| {
+                this.focus_pane_dir(FocusDir::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneRight, window, cx| {
+                this.focus_pane_dir(FocusDir::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneUp, window, cx| {
+                this.focus_pane_dir(FocusDir::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPaneDown, window, cx| {
+                this.focus_pane_dir(FocusDir::Down, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseActivePane, window, cx| {
+                this.close_active_pane_or_tab(window, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.split_drag.is_some() {
+                    if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                        this.split_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    this.update_split_drag(ev.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.split_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .when(self.sidebar, |this| this.child(self.sidebar(cx)))
             .child(
                 col()

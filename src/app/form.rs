@@ -1392,7 +1392,10 @@ impl AppView {
                                 }
                             });
                         }
-                        Event::Closed | Event::Wakeup | Event::LocalStarted(_) => {}
+                        Event::Closed
+                        | Event::Wakeup
+                        | Event::LocalStarted(_)
+                        | Event::ReuseChannelDenied => {}
                     }
                 });
                 if alive.is_err() {

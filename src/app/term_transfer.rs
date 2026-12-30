@@ -408,7 +408,7 @@ impl AppView {
                           highlight: bool,
                           handler: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
             row()
-                .id(btn_id)
+                .id((btn_id, id))
                 .w_full()
                 .h(px(36.))
                 .px(px(10.))
@@ -433,7 +433,7 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, window, cx| handler(this, id, window, cx)))
         };
         col()
-            .id("term-drop-menu")
+            .id(("term-drop-menu", id))
             .absolute()
             .top(px(12.))
             .right(px(14.))
@@ -465,7 +465,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .id("term-drop-close")
+                            .id(("term-drop-close", id))
                             .flex_none()
                             .size(px(20.))
                             .rounded(px(4.))
@@ -590,7 +590,7 @@ impl AppView {
         let shared_cancel = session.view.read(cx).shared_handle().clone();
 
         col()
-            .id("term-transfer-card")
+            .id(("term-transfer-card", id))
             .absolute()
             .left(px(16.))
             .bottom(px(14.))
@@ -631,7 +631,7 @@ impl AppView {
                     .child(text(route_text, 12., p.text_2).flex_1().min_w_0().truncate())
                     .when_some(dest_for_btn, |this, dir| {
                         this.child(
-                            button("tt-open-dir", i18n::tr("打开目录", "Open Folder"))
+                            button(("tt-open-dir", id), i18n::tr("打开目录", "Open Folder"))
                                 .small()
                                 .icon("folder-open")
                                 .on_click(move |_, _, _| {
@@ -641,7 +641,7 @@ impl AppView {
                         )
                     })
                     .child(if is_active {
-                        button("tt-cancel", i18n::tr("取消 (Esc)", "Cancel (Esc)"))
+                        button(("tt-cancel", id), i18n::tr("取消 (Esc)", "Cancel (Esc)"))
                             .small()
                             .danger()
                             .icon("x")
@@ -651,7 +651,7 @@ impl AppView {
                             }))
                             .build(p)
                     } else {
-                        button("tt-close", i18n::tr("关闭", "Close"))
+                        button(("tt-close", id), i18n::tr("关闭", "Close"))
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dismiss_term_transfer_card(id, cx)

@@ -69,7 +69,7 @@ async fn local_terminal(app: &App_, cx: &mut Cx) -> anyhow::Result<()> {
         app.retry(id, window, cx);
         app.active.unwrap()
     })?;
-    anyhow::ensure!(reopened != id, "重新打开应该换一个新会话");
+    anyhow::ensure!(reopened == id, "重新打开应保留原标签与分屏位置原地重开");
     wait(cx, "重新打开本地终端", 12, |cx| {
         app.update(cx, |app, _| {
             matches!(app.session(reopened)?.status, Status::Connected).then_some(())

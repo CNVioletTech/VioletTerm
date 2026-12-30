@@ -60,6 +60,13 @@ impl Monitor {
     }
 
     pub fn connected(&mut self, link: Arc<Link>) {
+        if self
+            .link
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &link))
+        {
+            return;
+        }
         self.link = Some(link);
     }
 

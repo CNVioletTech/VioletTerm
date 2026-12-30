@@ -55,20 +55,23 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else {
-            return;
-        };
+    pub(super) fn close_find_for(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(session) = self.session_mut(id)
             && session.find.take().is_some()
         {
             session.view.clone().update(cx, |view, cx| view.find("", cx));
-            self.show(Some(id), window, cx);
+            self.show(self.active, window, cx);
         }
     }
 
     pub(super) fn find_bar(&self, session: &Session, cx: &mut Context<Self>) -> Option<Div> {
         let p = theme::current(cx);
+        let sid = session.id;
         let find = session.find.as_ref()?;
         let (current, count) = session.view.read(cx).found();
         let result = match count {
@@ -77,22 +80,23 @@ impl AppView {
             MAX_MATCHES => format!("{current} / {MAX_MATCHES}+"),
             _ => format!("{current} / {count}"),
         };
-        let step = |id: &'static str, name: &str, down: bool| {
+        let step = |id: (&'static str, usize), name: &str, down: bool| {
             let view = session.view.clone();
             clickable(p, icon_button(p, id, name, 16.)).on_click(cx.listener(move |_, _, _, cx| {
                 view.update(cx, |view, cx| view.find_step(down, cx));
                 cx.notify();
             }))
         };
-        let (up, down) = (step("find-up", "chevron-up", false), step("find-down", "chevron-down", true));
+        let up = step(("find-up", session.id), "chevron-up", false);
+        let down = step(("find-down", session.id), "chevron-down", true);
         let input = Input::new(&find.input)
             .prefix(icon("search", 14., p.text_3))
             .suffix(text(result, 12., p.text_3).flex_none());
         Some(
             row()
                 .key_context("SshFind")
-                .on_action(cx.listener(|this, _: &CloseFind, window, cx| {
-                    this.close_find(window, cx)
+                .on_action(cx.listener(move |this, _: &CloseFind, window, cx| {
+                    this.close_find_for(sid, window, cx)
                 }))
                 .occlude()
                 .absolute()
@@ -111,8 +115,8 @@ impl AppView {
                 .child(gpui::Styled::h(input, px(28.)).flex_1().min_w_0().mr(px(4.)).text_size(px(12.5)))
                 .child(up)
                 .child(down)
-                .child(clickable(p, icon_button(p, "find-close", "x", 16.)).on_click(
-                    cx.listener(|this, _, window, cx| this.close_find(window, cx)),
+                .child(clickable(p, icon_button(p, ("find-close", sid), "x", 16.)).on_click(
+                    cx.listener(move |this, _, window, cx| this.close_find_for(sid, window, cx)),
                 )),
         )
     }

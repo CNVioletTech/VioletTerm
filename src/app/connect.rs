@@ -346,6 +346,19 @@ impl AppView {
         on_edit: impl Fn(&mut Self) -> bool + Clone + 'static,
         on_tick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
     ) -> AuthModalState {
+        self.build_auth_modal_inner(pending, true, window, cx, on_submit, on_edit, on_tick)
+    }
+
+    pub(super) fn build_auth_modal_inner(
+        &mut self,
+        pending: ssh::PendingAuth,
+        auto_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_submit: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        on_edit: impl Fn(&mut Self) -> bool + Clone + 'static,
+        on_tick: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> AuthModalState {
         let initial_totp = pending
             .totp_secret
             .as_deref()
@@ -390,7 +403,7 @@ impl AppView {
             _subs.push(sub);
             inputs.push(input);
         }
-        if let Some(first) = inputs.first() {
+        if auto_focus && let Some(first) = inputs.first() {
             first.update(cx, |input, cx| {
                 input.focus(window, cx);
                 if totp_auto_filled {
@@ -463,8 +476,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modal = self.build_auth_modal(
+        let auto_focus = !self.has_modal()
+            && self.active_tab().is_some_and(|t| t.tree.contains(id));
+        let modal = self.build_auth_modal_inner(
             pending,
+            auto_focus,
             window,
             cx,
             move |this, window, cx| this.submit_session_auth(id, window, cx),
@@ -583,7 +599,11 @@ impl AppView {
         let jumps = match self.hosts.resolve_jump_chain(host.ssh_opts().jump_id, host.id) {
             Ok(chain) => chain,
             Err(err) => {
-                self.warn(err.message(), window, cx);
+                let msg = err.message();
+                if let Some(sid) = in_place_id {
+                    self.on_event(sid, Event::Failed(Failure::Connect(msg.clone())), window, cx);
+                }
+                self.warn(msg, window, cx);
                 return;
             }
         };
@@ -620,32 +640,37 @@ impl AppView {
                                 in_place_id.map(|id| (host, Some(id), resume_overrides))
                             };
                             this.ask_secret_for(need_host, resume, window, cx);
+                        } else if let Some(sid) = in_place_id {
+                            this.on_event(sid, Event::Failed(Failure::Auth), window, cx);
                         }
                     }
                     Err(PlanPrepError::Failed(why)) => {
-                        let (t, d) = explain(&why);
-                        this.warn(
-                            match i18n::live() {
-                                Lang::ZhCn => format!("{t}：{d}"),
-                                Lang::En => format!("{t}: {d}"),
-                            },
-                            window,
-                            cx,
-                        );
+                        if let Some(sid) = in_place_id {
+                            this.on_event(sid, Event::Failed(why), window, cx);
+                        } else {
+                            let (t, d) = explain(&why);
+                            this.warn(
+                                match i18n::live() {
+                                    Lang::ZhCn => format!("{t}：{d}"),
+                                    Lang::En => format!("{t}: {d}"),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
             });
         }));
     }
 
-    /// “重新连接” / “重新打开”：本地终端新开；远端已连上过则保留滚屏历史原地重连！
+    /// “重新连接” / “重新打开”：本地终端原地重开（保留分屏树、颜色与锁定状态）；远端已连上过则保留滚屏历史原地重连！
     pub(super) fn retry(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(id) else {
             return;
         };
         if session.is_local() {
-            self.close_session(id, window, cx);
-            self.open_local(window, cx);
+            self.reopen_local_in_place(id, window, cx);
             return;
         }
         let ever_connected = session.ever_connected;
@@ -850,69 +875,74 @@ impl AppView {
 
     /// 打开一个本机终端标签。
     pub(super) fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.spawn_local_session(window, cx);
+        self.register_new_tab(id, None, None);
+        self.show(Some(id), window, cx);
+    }
+
+    pub(super) fn register_files_wishes(
+        &mut self,
+        files: &Entity<Files>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fid = files.entity_id();
+        if self.files_wishes.contains_key(&fid) {
+            return;
+        }
+        let obs = cx.observe(files, |_, _, cx| cx.notify());
+        let sub = cx.subscribe_in(files, window, |this, files, wish, window, cx| {
+            this.grant(files, wish, window, cx)
+        });
+        self.files_wishes.insert(fid, (obs, sub));
+    }
+
+    /// 在当前窗口原地重启一个已结束的本地终端（保留标签顺序、颜色、锁定与分屏树位置）。
+    fn reopen_local_in_place(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let view = session.view.clone();
+        let shared = view.read(cx).shared_handle().clone();
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        shared.rebind(commands.clone(), events.clone());
+        view.update(cx, |v, _| v.rebind_commands(commands.clone()));
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+        });
+        crate::pty::spawn(shared, commands_rx, events);
+        if let Some(s) = self.session_mut(id) {
+            s.status = Status::Connecting;
+            s.commands = commands;
+            s._events = _events;
+        }
+        self.show(Some(id), window, cx);
+    }
+
+    /// 创建一个本机终端 `Session` 并加入 `self.sessions`（不自动挂顶栏标签，供新建标签与分屏共用）。
+    pub(super) fn spawn_local_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let id = self.next_id;
         self.next_id += 1;
 
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (events, mut events_rx) = ui_mpsc::unbounded();
+        let (events, events_rx) = ui_mpsc::unbounded();
         let size = TermSize { cols: 80, rows: 24 };
         let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
         let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
-        let _view_sel = cx.subscribe(&view, move |this, _, _: &crate::term_view::SelectionChanged, cx| {
-            if this.session(id).is_some_and(|s| s.ai.open && s.ai.include_context) {
-                cx.notify();
-            }
-        });
-        let _view_input = cx.subscribe_in(&view, window, move |this, _, input: &crate::term_view::UserInput, window, cx| {
-            this.on_terminal_user_input(id, input, window, cx);
-        });
-        let _view_menu = cx.subscribe_in(
-            &view,
-            window,
-            move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
-                this.open_menu(
-                    Owner::Terminal {
-                        session: id,
-                        url: req.url.clone(),
-                    },
-                    At::Pointer(req.position),
-                    window,
-                    cx,
-                );
-            },
-        );
+        let (_view_sel, _view_input, _view_menu) =
+            self.subscribe_terminal_view(id, &view, window, cx);
 
         let screen = view.downgrade();
         let redraw = shared.clone();
         let _events = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = events_rx.next().await {
-                if matches!(event, Event::Wakeup) {
-                    redraw.woken();
-                    if let Some(clip) = redraw.take_osc52()
-                        && crate::term::osc52_enabled()
-                    {
-                        let _ = cx.update(|_, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(clip));
-                        });
-                    }
-                    if let Some((trigger, wire)) = redraw.take_pending_transfer() {
-                        let _ = this.update_in(cx, |this, window, cx| {
-                            this.start_inline_transfer(id, trigger, wire, window, cx);
-                        });
-                    }
-                    if screen.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(Duration::from_millis(8)).await;
-                    continue;
-                }
-                let alive = this.update_in(cx, |this, window, cx| {
-                    this.on_event(id, event, window, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
         });
 
         let include_ctx = self.settings.ai.include_context;
@@ -942,10 +972,141 @@ impl AppView {
             _view_sel,
             _view_input,
             _view_menu,
-            _wishes: None,
             _events,
         });
-        self.show(Some(id), window, cx);
+        id
+    }
+
+    /// 在已有 SSH `Arc<Link>` 上复用通道秒开一个新终端分屏窗格，并共享 `Files` / `Monitor`。
+    pub(super) fn spawn_multiplexed_ssh_session(
+        &mut self,
+        host: Host,
+        link: Arc<Link>,
+        files: Option<Entity<Files>>,
+        monitor: Option<Entity<Monitor>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        if let Some(ref f) = files {
+            self.register_files_wishes(f, window, cx);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events.clone()));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let (_view_sel, _view_input, _view_menu) =
+            self.subscribe_terminal_view(id, &view, window, cx);
+        let screen = view.downgrade();
+        let redraw = shared.clone();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            ssh::connect_on_link(link, shared, commands_rx, events);
+            Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
+        });
+
+        let include_ctx = self.settings.ai.include_context;
+        self.sessions.push(Session {
+            id,
+            kind: SessionKind::Ssh(host),
+            status: Status::Connecting,
+            link: None,
+            pending_key: None,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all: Vec::new(),
+            commands,
+            view,
+            find: None,
+            tab: Tab::Terminal,
+            files,
+            monitor,
+            ai: AiPane::new(include_ctx),
+            cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
+            _view_sel,
+            _view_input,
+            _view_menu,
+            _events,
+        });
+        id
+    }
+
+    /// 创建一个独立占位 `Session`（带独立的 `Files` / `Monitor`），供克隆标签、分屏打开其他主机使用。
+    pub(super) fn spawn_standalone_session_placeholder(
+        &mut self,
+        host: &Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let is_ssh = host.protocol == Protocol::Ssh;
+        let is_sftp = host.protocol == Protocol::Sftp;
+        let files = if is_ssh || is_sftp {
+            let name = host.name.clone().into();
+            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+            let left = self.leftovers.entry(server).or_default().clone();
+            let f = cx.new(|cx| Files::new(name, left, window, cx));
+            self.sync_files_prefs(&f, host, cx);
+            self.register_files_wishes(&f, window, cx);
+            Some(f)
+        } else {
+            None
+        };
+        let monitor = is_ssh.then(|| {
+            let m = cx.new(|_| Monitor::new());
+            cx.observe(&m, |_, _, cx| cx.notify()).detach();
+            m
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let (commands, _commands_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, events_rx) = ui_mpsc::unbounded();
+        let size = TermSize { cols: 80, rows: 24 };
+        let shared = Arc::new(Shared::new(size, commands.clone(), events));
+        let view = cx.new(|cx| TerminalView::new(shared.clone(), commands.clone(), cx));
+        let (_view_sel, _view_input, _view_menu) =
+            self.subscribe_terminal_view(id, &view, window, cx);
+        let screen = view.downgrade();
+        let _events = cx.spawn_in(window, async move |this, cx| {
+            Self::pump_session_events(id, screen, shared, events_rx, this, cx).await;
+        });
+
+        let include_ctx = self.settings.ai.include_context;
+        self.sessions.push(Session {
+            id,
+            kind: SessionKind::Ssh(host.clone()),
+            status: Status::Connecting,
+            link: None,
+            pending_key: None,
+            pending_auth: None,
+            ever_connected: false,
+            reconnect: None,
+            keep_all: Vec::new(),
+            commands,
+            view,
+            find: None,
+            tab: if is_sftp { Tab::Files } else { Tab::Terminal },
+            files,
+            monitor,
+            ai: AiPane::new(include_ctx),
+            cwd_probe: None,
+            pending_drop: None,
+            staged_upload: None,
+            transfer_card_dismissed_id: 0,
+            transfer_task: None,
+            _view_sel,
+            _view_input,
+            _view_menu,
+            _events,
+        });
+        id
     }
 
     pub(super) fn ask_secret(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
@@ -1037,23 +1198,7 @@ impl AppView {
             self.connect_non_ssh(host, window, cx);
             return;
         }
-        let mut before: Option<(Entity<Files>, Tab)> = None;
-        self.sessions.retain(|s| {
-            let Some(old) = s.host() else {
-                return true;
-            };
-            let keep_sess =
-                old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
-            if !keep_sess {
-                let was = (&old.addr, old.port, &old.user, old.proxy_id);
-                if was == (&host.addr, host.port, &host.user, host.proxy_id)
-                    && let Some(files) = s.files.clone()
-                {
-                    before = Some((files, s.tab));
-                }
-            }
-            keep_sess
-        });
+        let before = self.take_reusable_dead_tab(&host, cx);
         let is_sftp = host.protocol == Protocol::Sftp;
         let (files, tab) = before.unwrap_or_else(|| {
             let name = host.name.clone().into();
@@ -1065,12 +1210,7 @@ impl AppView {
         let tab = if is_sftp { Tab::Files } else { tab };
         self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
-        let _wishes = Some({
-            cx.observe(&files, |_, _, cx| cx.notify()).detach();
-            cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
-                this.grant(files, wish, window, cx)
-            })
-        });
+        self.register_files_wishes(&files, window, cx);
         let monitor = (host.protocol == Protocol::Ssh).then(|| {
             let monitor = cx.new(|_| Monitor::new());
             cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
@@ -1173,19 +1313,14 @@ impl AppView {
             _view_sel,
             _view_input,
             _view_menu,
-            _wishes,
             _events,
         });
+        self.register_new_tab(id, None, None);
         self.show(Some(id), window, cx);
     }
 
     fn connect_non_ssh(&mut self, host: Host, window: &mut Window, cx: &mut Context<Self>) {
-        self.sessions.retain(|s| {
-            let Some(old) = s.host() else {
-                return true;
-            };
-            old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected)
-        });
+        let _ = self.take_reusable_dead_tab(&host, cx);
         let is_serial = host.protocol == Protocol::Serial;
         let id = self.next_id;
         self.next_id += 1;
@@ -1259,9 +1394,9 @@ impl AppView {
             _view_sel,
             _view_input,
             _view_menu,
-            _wishes: None,
             _events,
         });
+        self.register_new_tab(id, None, None);
         self.show(Some(id), window, cx);
     }
 
@@ -1340,23 +1475,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut before: Option<(Entity<Files>, Tab)> = None;
-        self.sessions.retain(|s| {
-            let Some(old) = s.host() else {
-                return true;
-            };
-            let keep_sess =
-                old.id != host.id || matches!(s.status, Status::Connecting | Status::Connected);
-            if !keep_sess {
-                let was = (&old.addr, old.port, &old.user, old.proxy_id);
-                if was == (&host.addr, host.port, &host.user, host.proxy_id)
-                    && let Some(files) = s.files.clone()
-                {
-                    before = Some((files, s.tab));
-                }
-            }
-            keep_sess
-        });
+        let before = self.take_reusable_dead_tab(&host, cx);
         let is_sftp = host.protocol == Protocol::Sftp;
         let (files, tab) = before.unwrap_or_else(|| {
             let name = host.name.clone().into();
@@ -1368,12 +1487,7 @@ impl AppView {
         let tab = if is_sftp { Tab::Files } else { tab };
         self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
-        let _wishes = Some({
-            cx.observe(&files, |_, _, cx| cx.notify()).detach();
-            cx.subscribe_in(&files, window, |this, files, wish, window, cx| {
-                this.grant(files, wish, window, cx)
-            })
-        });
+        self.register_files_wishes(&files, window, cx);
         let monitor = (host.protocol == Protocol::Ssh).then(|| {
             let monitor = cx.new(|_| Monitor::new());
             cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
@@ -1426,9 +1540,9 @@ impl AppView {
             _view_sel,
             _view_input,
             _view_menu,
-            _wishes,
             _events,
         });
+        self.register_new_tab(id, None, None);
         self.show(Some(id), window, cx);
     }
 
@@ -1441,13 +1555,45 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session(id) else {
+        let Some((view, ever_connected, files_id, monitor_id)) = self.session(id).map(|s| {
+            (
+                s.view.clone(),
+                s.ever_connected,
+                s.files.as_ref().map(|f| f.entity_id()),
+                s.monitor.as_ref().map(|m| m.entity_id()),
+            )
+        }) else {
             return;
         };
+        // 若原地重连的窗格与其他兄弟窗格共享 Files/Monitor，先拆出独立实例，
+        // 避免新独立连接覆盖兄弟窗格正在使用的 SFTP 与监控通道。
+        let shared_files = files_id.is_some_and(|fid| {
+            self.sessions
+                .iter()
+                .any(|s| s.id != id && s.files.as_ref().is_some_and(|f| f.entity_id() == fid))
+        });
+        let shared_monitor = monitor_id.is_some_and(|mid| {
+            self.sessions
+                .iter()
+                .any(|s| s.id != id && s.monitor.as_ref().is_some_and(|m| m.entity_id() == mid))
+        });
+        let detached_files = shared_files.then(|| {
+            let name = host.name.clone().into();
+            let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+            let left = self.leftovers.entry(server).or_default().clone();
+            let f = cx.new(|cx| Files::new(name, left, window, cx));
+            self.sync_files_prefs(&f, &host, cx);
+            self.register_files_wishes(&f, window, cx);
+            f
+        });
+        let detached_monitor = shared_monitor.then(|| {
+            let m = cx.new(|_| Monitor::new());
+            cx.observe(&m, |_, _, cx| cx.notify()).detach();
+            m
+        });
         let is_sftp = host.protocol == Protocol::Sftp;
-        let view = session.view.clone();
         let shared = view.read(cx).shared_handle().clone();
-        if session.ever_connected {
+        if ever_connected {
             shared.append_notice_line(i18n::tr("正在重新连接…", "Reconnecting…"));
         }
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1466,6 +1612,12 @@ impl AppView {
             Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
         });
         if let Some(s) = self.session_mut(id) {
+            if let Some(f) = detached_files {
+                s.files = Some(f);
+            }
+            if let Some(m) = detached_monitor {
+                s.monitor = Some(m);
+            }
             s.kind = SessionKind::Ssh(host);
             s.status = Status::Connecting;
             s.link = None;
@@ -1497,6 +1649,7 @@ impl AppView {
             view,
             window,
             move |this, _, req: &crate::term_view::ContextMenuRequested, window, cx| {
+                this.focus_pane(id, window, cx);
                 this.open_menu(
                     Owner::Terminal {
                         session: id,
@@ -1532,6 +1685,26 @@ impl AppView {
         });
     }
 
+    /// 多个分屏窗格共享同一份 `Files` 时，仅允许焦点窗格驱动目录自动跟随，防止兄弟窗格抢刷列表。
+    pub(super) fn should_follow_terminal_cwd(&self, sid: usize) -> bool {
+        if !self.settings.sftp_follow_terminal {
+            return false;
+        }
+        if self.active == Some(sid) {
+            return true;
+        }
+        let Some(fid) = self
+            .session(sid)
+            .and_then(|s| s.files.as_ref().map(|f| f.entity_id()))
+        else {
+            return false;
+        };
+        !self
+            .sessions
+            .iter()
+            .any(|s| s.id != sid && s.files.as_ref().is_some_and(|f| f.entity_id() == fid))
+    }
+
     pub(super) fn on_terminal_osc_cwd(
         &mut self,
         id: usize,
@@ -1539,7 +1712,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.sftp_follow_terminal {
+        if !self.should_follow_terminal_cwd(id) {
             return;
         }
         let Some((files, alt_screen)) = self.session(id).map(|s| {
@@ -1714,14 +1887,63 @@ impl AppView {
                     self.show(Some(id), window, cx);
                 }
             }
+            Event::ReuseChannelDenied => {
+                // 服务端拒绝复用第二条通道（如 MaxSessions 1），自动拆出独立 Files/Monitor 并建立独立 SSH 连接。
+                let Some((host, files_id, monitor_id)) = self.session(id).and_then(|s| {
+                    let h = s.host()?.clone();
+                    Some((
+                        h,
+                        s.files.as_ref().map(|f| f.entity_id()),
+                        s.monitor.as_ref().map(|m| m.entity_id()),
+                    ))
+                }) else {
+                    return;
+                };
+                let shared_files = files_id.is_some_and(|fid| {
+                    self.sessions
+                        .iter()
+                        .any(|s| s.id != id && s.files.as_ref().is_some_and(|f| f.entity_id() == fid))
+                });
+                let shared_monitor = monitor_id.is_some_and(|mid| {
+                    self.sessions.iter().any(|s| {
+                        s.id != id && s.monitor.as_ref().is_some_and(|m| m.entity_id() == mid)
+                    })
+                });
+                let new_files = if shared_files {
+                    let name = host.name.clone().into();
+                    let server = (host.addr.clone(), host.port, host.user.clone(), host.proxy_id);
+                    let left = self.leftovers.entry(server).or_default().clone();
+                    let f = cx.new(|cx| Files::new(name, left, window, cx));
+                    self.sync_files_prefs(&f, &host, cx);
+                    self.register_files_wishes(&f, window, cx);
+                    Some(f)
+                } else {
+                    None
+                };
+                let new_monitor = shared_monitor.then(|| {
+                    let m = cx.new(|_| Monitor::new());
+                    cx.observe(&m, |_, _, cx| cx.notify()).detach();
+                    m
+                });
+                if let Some(s) = self.session_mut(id) {
+                    if let Some(f) = new_files {
+                        s.files = Some(f);
+                    }
+                    if let Some(m) = new_monitor {
+                        s.monitor = Some(m);
+                    }
+                }
+                self.reconnect_in_place(id, window, cx);
+                return;
+            }
             Event::Closed => {
                 if let Some(session) = self.session_mut(id) {
                     session.status = Status::Closed;
                     session.pending_auth = None;
                     session.reconnect = None;
                     session.cwd_probe = None;
-                    session.let_go(cx);
                 }
+                self.release_session_resources(id, cx);
             }
             Event::Failed(why) => {
                 let ask = front && matches!(why, Failure::Passphrase { .. });
@@ -1733,11 +1955,11 @@ impl AppView {
                     session.cwd_probe = None;
                     session.keep_all.clear();
                     session.status = Status::Failed(why);
-                    session.let_go(cx);
                     h
                 } else {
                     None
                 };
+                self.release_session_resources(id, cx);
                 if is_lost {
                     self.schedule_auto_reconnect(id, window, cx);
                 }

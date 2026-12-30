@@ -1139,7 +1139,10 @@ impl AppView {
                         });
                         true
                     }
-                    Event::Wakeup | Event::LocalStarted(_) | Event::StreamConnected => false,
+                    Event::Wakeup
+                    | Event::LocalStarted(_)
+                    | Event::StreamConnected
+                    | Event::ReuseChannelDenied => false,
                 };
                 if done {
                     break;

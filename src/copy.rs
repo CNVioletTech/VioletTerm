@@ -254,7 +254,7 @@ static EN: Copy = Copy {
     quick_new: "Add a server",
     quick_files: "Upload & download",
     quick_forward: "SSH port tunnels",
-    quick_settings: "Theme, keys & updates",
+    quick_settings: "Themes & security",
     group_add: "Organize your servers",
     key_new_title: "First connection — verify host fingerprint",
     key_new_body: "Fingerprints confirm you're reaching the real server and prevent spoofing. Compare with the administrator's fingerprint before continuing.",

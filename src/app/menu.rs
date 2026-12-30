@@ -35,6 +35,14 @@ pub(super) enum Owner {
     AiMode(usize),
     /// 多执行栏的“按分组”快选菜单。
     BroadcastGroups,
+    /// 顶部标签页右键菜单。
+    Tab(usize),
+    /// 分屏选择要打开的主机（或本地终端）。
+    SplitPicker {
+        tab_id: usize,
+        target_sid: usize,
+        axis: tabs::SplitAxis,
+    },
     /// 终端鼠标右键快捷菜单。
     Terminal { session: usize, url: Option<String> },
 }
@@ -121,23 +129,59 @@ impl AppView {
                 let Some(host) = self.hosts.get(*id).cloned() else {
                     return;
                 };
+                let split_target = self
+                    .active_tab()
+                    .filter(|_| {
+                        self.can_split_active_terminal_tab()
+                            && matches!(host.protocol, Protocol::Ssh | Protocol::Telnet | Protocol::Serial)
+                    })
+                    .map(|t| (t.tab_id, t.focused));
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let [connect, edit, doomed] = [(); 3].map(|_| host.clone());
                     let conn_icon = if host.protocol == Protocol::Rdp { "monitor" } else { "terminal" };
-                    menu.min_w(px(156.))
-                        .item(item(&app, conn_icon, i18n::tr("连接", "Connect"), false, move |this, window, cx| {
-                            this.start(connect.clone(), window, cx)
-                        }))
+                    let mut menu = menu
+                        .min_w(px(184.))
+                        .item(item(
+                            &app,
+                            conn_icon,
+                            i18n::tr("连接", "Connect"),
+                            false,
+                            move |this, window, cx| this.start(connect.clone(), window, cx),
+                        ))
                         .item(item(&app, "pencil", i18n::tr("编辑", "Edit"), false, move |this, window, cx| {
                             this.open_form(Some(edit.clone()), window, cx)
                         }))
                         .item(item(&app, "copy-plus", i18n::tr("复制一份", "Duplicate"), false, move |this, window, cx| {
                             this.copy_host(host.id, window, cx)
-                        }))
-                        .separator()
-                        .item(item(&app, "trash", i18n::tr("删除", "Delete"), true, move |this, window, cx| {
+                        }));
+                    if let Some((tab_id, target_sid)) = split_target {
+                        let split_host = host.clone();
+                        menu = menu.item(item(
+                            &app,
+                            "columns-2",
+                            i18n::tr("在当前标签分屏打开", "Open in Split Pane"),
+                            false,
+                            move |this, window, cx| {
+                                this.split_with_target(
+                                    tab_id,
+                                    target_sid,
+                                    tabs::SplitAxis::Horizontal,
+                                    Some(split_host.clone()),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        ));
+                    }
+                    menu.separator().item(item(
+                        &app,
+                        "trash",
+                        i18n::tr("删除", "Delete"),
+                        true,
+                        move |this, window, cx| {
                             this.ask_delete(Doomed::Host(doomed.clone()), window, cx)
-                        }))
+                        },
+                    ))
                 })
             }
             // 默认分组不能改名也不能删，没有菜单。
@@ -657,6 +701,243 @@ impl AppView {
                     )
                 })
             }
+            Owner::Tab(tab_id) => {
+                let tab_id = *tab_id;
+                let Some(tab) = self.tab(tab_id) else {
+                    return;
+                };
+                let focused_sid = tab.focused;
+                let leaf_count = tab.tree.leaf_count();
+                let locked = tab.locked;
+                let cur_color = tab.color;
+                let supports_term = self
+                    .session(focused_sid)
+                    .is_some_and(|s| s.supports_terminal());
+                let can_split = supports_term && leaf_count < MAX_SPLIT_PANES;
+                let has_other_unlocked = self.has_unlocked_other_tabs(tab_id);
+                let has_right_unlocked = self.has_unlocked_right_tabs(tab_id);
+                let mac = cfg!(target_os = "macos");
+                let k_h = if mac { "⌘D" } else { "Ctrl+Shift+D" };
+                let k_v = if mac { "⌘⇧D" } else { "Alt+Shift+D" };
+                let picker_pos = match from {
+                    At::Pointer(p) | At::Button(p) | At::Above(p) | At::AboveRight(p) => p,
+                };
+                let color_app = app.clone();
+                let color_row = PopupMenuItem::element(move |_, cx| {
+                    let p = theme::current(cx);
+                    let pick = |opt: Option<TabColor>, id_suffix: &'static str, title: &'static str| {
+                        let a = color_app.clone();
+                        let active = cur_color == opt;
+                        div()
+                            .id((id_suffix, tab_id))
+                            .cursor_pointer()
+                            .p(px(2.))
+                            .rounded_full()
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(title).build(window, cx)
+                            })
+                            .child(tabs::tab_color_swatch(opt, active, p))
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = a.update(cx, |this, cx| {
+                                    this.set_tab_color(tab_id, opt, cx);
+                                    this.menu = None;
+                                    this.show(this.active, window, cx);
+                                });
+                            })
+                    };
+                    row()
+                        .w_full()
+                        .h(px(32.))
+                        .gap(px(5.))
+                        .text_size(px(12.5))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(p.text_2))
+                                .child(i18n::tr("颜色标记", "Color Tag")),
+                        )
+                        .child(pick(None, "tab-color-none", i18n::tr("无颜色", "None")))
+                        .child(pick(Some(TabColor::Red), "tab-color-red", TabColor::Red.label()))
+                        .child(pick(Some(TabColor::Amber), "tab-color-amber", TabColor::Amber.label()))
+                        .child(pick(Some(TabColor::Green), "tab-color-green", TabColor::Green.label()))
+                        .child(pick(Some(TabColor::Blue), "tab-color-blue", TabColor::Blue.label()))
+                        .child(pick(Some(TabColor::Purple), "tab-color-purple", TabColor::Purple.label()))
+                })
+                .accessibility_label(i18n::tr("颜色标记", "Color Tag"));
+
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    menu.min_w(px(248.))
+                        .item(item_with_key(
+                            &app,
+                            "copy",
+                            i18n::tr("克隆当前会话", "Duplicate Tab"),
+                            None,
+                            false,
+                            move |this, window, cx| this.duplicate_tab(tab_id, window, cx),
+                        ))
+                        .item(
+                            item_with_key(
+                                &app,
+                                "columns-2",
+                                i18n::tr("向右分屏", "Split Right"),
+                                Some(k_h),
+                                false,
+                                move |this, window, cx| {
+                                    this.split_pane_same(focused_sid, SplitAxis::Horizontal, window, cx)
+                                },
+                            )
+                            .disabled(!can_split),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "rows-2",
+                                i18n::tr("向下分屏", "Split Down"),
+                                Some(k_v),
+                                false,
+                                move |this, window, cx| {
+                                    this.split_pane_same(focused_sid, SplitAxis::Vertical, window, cx)
+                                },
+                            )
+                            .disabled(!can_split),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "server",
+                                i18n::tr("在分屏打开其他主机…", "Split with Host…"),
+                                Some("▸"),
+                                false,
+                                move |_, window, cx| {
+                                    let weak = cx.weak_entity();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.open_menu(
+                                                Owner::SplitPicker {
+                                                    tab_id,
+                                                    target_sid: focused_sid,
+                                                    axis: SplitAxis::Horizontal,
+                                                },
+                                                At::Pointer(picker_pos + point(px(12.), px(12.))),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                },
+                            )
+                            .disabled(!can_split),
+                        )
+                        .separator()
+                        .item(color_row)
+                        .item(item_with_key(
+                            &app,
+                            if locked { "lock-open" } else { "lock" },
+                            if locked {
+                                i18n::tr("解锁此标签页", "Unlock Tab")
+                            } else {
+                                i18n::tr("锁定标签页（防误关）", "Lock Tab (Prevent Close)")
+                            },
+                            if locked {
+                                Some(i18n::tr("已防误关", "Protected"))
+                            } else {
+                                None
+                            },
+                            false,
+                            move |this, window, cx| this.toggle_tab_lock(tab_id, window, cx),
+                        ))
+                        .separator()
+                        .item(
+                            item_with_key(
+                                &app,
+                                "x",
+                                i18n::tr("关闭标签页", "Close Tab"),
+                                None,
+                                false,
+                                move |this, window, cx| this.ask_close_tab(tab_id, window, cx),
+                            )
+                            .disabled(locked),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "x",
+                                i18n::tr("关闭其他标签页", "Close Other Tabs"),
+                                Some(i18n::tr("跳过已锁", "Skips locked")),
+                                false,
+                                move |this, window, cx| this.ask_close_other_tabs(tab_id, window, cx),
+                            )
+                            .disabled(!has_other_unlocked),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "x",
+                                i18n::tr("关闭右侧标签页", "Close Tabs to Right"),
+                                None,
+                                false,
+                                move |this, window, cx| {
+                                    this.ask_close_tabs_to_right(tab_id, window, cx)
+                                },
+                            )
+                            .disabled(!has_right_unlocked),
+                        )
+                })
+            }
+            Owner::SplitPicker {
+                tab_id,
+                target_sid,
+                axis,
+            } => {
+                let (tab_id, target_sid, axis) = (*tab_id, *target_sid, *axis);
+                let candidates: Vec<Host> = self
+                    .hosts
+                    .hosts()
+                    .iter()
+                    .filter(|h| matches!(h.protocol, Protocol::Ssh | Protocol::Telnet | Protocol::Serial))
+                    .cloned()
+                    .collect();
+                PopupMenu::build(window, cx, |menu, _, _| {
+                    let mut menu = menu
+                        .min_w(px(220.))
+                        .max_h(px(360.))
+                        .scrollable(true)
+                        .item(item(
+                            &app,
+                            "square-terminal",
+                            i18n::tr("本地终端", "Local Terminal"),
+                            false,
+                            move |this, window, cx| {
+                                this.split_with_target(tab_id, target_sid, axis, None, window, cx)
+                            },
+                        ));
+                    if !candidates.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for host in candidates {
+                        let icon_name = match host.protocol {
+                            Protocol::Ssh => "server",
+                            Protocol::Telnet => "square-terminal",
+                            Protocol::Serial => "cable",
+                            _ => "server",
+                        };
+                        let label = format!("{} · {}", host.name, host.addr);
+                        let chosen = host.clone();
+                        menu = menu.item(item(&app, icon_name, label, false, move |this, window, cx| {
+                            this.split_with_target(
+                                tab_id,
+                                target_sid,
+                                axis,
+                                Some(chosen.clone()),
+                                window,
+                                cx,
+                            )
+                        }));
+                    }
+                    menu
+                })
+            }
             Owner::Terminal { session: sid, url } => {
                 let sid = *sid;
                 let Some(sess) = self.session(sid) else {
@@ -664,12 +945,16 @@ impl AppView {
                 };
                 let has_sel = sess.view.read(cx).has_selection();
                 let connected = matches!(sess.status, Status::Connected);
+                let leaf_count = self
+                    .tab_of_session(sid)
+                    .map_or(1, |t| t.tree.leaf_count());
+                let can_split = sess.supports_terminal() && leaf_count < MAX_SPLIT_PANES;
                 let url = url.clone();
                 let mac = cfg!(target_os = "macos");
-                let (k_copy, k_paste, k_all, k_find, k_clear) = if mac {
-                    ("⌘C", "⌘V", "⌘A", "⌘F", "⌘L")
+                let (k_copy, k_paste, k_all, k_find, k_clear, k_sh, k_sv) = if mac {
+                    ("⌘C", "⌘V", "⌘A", "⌘F", "⌘L", "⌘D", "⌘⇧D")
                 } else {
-                    ("Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl+Shift+A", "Ctrl+Shift+F", "Ctrl+L")
+                    ("Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl+Shift+A", "Ctrl+Shift+F", "Ctrl+L", "Ctrl+Shift+D", "Alt+Shift+D")
                 };
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let mut menu = menu
@@ -727,7 +1012,8 @@ impl AppView {
                             },
                         ));
                     }
-                    menu.separator()
+                    menu = menu
+                        .separator()
                         .item(item_with_key(
                             &app,
                             "check",
@@ -748,7 +1034,7 @@ impl AppView {
                             Some(k_find),
                             false,
                             move |this, window, cx| {
-                                this.active = Some(sid);
+                                this.focus_pane(sid, window, cx);
                                 this.open_find(window, cx);
                             },
                         ))
@@ -768,6 +1054,44 @@ impl AppView {
                             )
                             .disabled(!connected),
                         )
+                        .separator()
+                        .item(
+                            item_with_key(
+                                &app,
+                                "columns-2",
+                                i18n::tr("向右分屏", "Split Right"),
+                                Some(k_sh),
+                                false,
+                                move |this, window, cx| {
+                                    this.split_pane_same(sid, SplitAxis::Horizontal, window, cx)
+                                },
+                            )
+                            .disabled(!can_split),
+                        )
+                        .item(
+                            item_with_key(
+                                &app,
+                                "rows-2",
+                                i18n::tr("向下分屏", "Split Down"),
+                                Some(k_sv),
+                                false,
+                                move |this, window, cx| {
+                                    this.split_pane_same(sid, SplitAxis::Vertical, window, cx)
+                                },
+                            )
+                            .disabled(!can_split),
+                        );
+                    if leaf_count > 1 {
+                        menu = menu.item(item_with_key(
+                            &app,
+                            "x",
+                            i18n::tr("关闭当前分屏", "Close Pane"),
+                            None,
+                            false,
+                            move |this, window, cx| this.ask_close_pane(sid, window, cx),
+                        ));
+                    }
+                    menu
                 })
             }
         };
