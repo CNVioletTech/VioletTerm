@@ -63,6 +63,7 @@ impl AppView {
             Dialog::File(ask) => self.file_dialog(ask, cx),
             Dialog::Editor(modal) => self.editor_dialog(modal, window, cx),
             Dialog::Shortcut(ask) => self.shortcut_dialog(ask, cx),
+            Dialog::ShortcutVars(fill) => self.shortcut_vars_dialog(fill, cx),
             Dialog::Settings(prefs) => self.settings_dialog(prefs, window, cx),
             Dialog::AiSettings(modal) => self.ai_settings_dialog(modal, window, cx),
             Dialog::Account(modal) => self.account_dialog(modal, window, cx),

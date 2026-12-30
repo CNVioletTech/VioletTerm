@@ -23,6 +23,7 @@ mod sync;
 mod sync_crypto;
 mod telnet;
 mod term;
+mod term_assist;
 mod term_transfer;
 mod term_view;
 mod theme;
@@ -51,6 +52,11 @@ fn main() {
                 initial_settings.copy_on_select,
                 initial_settings.osc52_clipboard,
                 initial_settings.click_open_url,
+            );
+            term_assist::set_live_assist(
+                initial_settings.term_ghost_text,
+                initial_settings.term_highlight,
+                &initial_settings.highlight_rules,
             );
             let initial_lang = initial_settings.language.resolve(i18n::detect_system());
             i18n::apply_language(initial_lang, cx);
@@ -115,6 +121,7 @@ fn main() {
                         .as_ref()
                         .and_then(|view| {
                             view.update(cx, |this, cx| {
+                                this.stop_all_loggers(cx);
                                 let forced = this.is_force_quitting();
                                 if !forced && this.has_unfinished(cx) {
                                     this.stop_all_transfers(cx);

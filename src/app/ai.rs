@@ -1473,6 +1473,14 @@ impl AppView {
                     ],
                 }
             }
+            Some(Dialog::Shortcut(ask)) => {
+                cx.stop_propagation();
+                vec![ask.name.clone(), ask.group.clone(), ask.command.clone()]
+            }
+            Some(Dialog::ShortcutVars(fill)) => {
+                cx.stop_propagation();
+                fill.inputs.iter().map(|(_, e)| e.clone()).collect()
+            }
             Some(Dialog::Account(modal)) => {
                 cx.stop_propagation();
                 match &modal.view {

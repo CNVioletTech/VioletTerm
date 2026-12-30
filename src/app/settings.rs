@@ -5,8 +5,9 @@ use super::{dialogs::title, *};
 use crate::{
     copy,
     i18n::{self, Lang, LanguagePref},
-    store::KnownHostEntry,
+    store::{HighlightRule, HighlightTone, KnownHostEntry, MAX_HIGHLIGHT_RULES},
     term,
+    term_assist,
     theme::{self, Palette, ThemeId},
     update::{self, UpdateOutcome},
 };
@@ -22,6 +23,7 @@ pub(super) enum SettingsTab {
     #[default]
     Appearance,
     TerminalSecurity,
+    AssistLogs,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,12 +48,19 @@ pub(super) struct Prefs {
     pub fp_search: Entity<InputState>,
     pub ext_editor: Entity<InputState>,
     pub term_dl_dir: Entity<InputState>,
+    pub term_log_dir: Entity<InputState>,
+    pub adding_rule: bool,
+    pub rule_name: Entity<InputState>,
+    pub rule_pattern: Entity<InputState>,
+    pub rule_tone: HighlightTone,
+    pub rule_error: Option<SharedString>,
     pub known_hosts: Vec<KnownHostEntry>,
     pub slider: Entity<SliderState>,
     _slider: Subscription,
     _fp_search: Subscription,
     _ext_editor: Subscription,
     _term_dl_dir: Subscription,
+    _term_log_dir: Subscription,
 }
 
 impl AppView {
@@ -133,6 +142,32 @@ impl AppView {
                 cx.notify();
             }
         });
+        let log_placeholder = store::Settings::default_term_log_dir_display();
+        let term_log_dir = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved.term_log_dir.clone())
+                .placeholder(match i18n::live() {
+                    Lang::ZhCn => format!("留空默认保存到 {log_placeholder}"),
+                    Lang::En => format!("Leave empty for default ({log_placeholder})"),
+                })
+        });
+        let _term_log_dir = cx.subscribe(&term_log_dir, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(Dialog::Settings(prefs)) = &mut this.dialog
+            {
+                prefs.draft.term_log_dir =
+                    store::sanitize_download_dir(&input.read(cx).value());
+                cx.notify();
+            }
+        });
+        let rule_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::tr("如：数据库超时", "e.g. DB Timeout"))
+        });
+        let rule_pattern = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::tr("如：\\b(DEADLOCK|OOM)\\b", r"e.g. \b(DEADLOCK|OOM)\b"))
+        });
         let known_hosts = self.known.list().unwrap_or_default();
         self.dialog = Some(Dialog::Settings(Prefs {
             draft: saved.clone(),
@@ -141,12 +176,19 @@ impl AppView {
             fp_search,
             ext_editor,
             term_dl_dir,
+            term_log_dir,
+            adding_rule: false,
+            rule_name,
+            rule_pattern,
+            rule_tone: HighlightTone::Error,
+            rule_error: None,
             known_hosts,
             slider,
             _slider,
             _fp_search,
             _ext_editor,
             _term_dl_dir,
+            _term_log_dir,
         }));
         window.focus(&self.dialog_focus, cx);
         cx.notify();
@@ -223,6 +265,210 @@ impl AppView {
         };
         prefs.draft.term_ask_download_dir = ask;
         cx.notify();
+    }
+
+    pub(super) fn toggle_ghost_text(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.term_ghost_text = on;
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn toggle_term_highlight(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.term_highlight = on;
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn clear_command_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = term_assist::clear_history() {
+            self.warn(
+                match i18n::live() {
+                    Lang::ZhCn => format!("清空本地历史失败：{err}"),
+                    Lang::En => format!("Failed to clear history: {err}"),
+                },
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_adding_rule(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.adding_rule = on;
+        prefs.rule_error = None;
+        if on {
+            let name = prefs.rule_name.clone();
+            let pattern = prefs.rule_pattern.clone();
+            name.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+            pattern.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_new_rule_tone(&mut self, tone: HighlightTone, cx: &mut Context<Self>) {
+        if let Some(Dialog::Settings(prefs)) = &mut self.dialog {
+            prefs.rule_tone = tone;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn add_highlight_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        if prefs.draft.highlight_rules.len() >= MAX_HIGHLIGHT_RULES {
+            prefs.rule_error = Some(
+                match i18n::live() {
+                    Lang::ZhCn => format!("最多保留 {MAX_HIGHLIGHT_RULES} 条高亮规则"),
+                    Lang::En => format!("Maximum of {MAX_HIGHLIGHT_RULES} highlight rules reached"),
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let pattern = prefs.rule_pattern.read(cx).value().trim().to_string();
+        if let Err(err) = term_assist::validate_highlight_regex(&pattern) {
+            prefs.rule_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+        let raw_name = prefs.rule_name.read(cx).value().trim().to_string();
+        let name: String = raw_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        let next_id = prefs
+            .draft
+            .highlight_rules
+            .iter()
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let tone = prefs.rule_tone;
+        prefs.draft.highlight_rules.push(HighlightRule {
+            id: next_id,
+            name: if name.is_empty() {
+                tone.label().to_string()
+            } else {
+                name
+            },
+            pattern,
+            tone,
+            enabled: true,
+        });
+        prefs.adding_rule = false;
+        prefs.rule_error = None;
+        let name_in = prefs.rule_name.clone();
+        let pat_in = prefs.rule_pattern.clone();
+        name_in.update(cx, |s, cx| s.set_value("", window, cx));
+        pat_in.update(cx, |s, cx| s.set_value("", window, cx));
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn toggle_highlight_rule(&mut self, rule_id: u64, on: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        if let Some(rule) = prefs.draft.highlight_rules.iter_mut().find(|r| r.id == rule_id) {
+            rule.enabled = on;
+        }
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn remove_highlight_rule(&mut self, rule_id: u64, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.highlight_rules.retain(|r| r.id != rule_id);
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn reset_highlight_rules(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.highlight_rules = store::default_highlight_rules();
+        prefs.adding_rule = false;
+        prefs.rule_error = None;
+        term_assist::set_live_assist(
+            prefs.draft.term_ghost_text,
+            prefs.draft.term_highlight,
+            &prefs.draft.highlight_rules,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn toggle_term_auto_log(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::Settings(prefs)) = &mut self.dialog else {
+            return;
+        };
+        prefs.draft.term_auto_log = on;
+        cx.notify();
+    }
+
+    pub(super) fn browse_term_log_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(i18n::tr("选择会话日志保存目录", "Select Session Log Folder").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.pop() else {
+                return;
+            };
+            let clean = store::sanitize_download_dir(&chosen.to_string_lossy());
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(Dialog::Settings(prefs)) = &mut this.dialog {
+                    prefs.draft.term_log_dir = clean.clone();
+                    let input = prefs.term_log_dir.clone();
+                    input.update(cx, |state, cx| state.set_value(clean, window, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn browse_term_download_dir(
@@ -390,6 +636,24 @@ impl AppView {
             prefs
                 .fp_search
                 .update(cx, |input, cx| input.set_placeholder(fp_hint, window, cx));
+            let log_placeholder = store::Settings::default_term_log_dir_display();
+            let log_hint = match i18n::live() {
+                Lang::ZhCn => format!("留空默认保存到 {log_placeholder}"),
+                Lang::En => format!("Leave empty for default ({log_placeholder})"),
+            };
+            prefs
+                .term_log_dir
+                .update(cx, |input, cx| input.set_placeholder(log_hint, window, cx));
+            prefs.rule_name.update(cx, |input, cx| {
+                input.set_placeholder(i18n::tr("如：数据库超时", "e.g. DB Timeout"), window, cx)
+            });
+            prefs.rule_pattern.update(cx, |input, cx| {
+                input.set_placeholder(
+                    i18n::tr("如：\\b(DEADLOCK|OOM)\\b", r"e.g. \b(DEADLOCK|OOM)\b"),
+                    window,
+                    cx,
+                )
+            });
         }
         self.refresh_broadcast_placeholder(window, cx);
         let find_hint = i18n::tr("查找", "Find");
@@ -494,6 +758,11 @@ impl AppView {
             saved.osc52_clipboard,
             saved.click_open_url,
         );
+        term_assist::set_live_assist(
+            saved.term_ghost_text,
+            saved.term_highlight,
+            &saved.highlight_rules,
+        );
         apply_theme(saved.resolved_theme(self.system_dark), cx);
         self.apply_active_language(saved.language.resolve(self.system_lang), window, cx);
         window.refresh();
@@ -510,6 +779,11 @@ impl AppView {
             self.settings.copy_on_select,
             self.settings.osc52_clipboard,
             self.settings.click_open_url,
+        );
+        term_assist::set_live_assist(
+            self.settings.term_ghost_text,
+            self.settings.term_highlight,
+            &self.settings.highlight_rules,
         );
         apply_theme(self.settings.resolved_theme(self.system_dark), cx);
         let lang = self.settings.language.resolve(self.system_lang);
@@ -676,12 +950,10 @@ impl AppView {
         };
         let line_height = px((size as f32 * 1.5).round());
         let max_body_h = (window.viewport_size().height - px(206.)).max(px(260.));
-        let modal_w = if prefs.tab == SettingsTab::TerminalSecurity {
-            604.
-        } else if mac {
-            520.
+        let modal_w = if prefs.tab == SettingsTab::Appearance && mac {
+            548.
         } else {
-            596.
+            624.
         };
 
         let seg_tab = |tab: SettingsTab, ic_name: &'static str, label: &'static str| -> Stateful<Div> {
@@ -691,12 +963,13 @@ impl AppView {
                 .id(SharedString::from(match tab {
                     SettingsTab::Appearance => "settings-tab-appearance",
                     SettingsTab::TerminalSecurity => "settings-tab-security",
+                    SettingsTab::AssistLogs => "settings-tab-assist",
                 }))
                 .flex_1()
                 .min_w_0()
                 .h(px(29.))
-                .px(px(10.))
-                .gap(px(6.))
+                .px(px(8.))
+                .gap(px(5.))
                 .justify_center()
                 .rounded(px(7.))
                 .cursor_pointer()
@@ -707,9 +980,9 @@ impl AppView {
                         this.hover(move |style| style.bg(rgb(hover)))
                     }
                 })
-                .child(icon(ic_name, 14., if on { p.primary } else { p.text_2 }))
+                .child(icon(ic_name, 13.5, if on { p.primary } else { p.text_2 }))
                 .child(
-                    text(label, 12.5, if on { p.primary } else { p.text_2 })
+                    text(label, 12., if on { p.primary } else { p.text_2 })
                         .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                         .truncate(),
                 )
@@ -718,12 +991,17 @@ impl AppView {
         let tab_appearance = seg_tab(
             SettingsTab::Appearance,
             "palette",
-            i18n::tr("外观与语言", "Appearance & Language"),
+            i18n::tr("外观与语言", "Appearance"),
         );
         let tab_security = seg_tab(
             SettingsTab::TerminalSecurity,
             "shield-check",
-            i18n::tr("终端与安全", "Terminal & Security"),
+            i18n::tr("终端与安全", "Security"),
+        );
+        let tab_assist = seg_tab(
+            SettingsTab::AssistLogs,
+            "sparkles",
+            i18n::tr("补全、高亮与日志", "Assist & Logs"),
         );
 
         let body_content: Div = if prefs.tab == SettingsTab::Appearance {
@@ -854,8 +1132,10 @@ impl AppView {
                                 .child(text(label, 12.5, p.text_2))
                         })),
                 )
-        } else {
+        } else if prefs.tab == SettingsTab::TerminalSecurity {
             self.terminal_security_body(prefs, p, cx)
+        } else {
+            self.assist_logs_body(prefs, p, cx)
         };
 
         dialog(p, modal_w)
@@ -881,7 +1161,8 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(p.field_line))
                     .child(tab_appearance)
-                    .child(tab_security),
+                    .child(tab_security)
+                    .child(tab_assist),
             )
             .child(
                 col()
@@ -1598,6 +1879,431 @@ impl AppView {
                     )
                     .child(update_status)
                     .child(update_action),
+            )
+    }
+
+    fn assist_logs_body(
+        &self,
+        prefs: &Prefs,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let draft = &prefs.draft;
+        let hist_count = term_assist::history_len();
+        let clear_hist_label = match i18n::live() {
+            Lang::ZhCn => format!("清空历史 ({hist_count})"),
+            Lang::En => format!("Clear History ({hist_count})"),
+        };
+        let keycap = |label: &'static str| {
+            row()
+                .flex_none()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(p.control_line))
+                .bg(rgb(p.tile))
+                .child(text(label, 11., p.text_2).font_family(MONO))
+        };
+        let tone_badge = |tone: HighlightTone| {
+            let (bg, fg) = match tone {
+                HighlightTone::Error => (p.danger_soft, p.danger_text),
+                HighlightTone::Warn => (p.warn_soft, p.warn_text),
+                HighlightTone::Ok => (p.ok_soft, p.ok_text),
+                HighlightTone::Info => (p.active, p.primary),
+            };
+            (bg, fg)
+        };
+        let can_add = draft.highlight_rules.len() < MAX_HIGHLIGHT_RULES;
+        let rules_len = draft.highlight_rules.len();
+        let hover_danger = p.danger_soft;
+        let hover_tile = p.active;
+
+        col()
+            .gap(px(10.))
+            // 1. 行内灰色历史补全卡片
+            .child(
+                col()
+                    .p(px(13.))
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(p.control_line))
+                    .bg(rgb(p.control))
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        text(
+                                            i18n::tr(
+                                                "行内灰色历史补全 (Ghost Text)",
+                                                "Inline History Autocomplete (Ghost Text)",
+                                            ),
+                                            13.,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(text(
+                                        i18n::tr(
+                                            "仅学习已回显命令行（自动过滤无回显密码与 PASSWORD/TOKEN/KEY，本机 0600 不上云）",
+                                            "Learns echoed commands only (blocks hidden password prompts & secrets; local 0600)",
+                                        ),
+                                        11.5,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(
+                                Switch::new("term-ghost-text")
+                                    .checked(draft.term_ghost_text)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.toggle_ghost_text(*on, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(text(i18n::tr("采纳键：", "Keys:"), 11.5, p.text_3))
+                            .child(keycap("→"))
+                            .child(text("/", 11., p.text_3))
+                            .child(keycap("End"))
+                            .child(text(i18n::tr("整条", "Full"), 11.5, p.text_3))
+                            .child(keycap("Alt+→"))
+                            .child(text(i18n::tr("下一词", "Word"), 11.5, p.text_3))
+                            .child(keycap("Tab"))
+                            .child(text(i18n::tr("留给远端", "Shell"), 11.5, p.text_3))
+                            .child(div().flex_1())
+                            .child(
+                                button("clear-ghost-history", clear_hist_label)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_command_history(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
+                    ),
+            )
+            // 2. 日志关键字正则高亮卡片
+            .child(
+                col()
+                    .p(px(13.))
+                    .gap(px(9.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(p.control_line))
+                    .bg(rgb(p.control))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(icon("highlighter", 15.5, p.primary))
+                            .child(
+                                text(
+                                    i18n::tr("日志关键字正则高亮", "Regex Log Highlighting"),
+                                    13.,
+                                    p.text,
+                                )
+                                .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                row()
+                                    .flex_none()
+                                    .h(px(19.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(p.badge))
+                                    .child(text(
+                                        i18n::tr("全屏自动暂停", "Paused in full-screen"),
+                                        10.5,
+                                        p.text_2,
+                                    )),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                button("reset-hl-rules", i18n::tr("恢复默认", "Reset"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_highlight_rules(cx)
+                                    }))
+                                    .build(p),
+                            )
+                            .child(
+                                row()
+                                    .id("add-hl-rule-open")
+                                    .flex_none()
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .gap(px(4.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(p.control_line))
+                                    .bg(rgb(p.tile))
+                                    .cursor_pointer()
+                                    .when(!can_add, |r| r.opacity(0.45).cursor_not_allowed())
+                                    .when(can_add, |r| r.hover(move |s| s.bg(rgb(hover_tile))))
+                                    .child(icon("plus", 12., p.text_2))
+                                    .child(text(
+                                        i18n::tr("新增规则", "Add Rule"),
+                                        11.5,
+                                        p.text,
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if can_add {
+                                            this.toggle_adding_rule(true, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Switch::new("term-highlight-master")
+                                    .checked(draft.term_highlight)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.toggle_term_highlight(*on, cx)
+                                    })),
+                            ),
+                    )
+                    .when(prefs.adding_rule, |this| {
+                        this.child(
+                            col()
+                                .p(px(10.))
+                                .gap(px(7.))
+                                .rounded(px(8.))
+                                .bg(rgb(p.tile))
+                                .border_1()
+                                .border_color(rgb(p.line))
+                                .child(
+                                    row()
+                                        .gap(px(7.))
+                                        .child(
+                                            div().w(px(140.)).flex_none().child(
+                                                gpui::Styled::h(Input::new(&prefs.rule_name), px(28.))
+                                                    .text_size(px(12.)),
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                gpui::Styled::h(
+                                                    Input::new(&prefs.rule_pattern),
+                                                    px(28.),
+                                                )
+                                                .font_family(MONO)
+                                                .text_size(px(11.5)),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .children(HighlightTone::ALL.into_iter().map(|t| {
+                                            let on = prefs.rule_tone == t;
+                                            let (bg, fg) = tone_badge(t);
+                                            row()
+                                                .id(SharedString::from(format!("hl-tone-{}", t.label())))
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(if on {
+                                                    rgb(fg)
+                                                } else {
+                                                    rgb(p.control_line)
+                                                })
+                                                .bg(rgb(if on { bg } else { p.control }))
+                                                .child(
+                                                    text(t.label(), 11., if on { fg } else { p.text_2 })
+                                                        .font_weight(if on {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        }),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_new_rule_tone(t, cx)
+                                                }))
+                                        }))
+                                        .child(div().flex_1())
+                                        .child(
+                                            button("hl-rule-cancel", i18n::tr("取消", "Cancel"))
+                                                .small()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_adding_rule(false, window, cx)
+                                                }))
+                                                .build(p),
+                                        )
+                                        .child(
+                                            button("hl-rule-save", i18n::tr("添加", "Add"))
+                                                .small()
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.add_highlight_rule(window, cx)
+                                                }))
+                                                .build(p),
+                                        ),
+                                )
+                                .when_some(prefs.rule_error.as_ref(), |c, err| {
+                                    c.child(text(err.clone(), 11., p.danger_text))
+                                }),
+                        )
+                    })
+                    .child(
+                        col()
+                            .id("hl-rules-list")
+                            .max_h(px(176.))
+                            .overflow_y_scroll()
+                            .gap(px(5.))
+                            .when(rules_len == 0, |c| {
+                                c.child(
+                                    row()
+                                        .h(px(36.))
+                                        .justify_center()
+                                        .child(text(
+                                            i18n::tr("暂无高亮规则", "No highlight rules"),
+                                            12.,
+                                            p.text_3,
+                                        )),
+                                )
+                            })
+                            .children(draft.highlight_rules.iter().enumerate().map(|(idx, rule)| {
+                                let rid = rule.id;
+                                let (bg, fg) = tone_badge(rule.tone);
+                                let display_name = rule.display_name();
+                                let pat = rule.pattern.clone();
+                                row()
+                                    .flex_none()
+                                    .h(px(32.))
+                                    .px(px(6.))
+                                    .gap(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(p.tile))
+                                    .child(
+                                        row()
+                                            .flex_none()
+                                            .min_w(px(76.))
+                                            .h(px(22.))
+                                            .px(px(7.))
+                                            .justify_center()
+                                            .rounded(px(5.))
+                                            .bg(rgb(bg))
+                                            .child(
+                                                text(display_name, 11., fg)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(
+                                        text(pat, 11.5, p.text_2)
+                                            .font_family(MONO)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        Switch::new(SharedString::from(format!("hl-sw-{rid}-{idx}")))
+                                            .checked(rule.enabled)
+                                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                                this.toggle_highlight_rule(rid, *on, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        row()
+                                            .id(("hl-del", idx))
+                                            .flex_none()
+                                            .size(px(22.))
+                                            .justify_center()
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(hover_danger)))
+                                            .child(icon("trash", 12., p.text_3))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_highlight_rule(rid, cx)
+                                            })),
+                                    )
+                            })),
+                    ),
+            )
+            // 3. 全局自动记录会话日志卡片
+            .child(
+                col()
+                    .p(px(13.))
+                    .gap(px(8.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(p.control_line))
+                    .bg(rgb(p.control))
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        text(
+                                            i18n::tr(
+                                                "全局自动记录会话日志",
+                                                "Auto-Record Session Logs",
+                                            ),
+                                            13.,
+                                            p.text,
+                                        )
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(text(
+                                        i18n::tr(
+                                            "默认关闭保护隐私；也可随时在终端顶栏单击「录制日志」",
+                                            "Off by default for privacy; toggle anytime from the terminal toolbar",
+                                        ),
+                                        11.5,
+                                        p.text_3,
+                                    )),
+                            )
+                            .child(
+                                Switch::new("term-auto-log")
+                                    .checked(draft.term_auto_log)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.toggle_term_auto_log(*on, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                text(i18n::tr("保存目录", "Log Folder"), 12., p.text_2)
+                                    .flex_none()
+                                    .w(px(64.)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    gpui::Styled::h(Input::new(&prefs.term_log_dir), px(28.))
+                                        .font_family(MONO)
+                                        .text_size(px(11.5)),
+                                ),
+                            )
+                            .child(
+                                button("browse-term-log", i18n::tr("浏览…", "Browse…"))
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.browse_term_log_dir(window, cx)
+                                    }))
+                                    .build(p),
+                            ),
+                    )
+                    .child(text(
+                        i18n::tr(
+                            "自动剥离 ANSI 并加时间戳 · 0700/0600 权限防软链 · 单文件 50 MiB 自动轮转 · 不上云",
+                            "ANSI-stripped & timestamped · 0700/0600 no-symlink · 50 MiB rotation · local only",
+                        ),
+                        11.,
+                        p.text_3,
+                    )),
             )
     }
 }

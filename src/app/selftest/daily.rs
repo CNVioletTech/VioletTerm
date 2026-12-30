@@ -485,7 +485,7 @@ pub async fn pose(
             pause(cx, 500).await;
             type_line(cx, "ls -la --color=always /etc | head -20")?;
             pause(cx, 500).await;
-            let logs = store::Shortcut { id: 0, name: "看日志".into(), command: "tail -f /var/log/syslog".into() };
+            let logs = store::Shortcut { id: 0, name: "看日志".into(), command: "tail -f /var/log/syslog".into(), group: String::new() };
             let last = app.update(cx, |app, _| {
                 app.shortcuts.put(logs)?;
                 anyhow::Ok(app.shortcuts.list().last().unwrap().clone())

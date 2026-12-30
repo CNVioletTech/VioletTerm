@@ -578,6 +578,7 @@ impl AppView {
             doomed.pending_drop = None;
             doomed.staged_upload = None;
             doomed.transfer_task = None;
+            doomed.view.read(cx).shared_handle().stop_logging();
             doomed.view.read(cx).shared_handle().abort_transfer_on_disconnect();
             (doomed.files.clone(), doomed.monitor.clone())
         };

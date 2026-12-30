@@ -209,6 +209,7 @@ pub async fn check(
             id: 0,
             name: "mexec-snip".into(),
             command: "echo mexec-snip-ok".into(),
+            group: String::new(),
         })?;
         app.shortcuts
             .list()
@@ -246,6 +247,7 @@ pub async fn check(
             id: 0,
             name: "mexec-block".into(),
             command: "echo mexec-src-fs-blocked".into(),
+            group: String::new(),
         })?;
         app.shortcuts
             .list()

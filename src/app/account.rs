@@ -1122,6 +1122,11 @@ impl AppView {
             self.settings.osc52_clipboard,
             self.settings.click_open_url,
         );
+        crate::term_assist::set_live_assist(
+            self.settings.term_ghost_text,
+            self.settings.term_highlight,
+            &self.settings.highlight_rules,
+        );
         window.refresh();
         // 清理已不存在的筛选分组
         if let Filter::Group(ref g) = self.filter

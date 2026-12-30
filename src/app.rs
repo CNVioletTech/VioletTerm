@@ -60,7 +60,7 @@ use gpui_component::input::{InputEvent, InputState};
 use menu::{At, Doomed, OpenMenu, Owner};
 use monitor::Monitor;
 use settings::{Prefs, UpdateState};
-use shortcuts::AskShortcut;
+use shortcuts::{AskShortcut, FillShortcutVars};
 use tabs::{CloseTarget, FocusDir, MAX_SPLIT_PANES, SplitAxis, SplitDrag, TabColor, TabDrag, TabDragGhost, TabEntry};
 use std::{
     cell::RefCell,
@@ -319,6 +319,7 @@ enum Dialog {
     File(FileDialog),
     Editor(EditorModal),
     Shortcut(AskShortcut),
+    ShortcutVars(FillShortcutVars),
     Settings(Prefs),
     AiSettings(AiSettingsModal),
     Account(AccountModal),
@@ -398,6 +399,10 @@ pub struct AppView {
     sync_session_gen: u64,
     /// 多执行面板与同步键盘状态（仅驻留内存，不落盘不进云同步）。
     broadcast: BroadcastState,
+    /// 底部快捷命令栏当前选中的分组筛选（None 表示“全部”）。
+    shortcut_group_filter: Option<String>,
+    /// 有会话正在录制日志时每秒刷新一次已录制时长与文件大小。
+    log_ticker: Option<Task<()>>,
     /// 软件内更新检查状态（仅驻留内存）。
     update_state: UpdateState,
     update_task: (Option<tokio::task::AbortHandle>, Option<Task<()>>),
@@ -427,6 +432,11 @@ impl AppView {
             Err(err) => (HostStore::empty(&dir), Some(format!("{err:#}").into())),
         };
         let settings = Settings::open(&dir);
+        crate::term_assist::set_live_assist(
+            settings.term_ghost_text,
+            settings.term_highlight,
+            &settings.highlight_rules,
+        );
         let system_lang = i18n::detect_system();
         i18n::apply_language(settings.language.resolve(system_lang), cx);
         let search = cx.new(|cx| {
@@ -505,6 +515,8 @@ impl AppView {
             sync_session: None,
             sync_session_gen: 0,
             broadcast: BroadcastState::default(),
+            shortcut_group_filter: None,
+            log_ticker: None,
             update_state: UpdateState::Idle,
             update_task: (None, None),
             _search,
@@ -524,10 +536,17 @@ impl AppView {
         self.force_quit
     }
 
+    pub fn stop_all_loggers(&self, cx: &App) {
+        for session in &self.sessions {
+            session.view.read(cx).shared_handle().stop_logging();
+        }
+    }
+
     pub fn stop_all_transfers(&mut self, cx: &mut App) {
         self.forward_waiters.clear();
         self.forwards.clear();
         for session in &mut self.sessions {
+            session.view.read(cx).shared_handle().stop_logging();
             session.let_go(cx);
         }
     }
@@ -863,6 +882,7 @@ impl AppView {
     /// 点了窗口的关闭按钮（Mac 红点、Windows 右上角叉、任务栏关闭）。返回 true 才真的关。
     pub fn may_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.allow_close || !self.has_busy_work(cx) {
+            self.stop_all_loggers(cx);
             self.stop_all_forwards(cx);
             return true;
         }
@@ -932,6 +952,7 @@ impl AppView {
         self.quitting = Some(true);
         self.stop_all_forwards(cx);
         for session in &mut self.sessions {
+            session.view.read(cx).shared_handle().stop_logging();
             session.let_go(cx);
         }
         let limit = if had_transfers { 5500 } else { 2500 };
@@ -962,6 +983,7 @@ impl AppView {
         self.quitting = None;
         self.stop_all_forwards(cx);
         for session in &mut self.sessions {
+            session.view.read(cx).shared_handle().stop_logging();
             session.let_go(cx);
         }
         window.remove_window();

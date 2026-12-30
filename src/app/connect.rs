@@ -1801,6 +1801,9 @@ impl AppView {
                         *slot = shell;
                     }
                 }
+                if self.settings.term_auto_log {
+                    self.start_session_logging(id, true, window, cx);
+                }
                 if front {
                     self.show(Some(id), window, cx);
                 }
@@ -1827,6 +1830,9 @@ impl AppView {
                 {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH);
                     let _ = self.hosts.touch(hid, now.map_or(0, |now| now.as_secs()));
+                }
+                if self.settings.term_auto_log {
+                    self.start_session_logging(id, true, window, cx);
                 }
                 if front {
                     self.show(Some(id), window, cx);
@@ -1882,6 +1888,11 @@ impl AppView {
                             files.shown(window, cx);
                         }
                     });
+                }
+                if self.settings.term_auto_log
+                    && self.session(id).is_some_and(|s| s.supports_terminal())
+                {
+                    self.start_session_logging(id, true, window, cx);
                 }
                 if front {
                     self.show(Some(id), window, cx);

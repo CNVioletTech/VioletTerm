@@ -177,6 +177,8 @@ pub struct Shared {
     osc_cwd_seq: AtomicU64,
     transfer_router: crate::term_transfer::StreamRouter,
     transfer_state: Arc<crate::term_transfer::TransferState>,
+    logger: Mutex<Option<crate::term_assist::SessionLogger>>,
+    ghost_active: AtomicBool,
     commands: Arc<Mutex<mpsc::UnboundedSender<Command>>>,
     ui: Arc<Mutex<ui_mpsc::UnboundedSender<UiEvent>>>,
 }
@@ -226,6 +228,8 @@ impl Shared {
             osc_cwd_seq: AtomicU64::new(0),
             transfer_router: crate::term_transfer::StreamRouter::new(),
             transfer_state,
+            logger: Mutex::new(None),
+            ghost_active: AtomicBool::new(false),
             commands,
             ui,
         }
@@ -242,8 +246,20 @@ impl Shared {
         let mut wrote_term = false;
         let triggered = self.transfer_router.ingest(bytes, |plain| {
             if !plain.is_empty() {
-                let mut term = self.term.lock();
-                parser.advance(&mut *term, plain);
+                let was_alt = {
+                    let mut term = self.term.lock();
+                    let alt = term.mode().contains(TermMode::ALT_SCREEN);
+                    parser.advance(&mut *term, plain);
+                    alt
+                };
+                if let Some(logger) = self
+                    .logger
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    logger.write_chunk(plain, was_alt);
+                }
                 wrote_term = true;
             }
         });
@@ -259,11 +275,67 @@ impl Shared {
         }
         use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
         let mut parser: Processor<StdSyncHandler> = Processor::new();
-        {
+        let was_alt = {
             let mut term = self.term.lock();
+            let alt = term.mode().contains(TermMode::ALT_SCREEN);
             parser.advance(&mut *term, bytes);
+            alt
+        };
+        if let Some(logger) = self
+            .logger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            logger.write_chunk(bytes, was_alt);
         }
         self.wake();
+    }
+
+    pub fn start_logging(
+        &self,
+        base_dir: &std::path::Path,
+        stem: &str,
+        sid: usize,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let mut slot = self.logger.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.snapshot().path);
+        }
+        let logger = crate::term_assist::SessionLogger::start(base_dir, stem, sid)?;
+        let path = logger.snapshot().path;
+        *slot = Some(logger);
+        Ok(path)
+    }
+
+    pub fn stop_logging(&self) {
+        let taken = self.logger.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(logger) = taken {
+            logger.stop();
+        }
+    }
+
+    pub fn is_logging(&self) -> bool {
+        self.logger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn log_snapshot(&self) -> Option<crate::term_assist::LogSnapshot> {
+        self.logger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(crate::term_assist::SessionLogger::snapshot)
+    }
+
+    pub fn set_ghost_active(&self, on: bool) {
+        self.ghost_active.store(on, Ordering::Relaxed);
+    }
+
+    pub fn has_ghost_suggestion(&self) -> bool {
+        self.ghost_active.load(Ordering::Relaxed)
     }
 
     pub fn transfer_state(&self) -> Arc<crate::term_transfer::TransferState> {

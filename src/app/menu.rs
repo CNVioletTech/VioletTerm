@@ -217,11 +217,22 @@ impl AppView {
             }
             Owner::Shortcuts(session) => {
                 let session = *session;
-                let all: Vec<_> =
-                    self.shortcuts.list().iter().map(|one| (one.id, one.label().to_string())).collect();
+                let all: Vec<_> = self
+                    .shortcuts
+                    .list()
+                    .iter()
+                    .map(|one| {
+                        let label = if one.group.is_empty() {
+                            one.label().to_string()
+                        } else {
+                            format!("{} · {}", one.label(), one.group)
+                        };
+                        (one.id, label)
+                    })
+                    .collect();
                 PopupMenu::build(window, cx, |menu, _, _| {
                     let menu = all.into_iter().fold(
-                        menu.min_w(px(190.)).max_h(px(420.)).scrollable(true),
+                        menu.min_w(px(210.)).max_h(px(420.)).scrollable(true),
                         |menu, (id, label)| {
                             menu.item(item(&app, "terminal", label, false, move |this, window, cx| {
                                 this.fill(session, id, window, cx)

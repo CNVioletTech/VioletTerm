@@ -89,7 +89,7 @@ fn create_private_dir_new(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -615,7 +615,7 @@ impl Host {
 }
 
 /// 先写到旁边的唯一临时文件再改名，写到一半断电也不会弄坏原文件，并发写也不互撞。
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -1354,6 +1354,16 @@ impl HostStore {
     }
 }
 
+pub fn sanitize_shortcut_group(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !crate::ai::is_hidden_spoof_char(*c))
+        .take(36)
+        .collect();
+    cleaned.trim().to_string()
+}
+
 /// 一条快捷命令。不加密，弹窗里说清楚了别写密码。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1363,6 +1373,9 @@ pub struct Shortcut {
     /// 可以空着，那就显示命令本身。
     pub name: String,
     pub command: String,
+    /// 可选分组标签（为空表示未分组；向下兼容旧版 shortcuts.json）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 impl Shortcut {
@@ -1385,7 +1398,12 @@ struct Shortcuts {
 impl Default for Shortcuts {
     fn default() -> Self {
         let list = ["df -h", "free -h", "uptime", "ls -lah"].into_iter().zip(1..);
-        let list = list.map(|(command, id)| Shortcut { id, name: String::new(), command: command.into() });
+        let list = list.map(|(command, id)| Shortcut {
+            id,
+            name: String::new(),
+            command: command.into(),
+            group: String::new(),
+        });
         Self { next_id: 4, list: list.collect() }
     }
 }
@@ -1408,6 +1426,7 @@ impl ShortcutStore {
                     // 编号重了的话，点这条会填出那条，删一条会少两条。
                     for (shortcut, id) in saved.list.iter_mut().zip(1..) {
                         shortcut.id = id;
+                        shortcut.group = sanitize_shortcut_group(&shortcut.group);
                     }
                     saved.next_id = saved.list.len() as u64;
                     (saved, None)
@@ -1430,6 +1449,17 @@ impl ShortcutStore {
         &self.saved.list
     }
 
+    pub fn groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in &self.saved.list {
+            let g = s.group.trim();
+            if !g.is_empty() && !out.iter().any(|existing| existing == g) {
+                out.push(g.to_string());
+            }
+        }
+        out
+    }
+
     pub fn get(&self, id: u64) -> Option<&Shortcut> {
         self.saved.list.iter().find(|shortcut| shortcut.id == id)
     }
@@ -1447,6 +1477,8 @@ impl ShortcutStore {
 
     /// 新的（编号 0）加到最后，老的原地替换。
     pub fn put(&mut self, mut shortcut: Shortcut) -> Result<()> {
+        shortcut.name = shortcut.name.trim().to_string();
+        shortcut.group = sanitize_shortcut_group(&shortcut.group);
         self.change(|saved| {
             match saved.list.iter_mut().find(|old| old.id == shortcut.id) {
                 Some(old) => *old = shortcut,
@@ -1470,6 +1502,7 @@ impl ShortcutStore {
             shortcut.id = id;
             shortcut.name = shortcut.name.trim().to_string();
             shortcut.command = shortcut.line();
+            shortcut.group = sanitize_shortcut_group(&shortcut.group);
         }
         let next = Shortcuts {
             next_id: list.len() as u64,
@@ -1698,6 +1731,135 @@ pub fn sanitize_download_dir(raw: &str) -> String {
     }
 }
 
+pub const MAX_HIGHLIGHT_RULES: usize = 16;
+pub const MAX_HIGHLIGHT_PATTERN_LEN: usize = 256;
+
+/// 日志正则高亮语义色调。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HighlightTone {
+    Error,
+    Warn,
+    Ok,
+    #[default]
+    Info,
+}
+
+impl HighlightTone {
+    pub const ALL: [Self; 4] = [Self::Error, Self::Warn, Self::Ok, Self::Info];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => i18n::tr("错误", "Error"),
+            Self::Warn => i18n::tr("告警", "Warn"),
+            Self::Ok => i18n::tr("就绪", "OK"),
+            Self::Info => i18n::tr("信息", "Info"),
+        }
+    }
+}
+
+/// 一条终端日志正则高亮规则（零远端开销，每帧仅扫描当前可视区行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightRule {
+    pub id: u64,
+    pub name: String,
+    pub pattern: String,
+    pub tone: HighlightTone,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl HighlightRule {
+    pub fn display_name(&self) -> String {
+        if i18n::live() == Lang::En {
+            match self.name.as_str() {
+                "错误异常" => return "Errors & 5xx".into(),
+                "告警重试" => return "Warnings & 4xx".into(),
+                "就绪成功" => return "Ready & 2xx".into(),
+                "IPv4 地址" => return "IPv4 Address".into(),
+                _ => {}
+            }
+        }
+        self.name.clone()
+    }
+}
+
+pub fn default_highlight_rules() -> Vec<HighlightRule> {
+    vec![
+        HighlightRule {
+            id: 1,
+            name: "错误异常".into(),
+            pattern: r"\b(ERROR|FATAL|PANIC|FAILED|HTTP 50[0-9])\b".into(),
+            tone: HighlightTone::Error,
+            enabled: true,
+        },
+        HighlightRule {
+            id: 2,
+            name: "告警重试".into(),
+            pattern: r"(?:\b(?:WARN|WARNING|TIMEOUT|RETRY|HTTP 4[0-9]{2})\b|timeout=[0-9]+(?:ms|s)?)"
+                .into(),
+            tone: HighlightTone::Warn,
+            enabled: true,
+        },
+        HighlightRule {
+            id: 3,
+            name: "就绪成功".into(),
+            pattern: r"\b(SUCCESS|READY|ACTIVE|LISTENING|INFO|HTTP 20[0-9])\b".into(),
+            tone: HighlightTone::Ok,
+            enabled: true,
+        },
+        HighlightRule {
+            id: 4,
+            name: "IPv4 地址".into(),
+            pattern: r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b".into(),
+            tone: HighlightTone::Info,
+            enabled: true,
+        },
+    ]
+}
+
+/// 清洗并校验高亮规则列表（上限 16 条，单条正则 <= 256 字符且必须能通过有界 DFA 编译）。
+pub fn sanitize_highlight_rules(rules: &mut Vec<HighlightRule>) {
+    let mut clean = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
+    let mut next_id = 1u64;
+    for mut rule in rules.drain(..) {
+        if clean.len() >= MAX_HIGHLIGHT_RULES {
+            break;
+        }
+        let pattern = rule.pattern.trim().to_string();
+        if pattern.is_empty()
+            || pattern.len() > MAX_HIGHLIGHT_PATTERN_LEN
+            || pattern.chars().any(char::is_control)
+            || crate::term_assist::validate_highlight_regex(&pattern).is_err()
+        {
+            continue;
+        }
+        let name: String = rule
+            .name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        rule.name = if name.trim().is_empty() {
+            rule.tone.label().to_string()
+        } else {
+            name.trim().to_string()
+        };
+        rule.pattern = pattern;
+        if rule.id == 0 || !used_ids.insert(rule.id) {
+            while !used_ids.insert(next_id) {
+                next_id += 1;
+            }
+            rule.id = next_id;
+        }
+        clean.push(rule);
+    }
+    *rules = clean;
+}
+
 /// 用户自己调的东西。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1748,6 +1910,21 @@ pub struct Settings {
     /// 终端 `sz`/`tsz` 默认下载目录（仅存本机，留空回退系统下载目录）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub term_download_dir: String,
+    /// 客户端本地灰色历史自动补全（Ghost Text，默认开启，历史仅存本机 0600 文件不进云同步）。
+    #[serde(default = "default_true")]
+    pub term_ghost_text: bool,
+    /// 日志关键字正则高亮开关（默认开启，ALT_SCREEN 全屏程序自动暂停）。
+    #[serde(default = "default_true")]
+    pub term_highlight: bool,
+    /// 日志关键字正则高亮规则列表（上限 16 条，参与云同步）。
+    #[serde(default = "default_highlight_rules")]
+    pub highlight_rules: Vec<HighlightRule>,
+    /// 是否全局自动录制会话日志（严格默认关闭；仅存本机，绝不进云同步）。
+    #[serde(default)]
+    pub term_auto_log: bool,
+    /// 会话日志保存目录（仅存本机，留空默认 `<data_dir>/logs`，绝不进云同步）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub term_log_dir: String,
     /// AI 助手配置（不含 API Key 明文）。
     #[serde(default)]
     pub ai: AiConfig,
@@ -1802,6 +1979,11 @@ impl Default for Settings {
             external_editor: String::new(),
             term_ask_download_dir: false,
             term_download_dir: String::new(),
+            term_ghost_text: true,
+            term_highlight: true,
+            highlight_rules: default_highlight_rules(),
+            term_auto_log: false,
+            term_log_dir: String::new(),
             ai: AiConfig::default(),
             sync: SyncConfig::default(),
         }
@@ -1831,6 +2013,8 @@ impl Settings {
         sanitize_bookmarks(&mut self.local_bookmarks);
         self.external_editor = sanitize_external_editor(&self.external_editor);
         self.term_download_dir = sanitize_download_dir(&self.term_download_dir);
+        self.term_log_dir = sanitize_download_dir(&self.term_log_dir);
+        sanitize_highlight_rules(&mut self.highlight_rules);
         self.sync.sanitize();
         self.ai.sanitize();
         if self.ai.mode == AiMode::Cloud && !self.sync.is_logged_in() {
@@ -1855,6 +2039,33 @@ impl Settings {
                 .or_else(std::env::home_dir)
                 .unwrap_or_else(data_dir)
         }
+    }
+
+    pub fn effective_term_log_dir(&self) -> PathBuf {
+        let custom = self.term_log_dir.trim();
+        if !custom.is_empty() {
+            if custom == "~" {
+                return std::env::home_dir().unwrap_or_else(data_dir);
+            }
+            if let Some(rest) = custom.strip_prefix("~/").or_else(|| custom.strip_prefix("~\\"))
+                && let Some(home) = std::env::home_dir()
+            {
+                return home.join(rest);
+            }
+            PathBuf::from(custom)
+        } else {
+            data_dir().join("logs")
+        }
+    }
+
+    pub fn default_term_log_dir_display() -> String {
+        let dir = data_dir().join("logs");
+        if let Some(home) = std::env::home_dir()
+            && let Ok(rel) = dir.strip_prefix(&home)
+        {
+            return format!("~/{}", rel.display());
+        }
+        dir.display().to_string()
     }
 
     pub fn resolved_theme(&self, system_dark: bool) -> ThemeId {
@@ -2521,12 +2732,14 @@ mod tests {
         let mut store = ShortcutStore::open(&dir);
         assert_eq!(store.list().len(), 4);
         store.remove(2).unwrap();
-        store.put(Shortcut { id: 0, name: "看日志".into(), command: "tail -f a.log".into() }).unwrap();
-        store.put(Shortcut { id: 1, name: String::new(), command: "df -h /".into() }).unwrap();
+        store.put(Shortcut { id: 0, name: "看日志".into(), command: "tail -f a.log".into(), group: " 系统排障 \n".into() }).unwrap();
+        store.put(Shortcut { id: 1, name: String::new(), command: "df -h /".into(), group: String::new() }).unwrap();
 
         let mut store = ShortcutStore::open(&dir);
         let labels: Vec<_> = store.list().iter().map(|one| (one.id, one.label())).collect();
         assert_eq!(labels, [(1, "df -h /"), (2, "uptime"), (3, "ls -lah"), (4, "看日志")]);
+        assert_eq!(store.groups(), vec!["系统排障"]);
+        assert_eq!(store.get(4).unwrap().group, "系统排障");
         // 全删光也算数，下次打开不会又冒出来。
         (1..=4).for_each(|id| store.remove(id).unwrap());
         assert!(ShortcutStore::open(&dir).list().is_empty());
@@ -2597,6 +2810,11 @@ mod tests {
             external_editor: String::new(),
             term_ask_download_dir: true,
             term_download_dir: "/tmp/vt-dl".into(),
+            term_ghost_text: false,
+            term_highlight: true,
+            highlight_rules: default_highlight_rules(),
+            term_auto_log: true,
+            term_log_dir: "/tmp/vt-logs".into(),
         };
         custom.save(&dir).unwrap();
         let loaded = Settings::open(&dir);

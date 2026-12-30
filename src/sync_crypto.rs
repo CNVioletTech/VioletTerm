@@ -495,6 +495,12 @@ pub struct SyncedSettings {
     pub sftp_edit_mode: crate::store::SftpEditMode,
     #[serde(default)]
     pub term_ask_download_dir: bool,
+    #[serde(default = "default_true")]
+    pub term_ghost_text: bool,
+    #[serde(default = "default_true")]
+    pub term_highlight: bool,
+    #[serde(default = "crate::store::default_highlight_rules")]
+    pub highlight_rules: Vec<crate::store::HighlightRule>,
     pub ai: AiConfig,
 }
 
@@ -523,6 +529,9 @@ impl SyncedSettings {
             sftp_follow_terminal: s.sftp_follow_terminal,
             sftp_edit_mode: s.sftp_edit_mode,
             term_ask_download_dir: s.term_ask_download_dir,
+            term_ghost_text: s.term_ghost_text,
+            term_highlight: s.term_highlight,
+            highlight_rules: s.highlight_rules.clone(),
             ai: s.ai.clone(),
         }
     }
@@ -548,6 +557,10 @@ impl SyncedSettings {
         dst.sftp_follow_terminal = self.sftp_follow_terminal;
         dst.sftp_edit_mode = self.sftp_edit_mode;
         dst.term_ask_download_dir = self.term_ask_download_dir;
+        dst.term_ghost_text = self.term_ghost_text;
+        dst.term_highlight = self.term_highlight;
+        dst.highlight_rules = self.highlight_rules.clone();
+        crate::store::sanitize_highlight_rules(&mut dst.highlight_rules);
         dst.ai = self.ai.clone();
         dst.ai.sanitize();
     }
@@ -808,22 +821,31 @@ pub fn merge_payloads(
         push_fwd(f, &remote_host_map, &mut seen_fwds, &mut forwards, &mut next_fid);
     }
 
-    // 5. 快捷命令按命令行内容去重合并
+    // 5. 快捷命令按命令行内容去重合并（保留并补全非空分组）
     let mut shortcuts: Vec<Shortcut> = Vec::new();
-    let mut seen_cmds = HashSet::new();
+    let mut seen_cmds: HashMap<String, usize> = HashMap::new();
     let mut next_sid = 1u64;
     for s in local.shortcuts.iter().chain(remote.shortcuts.iter()) {
         let line = s.line();
         let norm = line.trim().to_string();
-        if norm.is_empty() || !seen_cmds.insert(norm) {
+        if norm.is_empty() {
+            continue;
+        }
+        let group = crate::store::sanitize_shortcut_group(&s.group);
+        if let Some(&idx) = seen_cmds.get(&norm) {
+            if shortcuts[idx].group.is_empty() && !group.is_empty() {
+                shortcuts[idx].group = group;
+            }
             continue;
         }
         let id = next_sid;
         next_sid += 1;
+        seen_cmds.insert(norm, shortcuts.len());
         shortcuts.push(Shortcut {
             id,
             name: s.name.trim().to_string(),
             command: line,
+            group,
         });
     }
 
@@ -1033,6 +1055,7 @@ mod tests {
                 id: 1,
                 name: "看磁盘".into(),
                 command: "df -h".into(),
+                group: "系统排障".into(),
             }],
             settings: SyncedSettings::default(),
             secrets: None,
@@ -1151,6 +1174,7 @@ mod tests {
             id: 5,
             name: "看内存".into(),
             command: "free -h".into(),
+            group: "系统排障".into(),
         });
 
         let merged = merge_payloads(&local, &remote, false);

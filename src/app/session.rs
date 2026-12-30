@@ -4,7 +4,7 @@ use super::{
     tabs::{SplitAxis, SplitDrag, SplitNode},
     *,
 };
-use crate::{copy, i18n::{self, Lang}, monitor::Trouble, theme};
+use crate::{copy, i18n::{self, Lang}, monitor::Trouble, term_assist, theme};
 use gpui::{AnyElement, CursorStyle, Div, FontWeight, MouseButton, Stateful, canvas};
 use gpui_component::tooltip::Tooltip;
 
@@ -207,6 +207,10 @@ impl AppView {
             .transfer_state()
             .snapshot()
             .filter(|s| s.id != session.transfer_card_dismissed_id);
+        let log_snap = session.view.read(cx).shared_handle().log_snapshot();
+        let hl_active = session.view.read(cx).is_highlight_active();
+        let hl_count = term_assist::active_rule_count();
+        let ghost_active = session.view.read(cx).shared_handle().has_ghost_suggestion();
         let transferring = transfer_snap.as_ref().is_some_and(|s| s.phase.is_active());
         let (state, tone, back) = if transferring {
             (
@@ -258,23 +262,31 @@ impl AppView {
             })
             .unwrap_or_default();
         let pane_pos = leaves.iter().position(|&sid| sid == id).map_or(1, |i| i + 1);
+        let hl_suffix = if in_terminal && hl_active && hl_count > 0 {
+            match i18n::live() {
+                Lang::ZhCn => format!(" · 正则高亮 {hl_count} 条生效"),
+                Lang::En => format!(" · Highlight ({hl_count})"),
+            }
+        } else {
+            String::new()
+        };
         let subtitle = if in_terminal && is_split {
             match i18n::live() {
                 Lang::ZhCn => format!(
-                    "焦点窗格 {pane_pos}/{}：{}{}（上限 {MAX_SPLIT_PANES} 窗格 · 拖分隔线调比例）",
+                    "焦点窗格 {pane_pos}/{}：{}{}（上限 {MAX_SPLIT_PANES} 窗格）",
                     leaves.len(),
                     session.subtitle(),
                     jump_suffix
                 ),
                 Lang::En => format!(
-                    "Pane {pane_pos}/{}: {}{} (max {MAX_SPLIT_PANES} · drag divider to resize)",
+                    "Pane {pane_pos}/{}: {}{} (max {MAX_SPLIT_PANES})",
                     leaves.len(),
                     session.subtitle(),
                     jump_suffix
                 ),
             }
         } else {
-            format!("{}{jump_suffix}", session.subtitle())
+            format!("{}{jump_suffix}{hl_suffix}", session.subtitle())
         };
         let size = view.read(cx).size();
         let small = |content: String| text(content, 11.5, p.text_3);
@@ -296,9 +308,13 @@ impl AppView {
             )
             .child(small(subtitle).flex_1().min_w_0().truncate())
             .when(in_terminal, |this| {
-                this.child(small(
-                    i18n::tr("rz/sz + trzsz 已就绪", "rz/sz + trzsz ready").into(),
-                ))
+                this.when_some(log_snap.as_ref(), |row, snap| {
+                    let lbl = match i18n::live() {
+                        Lang::ZhCn => format!("日志 {}", term_assist::format_log_bytes(snap.bytes)),
+                        Lang::En => format!("Log {}", term_assist::format_log_bytes(snap.bytes)),
+                    };
+                    row.child(small(lbl))
+                })
                 .child(small(format!("{} × {}", size.cols, size.rows)))
                 .child(small("UTF-8".into()))
                 .child(small("xterm-256color".into()))
@@ -321,6 +337,12 @@ impl AppView {
                 .iter()
                 .any(|&sid| self.is_tab_live_synced(sid, cx));
 
+        let notice_el = self.notice(session, cx);
+        let show_ghost_pill = in_terminal
+            && ghost_active
+            && notice_el.is_none()
+            && session.pending_drop.is_none()
+            && transfer_snap.is_none();
         let body = match session.tab {
             Tab::Terminal if is_split => {
                 let tree_el = tab_entry
@@ -351,6 +373,7 @@ impl AppView {
                             .p(px(6.))
                             .child(tree_el),
                     )
+                    .when(show_ghost_pill, |this| this.child(self.ghost_hint_pill(p)))
                     .into_any_element()
             }
             Tab::Terminal => {
@@ -385,12 +408,15 @@ impl AppView {
                                     .child(view)
                                     .children(self.find_bar(session, cx))
                                     .children(drop_card)
-                                    .children(transfer_card),
+                                    .children(transfer_card)
+                                    .when(show_ghost_pill, |this| {
+                                        this.child(self.ghost_hint_pill(p))
+                                    }),
                             ),
                     )
                     // 用浮层描边，避免切换同步时改变终端像素尺寸触发多余 SIGWINCH。
                     .child(div().absolute().inset_0().border_2().border_color(rgb(p.warn)))
-                    .children(self.notice(session, cx))
+                    .children(notice_el)
                     .into_any_element()
                 } else {
                     base.bg(rgb(p.term_bg))
@@ -406,7 +432,8 @@ impl AppView {
                         .children(self.find_bar(session, cx))
                         .children(drop_card)
                         .children(transfer_card)
-                        .children(self.notice(session, cx))
+                        .when(show_ghost_pill, |this| this.child(self.ghost_hint_pill(p)))
+                        .children(notice_el)
                         .into_any_element()
                 }
             }
@@ -441,6 +468,10 @@ impl AppView {
             .min_h_0()
             .bg(rgb(p.card))
             .child(tools)
+            .when_some(
+                log_snap.as_ref().filter(|_| in_terminal),
+                |this, snap| this.child(self.recording_banner(id, snap, p, cx)),
+            )
             .child(body)
             .when(in_terminal && self.broadcast.open, |this| {
                 this.child(self.broadcast_bar(cx))
@@ -920,34 +951,347 @@ impl AppView {
         )
     }
 
+    pub(super) fn start_session_logging(
+        &mut self,
+        id: usize,
+        quiet_ok: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((shared, stem)) = self.session(id).map(|s| {
+            let stem = match &s.kind {
+                SessionKind::Ssh(h) => h.name.clone(),
+                SessionKind::Local { .. } => "local".into(),
+            };
+            (s.view.read(cx).shared_handle().clone(), stem)
+        }) else {
+            return;
+        };
+        if shared.is_logging() {
+            return;
+        }
+        let log_dir = self.settings.effective_term_log_dir();
+        match shared.start_logging(&log_dir, &stem, id) {
+            Ok(_) => {
+                self.ensure_log_ticker(window, cx);
+                if !quiet_ok {
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.warn(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("无法启动会话日志录制：{err}"),
+                        Lang::En => format!("Failed to start session log: {err}"),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn stop_session_logging(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(session) = self.session(id) {
+            session.view.read(cx).shared_handle().stop_logging();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_session_logging(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self
+            .session(id)
+            .is_some_and(|s| s.view.read(cx).shared_handle().is_logging());
+        if active {
+            self.stop_session_logging(id, cx);
+        } else {
+            self.start_session_logging(id, false, window, cx);
+        }
+    }
+
+    pub(super) fn open_session_log_folder(&self, id: usize, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .session(id)
+            .and_then(|s| s.view.read(cx).shared_handle().log_snapshot())
+            .and_then(|snap| snap.path.parent().map(std::path::Path::to_path_buf))
+            .or_else(|| Some(self.settings.effective_term_log_dir()))
+        else {
+            return;
+        };
+        #[cfg(feature = "selftest")]
+        {
+            let _ = dir;
+        }
+        #[cfg(not(feature = "selftest"))]
+        {
+            cx.reveal_path(&dir);
+        }
+    }
+
+    fn ensure_log_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.log_ticker.is_some() {
+            return;
+        }
+        self.log_ticker = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let any = this
+                            .sessions
+                            .iter()
+                            .any(|s| s.view.read(cx).shared_handle().is_logging());
+                        if any {
+                            cx.notify();
+                        } else {
+                            this.log_ticker = None;
+                        }
+                        any
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn recording_banner(
+        &self,
+        id: usize,
+        snap: &term_assist::LogSnapshot,
+        p: &theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let short_path = term_assist::shorten_display_path(&snap.path);
+        let pill = |label: &'static str, bg_hex: u32, fg_hex: u32| {
+            row()
+                .flex_none()
+                .h(px(18.))
+                .px(px(6.))
+                .rounded(px(4.))
+                .bg(rgb(bg_hex))
+                .child(text(label, 10.5, fg_hex).font_weight(FontWeight::MEDIUM))
+        };
+        row()
+            .flex_none()
+            .h(px(30.))
+            .px(px(14.))
+            .gap(px(8.))
+            .bg(rgb(p.tile))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(icon("scroll-text", 13.5, p.warn_text))
+            .child(
+                text(
+                    match i18n::live() {
+                        Lang::ZhCn => format!("日志落盘中：{short_path}"),
+                        Lang::En => format!("Recording: {short_path}"),
+                    },
+                    11.5,
+                    p.text_2,
+                )
+                .font_family(MONO)
+                .flex_shrink_1()
+                .min_w_0()
+                .truncate(),
+            )
+            .child(pill(
+                i18n::tr("0600 仅本机", "0600 Local"),
+                p.ok_soft,
+                p.ok_text,
+            ))
+            .child(pill(i18n::tr("已去 ANSI", "ANSI Stripped"), p.badge, p.text_2))
+            .child(pill(i18n::tr("50 MiB 轮转", "50 MiB Rotate"), p.badge, p.text_2))
+            .child(div().flex_1())
+            .child(
+                button(("log-open-dir", id), i18n::tr("打开目录", "Open Folder"))
+                    .small()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_session_log_folder(id, cx)
+                    }))
+                    .build(p),
+            )
+            .child(
+                row()
+                    .id(("log-stop", id))
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(rgb(p.danger_soft))
+                    .cursor_pointer()
+                    .child(
+                        text(i18n::tr("停止录制", "Stop"), 11., p.danger_text)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.stop_session_logging(id, cx)
+                    })),
+            )
+    }
+
+    fn ghost_hint_pill(&self, p: &theme::Palette) -> Div {
+        let keycap = |label: &'static str| {
+            row()
+                .flex_none()
+                .h(px(17.))
+                .px(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(p.control_line))
+                .bg(rgb(p.control))
+                .child(text(label, 10., p.text_2).font_family(MONO))
+        };
+        row()
+            .absolute()
+            .right(px(14.))
+            .bottom(px(10.))
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(5.))
+            .rounded(px(8.))
+            .bg(rgb(p.pop))
+            .border_1()
+            .border_color(rgb(p.pop_line))
+            .shadow(shadow(p.shadow_menu, 2., 10.))
+            .child(icon("sparkles", 12.5, p.primary))
+            .child(text(
+                i18n::tr("本地历史补全", "Local History"),
+                11.,
+                p.primary,
+            ))
+            .child(keycap("→"))
+            .child(text("/", 10.5, p.text_3))
+            .child(keycap("End"))
+            .child(text(i18n::tr("整条", "Full"), 10.5, p.text_3))
+            .child(keycap("Alt+→"))
+            .child(text(i18n::tr("下一词", "Word"), 10.5, p.text_3))
+            .child(keycap("Tab"))
+            .child(text(i18n::tr("留给远端", "Shell"), 10.5, p.text_3))
+            .child(icon("shield-check", 11.5, p.ok_text))
+            .child(text(
+                i18n::tr("已滤敏感词", "Secrets filtered"),
+                10.5,
+                p.ok_text,
+            ))
+    }
+
     fn terminal_tools(
         &self,
         id: usize,
         finding: bool,
         view: &Entity<TerminalView>,
         cx: &mut Context<Self>,
-    ) -> [Stateful<Div>; 3] {
+    ) -> [AnyElement; 5] {
         let p = theme::current(cx);
-        let find = clickable(p, icon_button_in(p, ("find", id), "search", 16., finding)).on_click(cx.listener(
-            move |this, _, window, cx| {
+        let hl_on = view.read(cx).is_highlight_active();
+        let hl_view = view.clone();
+        let hl_tip = i18n::tr(
+            "切换日志关键字正则高亮（全屏程序自动暂停）",
+            "Toggle regex log highlighting (auto-paused in full-screen apps)",
+        );
+        let highlight_btn = if hl_on {
+            row()
+                .id(("hl", id))
+                .flex_none()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(7.))
+                .bg(rgb(p.active))
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(hl_tip).build(window, cx))
+                .child(icon("highlighter", 14., p.primary))
+                .child(
+                    text(i18n::tr("高亮已开", "Highlight"), 11.5, p.primary)
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    hl_view.update(cx, |v, cx| {
+                        v.toggle_highlight(cx);
+                    });
+                }))
+                .into_any_element()
+        } else {
+            clickable(p, icon_button(p, ("hl", id), "highlighter", 15.5))
+                .tooltip(move |window, cx| Tooltip::new(hl_tip).build(window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    hl_view.update(cx, |v, cx| {
+                        v.toggle_highlight(cx);
+                    });
+                }))
+                .into_any_element()
+        };
+
+        let log_snap = view.read(cx).shared_handle().log_snapshot();
+        let log_tip = i18n::tr(
+            "录制当前会话纯文本日志（去 ANSI、带时间戳、仅存本机 0600）",
+            "Record session log (ANSI-stripped, timestamped, local 0600 only)",
+        );
+        let log_btn = if let Some(snap) = log_snap {
+            let elapsed = term_assist::format_log_elapsed(snap.elapsed);
+            let label = match i18n::live() {
+                Lang::ZhCn => format!("录制中 {elapsed}"),
+                Lang::En => format!("Rec {elapsed}"),
+            };
+            row()
+                .id(("log", id))
+                .flex_none()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(rgb(p.danger_soft))
+                .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(log_tip).build(window, cx))
+                .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(p.danger)))
+                .child(
+                    text(label, 11.5, p.danger_text)
+                        .font_family(MONO)
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_session_logging(id, window, cx)
+                }))
+                .into_any_element()
+        } else {
+            clickable(p, icon_button(p, ("log", id), "scroll-text", 15.5))
+                .tooltip(move |window, cx| Tooltip::new(log_tip).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_session_logging(id, window, cx)
+                }))
+                .into_any_element()
+        };
+
+        let find = clickable(p, icon_button_in(p, ("find", id), "search", 16., finding))
+            .on_click(cx.listener(move |this, _, window, cx| {
                 if finding {
                     this.close_find_for(id, window, cx)
                 } else {
                     this.open_find(window, cx)
                 }
-            },
-        ));
+            }))
+            .into_any_element();
         let from = view.clone();
-        let copy = clickable(p, icon_button(p, ("copy", id), "copy", 16.)).on_click(cx.listener(
-            move |_, _, _, cx| {
+        let copy = clickable(p, icon_button(p, ("copy", id), "copy", 16.))
+            .on_click(cx.listener(move |_, _, _, cx| {
                 from.update(cx, |view, cx| view.copy_selection(cx));
-            },
-        ));
+            }))
+            .into_any_element();
         let from = view.clone();
-        let clear = clickable(p, icon_button(p, ("clear", id), "eraser", 16.)).on_click(cx.listener(
-            move |_, _, _, cx| from.update(cx, |view, cx| view.clear(cx)),
-        ));
-        [find, copy, clear]
+        let clear = clickable(p, icon_button(p, ("clear", id), "eraser", 16.))
+            .on_click(cx.listener(move |_, _, _, cx| from.update(cx, |view, cx| view.clear(cx))))
+            .into_any_element();
+        [highlight_btn, log_btn, find, copy, clear]
     }
 
     /// 没连上或断开时，盖在终端上的说明。断开后的屏幕内容还看得见。

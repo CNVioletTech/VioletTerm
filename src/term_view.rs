@@ -3,6 +3,7 @@
 use crate::{
     ssh::Command,
     term::{self, Shared, TermSize},
+    term_assist,
     theme,
 };
 use alacritty_terminal::{
@@ -154,6 +155,8 @@ pub struct TerminalView {
     /// 回车正按着，而且是在终端里按下去的。
     enter_down: bool,
     composing: Option<Composing>,
+    /// 单窗格日志高亮覆盖（`None` 跟随全局偏好 `term_assist::highlight_enabled()`）。
+    highlight_override: Option<bool>,
     #[cfg(feature = "selftest")]
     pub frames: usize,
     layout: Layout,
@@ -164,6 +167,7 @@ pub struct TerminalView {
 struct Frame {
     backgrounds: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<(Point<Pixels>, ShapedLine)>,
+    ghost_text: Option<(Point<Pixels>, ShapedLine)>,
     cursor: Option<(Bounds<Pixels>, CursorShape)>,
     cursor_text: Option<(Point<Pixels>, ShapedLine)>,
     composing: Option<(Bounds<Pixels>, ShapedLine)>,
@@ -244,6 +248,7 @@ impl TerminalView {
             commands,
             enter_down: false,
             composing: None,
+            highlight_override: None,
             #[cfg(feature = "selftest")]
             frames: 0,
             layout: Layout {
@@ -258,6 +263,18 @@ impl TerminalView {
 
     pub fn size(&self) -> TermSize {
         self.layout.size
+    }
+
+    pub fn is_highlight_active(&self) -> bool {
+        self.highlight_override
+            .unwrap_or_else(term_assist::highlight_enabled)
+    }
+
+    pub fn toggle_highlight(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = !self.is_highlight_active();
+        self.highlight_override = Some(next);
+        cx.notify();
+        next
     }
 
     pub fn shared_handle(&self) -> &Arc<Shared> {
@@ -577,6 +594,50 @@ impl TerminalView {
                 return;
             }
             self.enter_down = true;
+            if term_assist::ghost_text_enabled() && !self.is_fullscreen_or_mouse() {
+                let echoed = {
+                    let term = self.shared.term.lock();
+                    term_assist::extract_echoed_command_for_history(&term)
+                };
+                if let Some(cmd) = echoed {
+                    term_assist::record_echoed_command(&cmd);
+                }
+                self.shared.set_ghost_active(false);
+            }
+        }
+        // 行内灰色历史补全采纳键：仅行尾命中建议时拦截 → / End（整条）与 Alt+→（下一词），绝不触碰 Tab。
+        if term_assist::ghost_text_enabled() && !self.is_fullscreen_or_mouse() {
+            let m = event.keystroke.modifiers;
+            let plain = !m.control && !m.alt && !m.shift && !m.platform;
+            let alt_only = m.alt && !m.control && !m.shift && !m.platform;
+            let accept_full = plain && matches!(event.keystroke.key.as_str(), "right" | "end");
+            let accept_word = alt_only && event.keystroke.key == "right";
+            if accept_full || accept_word {
+                let suffix = {
+                    let term = self.shared.term.lock();
+                    term_assist::compute_ghost_suffix(&term)
+                };
+                if let Some(suffix) = suffix {
+                    let part = if accept_word {
+                        term_assist::next_word_prefix(&suffix)
+                    } else {
+                        suffix.as_str()
+                    };
+                    let clean = crate::ai::sanitize_terminal_line(part);
+                    // Preserve single leading space when the accepted suffix starts with space.
+                    let to_insert = if part.starts_with(' ') && !clean.is_empty() && !clean.starts_with(' ') {
+                        format!(" {clean}")
+                    } else {
+                        clean
+                    };
+                    if !to_insert.is_empty() {
+                        // 不广播 Ghost Text 补全后缀给同步键盘其他窗格（各窗格前缀可能不同）。
+                        self.fill_command(&to_insert, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         }
         if let Some(bytes) = term::encode_key(&event.keystroke, self.mode()) {
             self.type_bytes(bytes, cx);
@@ -772,6 +833,7 @@ impl TerminalView {
         let mut frame = Frame {
             backgrounds: Vec::new(),
             texts: Vec::new(),
+            ghost_text: None,
             cursor: None,
             cursor_text: None,
             composing: None,
@@ -781,14 +843,68 @@ impl TerminalView {
         let mut runs: Vec<Run> = Vec::new();
         let mut boxes: Vec<(usize, usize, usize, Rgb)> = Vec::new();
         let mut under_cursor = None;
+        let mut ghost_suffix: Option<String> = None;
         let mut fresh = true;
         let focused = self.focus.is_focused(window);
+        let want_hl = self.is_highlight_active();
+        let want_ghost = focused
+            && self.composing.is_none()
+            && !self.shared.has_active_transfer()
+            && term_assist::ghost_text_enabled();
+        let hl_set = want_hl.then(term_assist::compiled_highlight_set);
         let cursor;
         {
             let term = self.shared.term.lock();
+            let in_alt = term.mode().contains(TermMode::ALT_SCREEN);
             let content = term.renderable_content();
             let offset = content.display_offset as i32;
             let page = term::palette_for(p, NamedColor::Background as usize);
+            // 仅在非全屏 ALT_SCREEN 时扫描当前可视区行进行正则高亮（微秒级零远端开销）。
+            let hl_grid = if !in_alt
+                && let Some(set) = hl_set.as_ref()
+                && !set.rules.is_empty()
+            {
+                let mut grid_tones = vec![None; fit.rows * fit.cols];
+                let mut line_text = String::with_capacity(fit.cols + 16);
+                let mut spans = Vec::with_capacity(fit.cols);
+                let grid = term.grid();
+                for r in 0..fit.rows {
+                    line_text.clear();
+                    spans.clear();
+                    let row_cells = &grid[Line(r as i32 - offset)];
+                    for c in 0..fit.cols {
+                        let cell = &row_cells[Column(c)];
+                        if cell
+                            .flags
+                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                        {
+                            continue;
+                        }
+                        let ch = if cell.flags.contains(Flags::HIDDEN) || matches!(cell.c, '\0' | '\t') {
+                            ' '
+                        } else {
+                            cell.c
+                        };
+                        let w = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                        let bs = line_text.len();
+                        line_text.push(ch);
+                        spans.push(term_assist::CharByteSpan {
+                            byte_start: bs,
+                            byte_end: line_text.len(),
+                            col_start: c,
+                            col_end: (c + w).min(fit.cols),
+                        });
+                    }
+                    let row_slice = &mut grid_tones[r * fit.cols..(r + 1) * fit.cols];
+                    set.match_line(&line_text, &spans, row_slice);
+                }
+                Some(grid_tones)
+            } else {
+                None
+            };
+            if want_ghost && !in_alt {
+                ghost_suffix = term_assist::compute_ghost_suffix(&term);
+            }
             // 屏幕上的结果每帧现找，一直是准的；总数隔一会儿才更新一次。
             let (visible, current) = match &mut self.find {
                 Some(find) => {
@@ -833,12 +949,23 @@ impl TerminalView {
                 }
                 while visible.next_if(|found| *found.end() < item.point).is_some() {}
                 let selected = content.selection.is_some_and(|s| s.contains(item.point));
+                let mut hl_underline = false;
                 if selected {
                     back = term::hex(p.term_select);
                 } else if visible.peek().is_some_and(|found| found.contains(&item.point)) {
                     let here = current.as_ref().is_some_and(|found| found.contains(&item.point));
                     back = term::hex(if here { p.term_find_on } else { p.term_find });
                     color = term::hex(if here { p.term_find_text } else { p.term_fg });
+                } else if back == page
+                    && let Some(tones) = hl_grid.as_ref()
+                    && row < fit.rows
+                    && col < fit.cols
+                    && let Some(tone) = tones[row * fit.cols + col]
+                {
+                    let (fg_hex, bg_hex, ul) = term_assist::tone_colors(p, tone);
+                    color = term::hex(fg_hex);
+                    back = term::hex(bg_hex);
+                    hl_underline = ul;
                 }
                 if back != page {
                     match boxes.last_mut() {
@@ -851,7 +978,7 @@ impl TerminalView {
                     color,
                     bold: flags.contains(Flags::BOLD),
                     italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    underline: flags.intersects(Flags::ALL_UNDERLINES) || hl_underline,
                     strike: flags.contains(Flags::STRIKEOUT),
                 };
                 let hidden = flags.contains(Flags::HIDDEN);
@@ -912,6 +1039,7 @@ impl TerminalView {
             frame.texts.push((at(run.col, run.row), line));
         }
 
+        self.shared.set_ghost_active(ghost_suffix.is_some() && cursor.is_some());
         if let Some((col, row, shape_kind)) = cursor {
             self.layout.cursor = (col, row);
             let cells = under_cursor.as_ref().map_or(1, |(.., cells)| *cells);
@@ -925,7 +1053,57 @@ impl TerminalView {
                 _ => {}
             }
             let shape_kind = if focused { shape_kind } else { CursorShape::HollowBlock };
-            if focused && let Some((text, look, _)) = under_cursor {
+            if let Some(ref suffix) = ghost_suffix
+                && col < fit.cols
+            {
+                let max_cols = fit.cols - col;
+                let mut clipped = String::new();
+                let mut used = 0usize;
+                for ch in suffix.chars() {
+                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+                    if used + w > max_cols {
+                        break;
+                    }
+                    clipped.push(ch);
+                    used += w;
+                }
+                if !clipped.is_empty() {
+                    let ghost_look = Look {
+                        color: term::hex(p.text_3),
+                        bold: false,
+                        italic: true,
+                        underline: false,
+                        strike: false,
+                    };
+                    if focused && shape_kind == CursorShape::Block {
+                        let mut chars = clipped.chars();
+                        if let Some(first_ch) = chars.next() {
+                            let fw = unicode_width::UnicodeWidthChar::width(first_ch)
+                                .unwrap_or(1)
+                                .max(1);
+                            let on_cursor_look = Look {
+                                color: term::hex(p.term_cursor_text),
+                                bold: false,
+                                italic: true,
+                                underline: false,
+                                strike: false,
+                            };
+                            frame.cursor_text =
+                                Some((at(col, row), shape(first_ch.to_string(), on_cursor_look, false)));
+                            let rest: String = chars.collect();
+                            if !rest.is_empty() {
+                                frame.ghost_text =
+                                    Some((at(col + fw, row), shape(rest, ghost_look, false)));
+                            }
+                        }
+                    } else {
+                        if focused && let Some((text, look, _)) = under_cursor {
+                            frame.cursor_text = Some((at(col, row), shape(text, look, false)));
+                        }
+                        frame.ghost_text = Some((at(col, row), shape(clipped, ghost_look, false)));
+                    }
+                }
+            } else if focused && let Some((text, look, _)) = under_cursor {
                 frame.cursor_text = Some((at(col, row), shape(text, look, false)));
             }
             frame.cursor = Some((area, shape_kind));
@@ -970,6 +1148,9 @@ impl Frame {
             window.paint_quad(fill(area, rgb(self.composing_bg)));
             draw(area.origin, &line, window);
             return;
+        }
+        if let Some((origin, line)) = self.ghost_text {
+            draw(origin, &line, window);
         }
         if let Some((area, kind)) = self.cursor {
             let color = rgb(self.cursor_color);

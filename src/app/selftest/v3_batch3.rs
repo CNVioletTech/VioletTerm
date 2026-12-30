@@ -509,6 +509,7 @@ pub async fn check(app: &App_, cx: &mut Cx) -> anyhow::Result<()> {
             id: 99,
             name: "看端口".into(),
             command: "ss -tulpn".into(),
+            group: String::new(),
         });
         let blob = sync_crypto::encrypt_payload(&key, email, &p2, false)
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -981,6 +982,7 @@ pub async fn pose(app: &App_, cx: &mut Cx, hold: &str, host: &Host) -> anyhow::R
                     id: 99,
                     name: "看连接".into(),
                     command: "ss -tulpn".into(),
+                    group: String::new(),
                 });
                 let local_payload = SyncPayload {
                     schema: PAYLOAD_SCHEMA,
