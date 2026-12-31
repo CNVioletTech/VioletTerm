@@ -1137,7 +1137,11 @@ impl AppView {
                 .truncate(),
             )
             .child(pill(
-                i18n::tr("0600 仅本机", "0600 Local"),
+                if cfg!(unix) {
+                    i18n::tr("0600 仅本机", "0600 Local")
+                } else {
+                    i18n::tr("仅本机", "Local only")
+                },
                 p.ok_soft,
                 p.ok_text,
             ))

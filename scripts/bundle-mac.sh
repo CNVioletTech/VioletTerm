@@ -3,6 +3,7 @@
 # 用法：scripts/bundle-mac.sh [debug|release]，先跑对应的 cargo build。
 # 可用 TARGET 指定交叉目标（如 x86_64-apple-darwin）；用 SIGN_IDENTITY 指定签名证书（默认优先本机开发者证书，没有就临时签名 "-"）。
 set -eu
+umask 0022
 kind=${1:-release}
 repo=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 target=${CARGO_TARGET_DIR:-"$HOME/Library/Caches/ssh-tool-target"}
@@ -48,7 +49,9 @@ cat > "$app/Contents/Info.plist" <<P
 </dict></plist>
 P
 cp "$bin" "$app/Contents/MacOS/violetterm"
+chmod 0755 "$app/Contents/MacOS/violetterm"
 cp "$repo/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+chmod 0644 "$app/Contents/Info.plist" "$app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" "$app/Contents/Resources/AppIcon.icns"
 
 sign=${SIGN_IDENTITY:-}
 if [ -z "$sign" ]; then

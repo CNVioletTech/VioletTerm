@@ -44,9 +44,12 @@ jobs:
           fi
           rc_ver=$(sed -n 's/.*VALUE "FileVersion", "\([^"]*\)".*/\1/p' assets/windows.rc | head -1)
           rc_prod=$(sed -n 's/.*VALUE "ProductVersion", "\([^"]*\)".*/\1/p' assets/windows.rc | head -1)
+          rc_fnum=$(sed -n 's/^FILEVERSION[[:space:]]\+\([0-9,]\+\).*/\1/p' assets/windows.rc | head -1)
+          rc_pnum=$(sed -n 's/^PRODUCTVERSION[[:space:]]\+\([0-9,]\+\).*/\1/p' assets/windows.rc | head -1)
+          expect_num="${desktop_ver//./,},0"
           nsis_ver=$(sed -n 's/^[[:space:]]*!define VERSION "\([^"]*\)".*/\1/p' scripts/windows/installer.nsi | head -1)
-          if [ "$rc_ver" != "$desktop_ver" ] || [ "$rc_prod" != "$desktop_ver" ] || [ "$nsis_ver" != "$desktop_ver" ]; then
-            echo "Version mismatch: Cargo.toml=$desktop_ver rc=$rc_ver/$rc_prod nsis=$nsis_ver" >&2
+          if [ "$rc_ver" != "$desktop_ver" ] || [ "$rc_prod" != "$desktop_ver" ] || [ "$rc_fnum" != "$expect_num" ] || [ "$rc_pnum" != "$expect_num" ] || [ "$nsis_ver" != "$desktop_ver" ]; then
+            echo "Version mismatch: Cargo.toml=$desktop_ver rc=$rc_ver/$rc_prod ($rc_fnum/$rc_pnum, expected $expect_num) nsis=$nsis_ver" >&2
             exit 1
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
@@ -246,7 +249,7 @@ jobs:
   build-server:
     name: Package Sync & AI Server (Linux x86_64)
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/server/target
@@ -275,7 +278,7 @@ jobs:
           mkdir -p "$stage"
           cp server/target/release/violetterm-server "$stage/"
           cp server/README.md server/Dockerfile LICENSE "$stage/"
-          tar -C dist -czf "dist/violetterm-server-${ver}-linux-x86_64.tar.gz" "violetterm-server-${ver}-linux-x86_64"
+          tar --owner=0 --group=0 --numeric-owner -C dist -czf "dist/violetterm-server-${ver}-linux-x86_64.tar.gz" "violetterm-server-${ver}-linux-x86_64"
           rm -rf "$stage"
           ls -lh dist/
 

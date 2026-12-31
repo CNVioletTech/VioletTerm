@@ -100,7 +100,7 @@ cp "$icon" "$tar_root/tech.cnviolet.violetterm.png"
 chmod 0644 "$tar_root/tech.cnviolet.violetterm.png"
 tar_out="$out/${tar_name}.tar.gz"
 rm -f "$tar_out"
-tar -C "$stage" -czf "$tar_out" "$tar_name"
+tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$tar_out" "$tar_name"
 
 # 2. .deb 安装包
 deb_root="$stage/deb"
@@ -146,8 +146,8 @@ Maintainer: VioletTerm Maintainers <maintainers@cnviolet.tech>
 Depends: libc6, libgcc-s1, ca-certificates, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libwayland-client0, libfontconfig1, libvulkan1
 Recommends: gnome-keyring | kwallet6 | libkf5wallet-bin, remmina | freerdp3-x11 | freerdp2-x11, mesa-vulkan-drivers, fonts-noto-cjk, fonts-dejavu-core | fonts-liberation | fonts-noto-mono
 Description: VioletTerm cross-platform SSH / SFTP / Telnet / Serial / RDP terminal
- Native Rust + GPUI desktop terminal and server ops tool with dual-pane SFTP,
- built-in editor, Zmodem/trzsz inline transfers, port forwarding, and E2EE sync.
+ Native Rust + GPUI desktop terminal and server ops tool with split panes,
+ dual-pane SFTP, inline Zmodem/trzsz, Ghost Text, log highlight, deep monitor & E2EE sync.
 EOF
 chmod 0644 "$deb_root/DEBIAN/control"
 

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.4.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.5.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-informational.svg)
 
@@ -37,11 +37,13 @@
 
 ### 高速终端、SFTP 文件管理与系统监控
 - **GPU 加速终端**：基于 `alacritty_terminal` 与 GPUI 渲染，支持中文输入法候选框跟随光标、大流量输出流畅不卡顿、终端历史查找、字号实时缩放、选中即复制、终端右键菜单（复制/粘贴/全选/查找/清屏）、只写 **OSC 52** 远端剪贴板（1 MB 上限，可开关）及 `⌘`/`Ctrl`+点击打开 `http://`/`https://` 网址。
-- **快捷命令**：自定义常用运维命令，点击**仅填入终端命令行，绝不自动运行**；检测到 `vim`/`top` 等全屏程序运行中自动拦截防误触。
-- **多标签多执行（群发命令栏 + 实时同步键盘）**：按 `⌘⇧B`（macOS）/ `Ctrl+Shift+B`（Windows / Linux）展开底部群发命令栏，覆盖 SSH、本机终端、Telnet 与串口标签页，支持「填入」与「同时执行」、`↑`/`↓` 历史记录、按分组快选及可选实时同步键盘；展开默认仅勾选当前已连接标签页、状态仅存内存不落盘，自动跳过已断开及 `vim`/`top` 等全屏程序标签页并过滤危险控制字符。
+- **自由分屏窗格与标签页增强**：单标签内支持左右 / 上下二叉自由分屏（上限 **4 个窗格**），分隔线支持拖拽调整比例（`15%–85%`，双击复位）、方向键切换焦点；同机 SSH 默认复用同一连接通道（`Arc<Link>`）秒开免重登（遇 `MaxSessions 1` 自动回退独立连接），也支持从分屏菜单或左栏主机树把其他主机/本地终端分到同一标签并联动多执行对比。顶部标签支持拖拽排序、右键菜单（克隆、分屏、6 色标记、锁定防误关、关闭其他/右侧自动跳过已锁）。
+- **行内历史补全（Ghost Text）、正则日志高亮与会话日志**：客户端本地 `0600` `history.json`（不进云同步）仅学习已回显安全命令行，内置双重无回显/敏感词防漏护栏；行尾浅灰提示按 `→`/`End` 整条采纳、`Alt+→` 逐词采纳（保留 `Tab` 原样交给远端 Shell，绝不自动回车）。内置线性时间有界 DFA（`256 KiB`）可视区日志正则高亮（工具栏一键开关，全屏程序自动暂停）与默认关闭的去 ANSI 带时间戳会话日志录制（`0700`/`0600` 异步落盘，`50 MiB` 自动轮转）。
+- **分组快捷命令与 `{{变量=默认值}}` 模板**：自定义常用运维命令并支持按分组筛选；含 `{{变量=默认值}}` 占位符的命令点击弹出参数填写与实时预览框（保留 Docker `{{.ID}}` 字面量），**仅填入终端命令行，绝不自动运行**；检测到 `vim`/`top` 等全屏程序运行中自动拦截防误触。
+- **多标签多执行（群发命令栏 + 实时同步键盘）**：按 `⌘⇧B`（macOS）/ `Ctrl+Shift+B`（Windows / Linux）展开底部群发命令栏，覆盖 SSH、本机终端、Telnet 与串口标签页，支持「填入」与「同时执行」、`↑`/`↓` 历史记录、按分组快选、分屏全选及可选实时同步键盘；展开默认仅勾选当前已连接标签页、状态仅存内存不落盘，自动跳过已断开及 `vim`/`top` 等全屏程序标签页并过滤危险控制字符。
 - **双栏 SFTP 文件管理、在线直改与拖拽**：本地/远端分栏浏览、权限列与 `chmod` 弹窗、符号链接 `readlink` 识别与失效提示、新建空文件、复制完整路径、隐藏文件开关、本地/远端常用目录书签及 **OSC 7 跟随终端目录**；内置 **2 MiB 轻量编辑器**，支持唤起外部编辑器（`0700`/`0600` 临时文件 + 远端冲突保护自动回传），并支持系统文件管理器拖入与双栏互相拖拽传输；关闭标签或退出软件时若有传输未完成会二次确认，取消传输自动清理远端 `.part` 半截文件。
 - **终端内联 `rz`/`sz`（Zmodem）与 `trzsz`**：纯 Rust 实现 Zmodem 与 `trzsz`（`trz`/`tsz`）流式传输，覆盖 SSH、Telnet、本机终端与串口会话；支持 `0600` `.part` 防覆盖落盘、拖拽文件到终端快速上传/插入路径/下载目录配置与实时进度卡片。
-- **免 Agent 实时监控**：连接 Linux 服务器后无需安装任何服务端 Agent，每 3 秒自动采集并绘制 CPU、内存、网络收发速率与本机磁盘使用率曲线（80% 以上高亮提醒）。
+- **免 Agent 实时与按需深度监控**：概览页复用单条长连接每 3 秒采集 CPU、内存与 **Swap**、**SSH RTT** 延迟、多网卡下拉切换（保留 5 分钟曲线）及 `/proc/diskstats` 整盘/单盘实时读写速率。顶栏提供 **`概览 | 进程与端口 | Docker 容器 | NVIDIA GPU`** 四段切换——深层子页签仅在可见且选中时按需采集，切走、断开或探测不到即刻停表：支持 GNU/BusyBox `ps` 与 `ss`/`netstat` 端口反查及 `SIGTERM`/`SIGKILL` 确认弹窗（严防误杀 `PID <= 1` 或越界 PID）、Docker 容器卡片/语义彩色日志/启停重启与一键打开隔离 `docker exec` 分屏终端（该 exec 通道不向容器转发 SSH Agent；独立建连亦在连接层禁用），以及 `nvidia-smi` 多卡温度、功耗、核心利用率、显存与计算进程监控。
 
 ### 内置端口转发
 - 支持 **本地转发（`-L`）**、**远程转发（`-R`）** 与 **动态 SOCKS5 代理（`-D`）**。
@@ -111,7 +113,7 @@ cargo build --release
 ./scripts/package-mac.sh
 ```
 
-生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/VioletTerm-1.4.0-{arm64,x64}.dmg`（交叉打包 Intel 版可执行 `TARGET=x86_64-apple-darwin ./scripts/package-mac.sh`）。
+生成的 `.dmg` 默认位于 `${CARGO_TARGET_DIR:-~/Library/Caches/ssh-tool-target}/dist/VioletTerm-1.5.0-{arm64,x64}.dmg`（交叉打包 Intel 版可执行 `TARGET=x86_64-apple-darwin ./scripts/package-mac.sh`）。
 
 ### Linux 编译与打包（`.deb` + `.tar.gz`）
 
@@ -175,7 +177,8 @@ AI_MODELS=deepseek-chat,deepseek-reasoner \
 ```text
 violetterm/
 ├── src/                # 桌面客户端源码（Rust + GPUI）
-│   ├── app/            # 主界面、会话页、多执行群发/同步键盘、导入与备份、SFTP/监控/转发/AI/个人中心交互与视图
+│   ├── app/            # 主界面、自由分屏与标签（tabs.rs）、多执行群发/同步键盘、导入与备份、SFTP/监控/转发/AI/个人中心交互与视图
+│   ├── term_assist.rs  # Ghost Text 历史补全（0600 本机）、有界正则日志高亮、去 ANSI 会话日志落盘与 {{变量=默认值}} 模板解析
 │   ├── ssh.rs          # SSH 会话、多级 ProxyJump、SSH Agent/ForwardAgent、2FA 与指纹管理
 │   ├── agent.rs        # 跨平台本机 SSH Agent 连接（Unix Socket / Windows 命名管道与 Pageant）
 │   ├── totp.rs         # 纯 Rust RFC 6238 TOTP 动态验证码（ring::hmac，仅存系统钥匙串）

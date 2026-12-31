@@ -6,7 +6,7 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 [![CI](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml/badge.svg)](https://github.com/CNVioletTech/VioletTerm/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Version-1.4.0-2563eb.svg)
+![Version](https://img.shields.io/badge/Version-1.5.0-2563eb.svg)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-informational.svg)
 
@@ -43,11 +43,13 @@ A cross-platform, open-source desktop terminal and server manager built natively
 
 ### GPU-Accelerated Terminal, Dual-Pane SFTP & Agentless Monitoring
 - **Fast Native Terminal**: Built on `alacritty_terminal` and GPUI with IME candidate-box cursor tracking, smooth 100k-line output scrolling, history search, live font scaling, copy-on-select, right-click context menu (Copy / Paste / Select All / Find / Clear), write-only **OSC 52** remote clipboard (1 MB cap, toggleable), and `⌘`/`Ctrl`+click URL opening (`http://`/`https://`).
-- **Safe Quick Commands**: Store frequent ops snippets—clicking **only inserts into the prompt and never auto-executes**, with automatic protection when fullscreen TUI apps (`vim`, `top`, etc.) are active.
-- **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows / Linux) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
+- **Free Split Panes & Enhanced Tabs**: Horizontal and vertical binary split layout up to **4 panes per tab** with draggable dividers (`15%–85%`, double-click to reset) and directional focus shortcuts. Same-host SSH splits reuse the existing `Arc<Link>` channel instantaneously (automatically falling back on `MaxSessions 1`), while cross-host or local splits integrate seamlessly with pane-level Multi-Exec. Tabs support drag-to-reorder plus right-click actions (Clone, Split, 6 color markers, Lock against accidental close, and Close Others/Right skipping locked tabs).
+- **Inline Ghost Text, Regex Log Highlighting & Session Logging**: Local-only `0600` `history.json` (never cloud-synced) learns only echoed safe commands with dual no-echo/secret zero-leak guards; press `→`/`End` to accept the full suggestion or `Alt+→` word-by-word (`Tab` stays reserved for the remote shell; never auto-executes). Includes linear-time bounded-DFA (`256 KiB`) viewport regex log highlighting (one-click toolbar toggle, paused in `ALT_SCREEN`) and opt-in ANSI-stripping timestamped session logging (`0700`/`0600`, `50 MiB` rotation).
+- **Grouped Quick Commands & `{{var=default}}` Templates**: Organize snippets into groups with quick filter pills; templates with `{{var=default}}` open a live-preview parameter modal (preserving literal Docker `{{.ID}}`) and **only insert into the prompt—never auto-execute**, with fullscreen TUI (`vim`, `top`, etc.) protection.
+- **Multi-Tab Execution (Batch Command Bar & Live Sync Keys)**: Toggle the bottom batch command bar with `⌘⇧B` (macOS) / `Ctrl+Shift+B` (Windows / Linux) across SSH, local terminal, Telnet, and Serial tabs, with Fill & Run actions, `↑`/`↓` command history, group quick-select, split-pane select-all, and optional live keyboard sync; defaults to only the active connected tab on open, keeps state in memory only, automatically skips disconnected and full-screen (`vim`/`top`) tabs, and filters dangerous control characters.
 - **Dual-Pane SFTP, Inline Editing & Drag-and-Drop**: Side-by-side local/remote browsing with permission columns & `chmod` modal, symlink `readlink` & broken-link badges, new empty file, copy full path, hidden-file toggle, local/remote bookmarks, and **OSC 7 Follow Terminal**. Includes a **2 MiB built-in editor**, external editor live save-back (`0700`/`0600` temp files with conflict protection), OS drag-in & dual-pane drag-drop transfers, and automatic `.part` cleanup on cancel or disconnect.
 - **Inline Terminal `rz`/`sz` (Zmodem) & `trzsz`**: Pure-Rust Zmodem and `trzsz` (`trz`/`tsz`) transfers across SSH, Telnet, local PTY, and Serial sessions with `0600` `.part` non-overwriting writes, drag-to-terminal 3-action menu, download folder settings, and live progress card.
-- **Agentless Real-Time Monitoring**: No remote agent required—samples Linux CPU, memory, network I/O, and local disk utilization every 3 seconds with live charts and >80% threshold highlights.
+- **Agentless & On-Demand Deep Monitoring**: The Overview tab reuses a single 3-second channel to show CPU, memory + **Swap**, **SSH RTT** latency, a multi-NIC dropdown with 5-minute history, and `/proc/diskstats` total & per-disk read/write I/O. Four-segment switching (**Overview | Procs & Ports | Docker | NVIDIA GPU**) runs zero background probes until opened and stops immediately on switch, disconnect, or absence: GNU/BusyBox `ps` + `ss`/`netstat` with a `SIGTERM`/`SIGKILL` modal (blocking `PID <= 1` and `> i32::MAX`), Docker container cards with semantic colorized logs, start/stop/restart & isolated `docker exec` split terminal (channel-level SSH Agent forwarding disabled, and link-level disabled on standalone connections), and `nvidia-smi` multi-GPU temperature, power, utilization, VRAM & compute processes.
 
 ### Built-In Port Forwarding
 - Supports **Local (`-L`)**, **Remote (`-R`)**, and **Dynamic SOCKS5 (`-D`)** forwarding implemented directly over `russh` + `tokio`.
@@ -179,7 +181,8 @@ See **[server/README.md](server/README.md)** and **[server/Dockerfile](server/Do
 ```text
 violetterm/
 ├── src/                # Desktop client source (Rust + GPUI)
-│   ├── app/            # Main UI, tabs, multi-exec broadcast, import/backup, SFTP, monitor, forwarding, AI & account views
+│   ├── app/            # Main UI, split panes & tabs (tabs.rs), multi-exec broadcast, import/backup, SFTP, monitor, forwarding, AI & account views
+│   ├── term_assist.rs  # Local 0600 Ghost Text history, bounded-DFA log highlight, ANSI-stripping session log & {{var=default}} templates
 │   ├── ssh.rs          # SSH sessions, multi-hop ProxyJump, SSH Agent/ForwardAgent, 2FA & host-key verification
 │   ├── agent.rs        # Cross-platform local SSH Agent client (Unix socket / Windows named pipe & Pageant)
 │   ├── totp.rs         # Pure-Rust RFC 6238 TOTP generator (ring::hmac, OS keychain only)

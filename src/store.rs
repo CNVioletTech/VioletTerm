@@ -617,8 +617,11 @@ impl Host {
 /// 先写到旁边的唯一临时文件再改名，写到一半断电也不会弄坏原文件，并发写也不互撞。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.exists()
+    {
+        create_private_dir(dir)?;
     }
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();

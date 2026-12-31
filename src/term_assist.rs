@@ -259,21 +259,32 @@ struct HistoryState {
 
 impl HistoryState {
     fn load(path: PathBuf) -> Self {
-        let entries = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<HistoryFile>(&bytes)
-                .map(|h| {
-                    h.entries
-                        .into_iter()
-                        .filter(|e| !e.trim().is_empty() && !is_sensitive_command(e))
-                        .take(MAX_HISTORY)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => DEFAULT_SEED_COMMANDS
+        let safe_meta = fs::symlink_metadata(&path);
+        let is_regular = safe_meta
+            .as_ref()
+            .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+        let entries = if let Err(err) = safe_meta
+            && err.kind() == std::io::ErrorKind::NotFound
+        {
+            DEFAULT_SEED_COMMANDS
                 .iter()
                 .map(|s| (*s).to_string())
-                .collect(),
-            Err(_) => Vec::new(),
+                .collect()
+        } else if is_regular {
+            match fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice::<HistoryFile>(&bytes)
+                    .map(|h| {
+                        h.entries
+                            .into_iter()
+                            .filter(|e| !e.trim().is_empty() && !is_sensitive_command(e))
+                            .take(MAX_HISTORY)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
         Self { path, entries }
     }
@@ -505,6 +516,7 @@ pub fn is_sensitive_command(raw: &str) -> bool {
         || low.contains("pgpassword=")
         || low.contains("mysql_pwd=")
         || low.contains("rediscli_auth=")
+        || low.contains("identified by")
     {
         return true;
     }
@@ -538,6 +550,9 @@ pub fn is_sensitive_command(raw: &str) -> bool {
         let mut has_redis = false;
         let mut has_curl = false;
         let mut has_mysql = false;
+        let mut has_container_cli = false;
+        let mut has_login_subcmd = false;
+        let mut has_htpasswd = false;
         for (idx, tok) in tokens.iter().enumerate() {
             let unquoted = tok.trim_matches(|c| matches!(c, '"' | '\''));
             let t_low = unquoted.to_ascii_lowercase();
@@ -553,6 +568,12 @@ pub fn is_sensitive_command(raw: &str) -> bool {
                 || bin.starts_with("mariadb")
             {
                 has_mysql = true;
+            } else if matches!(bin, "docker" | "podman") {
+                has_container_cli = true;
+            } else if has_container_cli && bin == "login" {
+                has_login_subcmd = true;
+            } else if bin == "htpasswd" {
+                has_htpasswd = true;
             }
             if has_sudo && (t_low == "-s" || t_low == "-ks" || t_low == "-sk") {
                 return true;
@@ -560,19 +581,36 @@ pub fn is_sensitive_command(raw: &str) -> bool {
             if has_redis && (t_low == "-a" || (t_low.starts_with("-a") && t_low.len() > 2)) {
                 return true;
             }
+            if has_container_cli
+                && has_login_subcmd
+                && (unquoted == "-p" || (unquoted.starts_with("-p") && unquoted.len() > 2))
+            {
+                return true;
+            }
+            if has_htpasswd
+                && unquoted.starts_with('-')
+                && !unquoted.starts_with("--")
+                && unquoted.chars().skip(1).any(|c| c == 'b')
+            {
+                return true;
+            }
             if has_curl
                 && (t_low == "-u"
                     || t_low == "--user"
                     || (t_low.starts_with("-u") && t_low.len() > 2 && !t_low.starts_with("-ul"))
-                    || (unquoted.starts_with("-U") && unquoted.len() > 2))
+                    || (unquoted.starts_with("-U") && unquoted.len() > 2)
+                    || (unquoted.starts_with('-')
+                        && !unquoted.starts_with("--")
+                        && !unquoted.starts_with("-ul")
+                        && unquoted.chars().skip(1).all(|c| c.is_ascii_alphabetic())
+                        && unquoted.chars().skip(1).any(|c| c == 'u')))
             {
                 return true;
             }
-            if has_mysql && t_low.starts_with("-p") && t_low.len() > 2 && !t_low.starts_with("-P") {
+            if has_mysql && t_low.starts_with("-p") && t_low.len() > 2 && !unquoted.starts_with("-P")
+            {
                 // `mysqldump -pPass` / `mysql -u root -pSecret`；排除 `-P3306`（大写 P 端口）。
-                if !unquoted.starts_with("-P") {
-                    return true;
-                }
+                return true;
             }
             // 处理空格分隔的 `$env:PASS = "secret"` 与紧凑 `NAME=VALUE` / `export "API_KEY=..."`
             let mut candidate_lhs: Option<&str> = None;
@@ -762,6 +800,7 @@ enum AnsiState {
 pub struct AnsiLogStripper {
     state: AnsiState,
     csi_buf: Vec<u8>,
+    esc_len: usize,
     utf8_pending: Vec<u8>,
     line_buf: String,
     cr_pending: bool,
@@ -780,6 +819,7 @@ impl AnsiLogStripper {
         Self {
             state: AnsiState::Ground,
             csi_buf: Vec::with_capacity(32),
+            esc_len: 0,
             utf8_pending: Vec::with_capacity(4),
             line_buf: String::with_capacity(256),
             cr_pending: false,
@@ -809,10 +849,17 @@ impl AnsiLogStripper {
                 AnsiState::Esc => match b {
                     b'[' => {
                         self.csi_buf.clear();
+                        self.esc_len = 0;
                         self.state = AnsiState::Csi;
                     }
-                    b']' => self.state = AnsiState::Osc,
-                    b'P' | b'^' | b'_' | b'X' => self.state = AnsiState::StString,
+                    b']' => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Osc;
+                    }
+                    b'P' | b'^' | b'_' | b'X' => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::StString;
+                    }
                     0x20..=0x2f => self.state = AnsiState::EscIntermediate,
                     _ => self.state = AnsiState::Ground,
                 },
@@ -824,46 +871,91 @@ impl AnsiLogStripper {
                     }
                 }
                 AnsiState::Csi => {
-                    if matches!(b, 0x18 | 0x1a) {
+                    self.esc_len = self.esc_len.saturating_add(1);
+                    if matches!(b, 0x18 | 0x1a) || self.esc_len > 256 {
                         self.csi_buf.clear();
+                        self.esc_len = 0;
                         self.state = AnsiState::Ground;
                     } else if (0x40..=0x7e).contains(&b) {
                         self.handle_csi(b);
                         self.csi_buf.clear();
+                        self.esc_len = 0;
                         self.state = AnsiState::Ground;
                     } else if self.csi_buf.len() < 128 {
                         self.csi_buf.push(b);
                     }
                 }
-                AnsiState::Osc => match b {
-                    0x07 | 0x18 | 0x1a => self.state = AnsiState::Ground,
-                    0x1b => self.state = AnsiState::OscEsc,
-                    _ => {}
-                },
+                AnsiState::Osc => {
+                    self.esc_len = self.esc_len.saturating_add(1);
+                    if self.esc_len > 4096 {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    } else {
+                        match b {
+                            0x07 | 0x18 | 0x1a => {
+                                self.esc_len = 0;
+                                self.state = AnsiState::Ground;
+                            }
+                            0x1b => self.state = AnsiState::OscEsc,
+                            _ => {}
+                        }
+                    }
+                }
                 AnsiState::OscEsc => match b {
-                    b'\\' | 0x18 | 0x1a => self.state = AnsiState::Ground,
+                    b'\\' | 0x18 | 0x1a => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    }
                     b'[' => {
                         self.csi_buf.clear();
+                        self.esc_len = 0;
                         self.state = AnsiState::Csi;
                     }
-                    b']' => self.state = AnsiState::Osc,
+                    b']' => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Osc;
+                    }
                     0x1b => {}
-                    _ => self.state = AnsiState::Ground,
+                    _ => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    }
                 },
-                AnsiState::StString => match b {
-                    0x18 | 0x1a => self.state = AnsiState::Ground,
-                    0x1b => self.state = AnsiState::StStringEsc,
-                    _ => {}
-                },
+                AnsiState::StString => {
+                    self.esc_len = self.esc_len.saturating_add(1);
+                    if self.esc_len > 4096 {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    } else {
+                        match b {
+                            0x18 | 0x1a => {
+                                self.esc_len = 0;
+                                self.state = AnsiState::Ground;
+                            }
+                            0x1b => self.state = AnsiState::StStringEsc,
+                            _ => {}
+                        }
+                    }
+                }
                 AnsiState::StStringEsc => match b {
-                    b'\\' | 0x18 | 0x1a => self.state = AnsiState::Ground,
+                    b'\\' | 0x18 | 0x1a => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    }
                     b'[' => {
                         self.csi_buf.clear();
+                        self.esc_len = 0;
                         self.state = AnsiState::Csi;
                     }
-                    b']' => self.state = AnsiState::Osc,
+                    b']' => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Osc;
+                    }
                     0x1b => {}
-                    _ => self.state = AnsiState::Ground,
+                    _ => {
+                        self.esc_len = 0;
+                        self.state = AnsiState::Ground;
+                    }
                 },
             }
         }
