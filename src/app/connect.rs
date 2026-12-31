@@ -897,6 +897,142 @@ impl AppView {
         self.files_wishes.insert(fid, (obs, sub));
     }
 
+    pub(super) fn register_monitor_wishes(
+        &mut self,
+        monitor: &Entity<Monitor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mid = monitor.entity_id();
+        if self.monitor_wishes.contains_key(&mid) {
+            return;
+        }
+        let modal_flag = monitor.read(cx).modal_flag();
+        let obs = cx.observe(monitor, |_, _, cx| cx.notify());
+        let sub = cx.subscribe_in(
+            monitor,
+            window,
+            |this, monitor, wish: &monitor::MonitorWish, window, cx| match wish {
+                monitor::MonitorWish::OpenContainerShell { id, name } => {
+                    this.open_container_shell(monitor.clone(), id.clone(), name.clone(), window, cx);
+                }
+            },
+        );
+        self.monitor_wishes.insert(mid, (modal_flag, obs, sub));
+    }
+
+    pub(super) fn spawn_monitor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Monitor> {
+        let m = cx.new(|_| Monitor::new());
+        self.register_monitor_wishes(&m, window, cx);
+        m
+    }
+
+    pub(super) fn open_container_shell(
+        &mut self,
+        monitor: Entity<Monitor>,
+        container_id: String,
+        container_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cid) = crate::monitor::validate_hex_container_id(&container_id) else {
+            self.warn(
+                i18n::tr(
+                    "容器 ID 格式不合法，已拒绝打开终端",
+                    "Invalid container ID — refused to open shell",
+                ),
+                window,
+                cx,
+            );
+            return;
+        };
+        let mid = monitor.entity_id();
+        let Some((anchor_sid, tab_id, live_host, link, shared_files, shared_monitor)) =
+            self.sessions.iter().find_map(|s| {
+                let is_owner = s.monitor.as_ref().is_some_and(|m| m.entity_id() == mid);
+                let h = s.host()?;
+                if is_owner
+                    && h.protocol == Protocol::Ssh
+                    && let Some(link) = s.link.clone().filter(|l| !l.is_closed())
+                {
+                    let live = self.hosts.get(h.id).cloned().unwrap_or_else(|| h.clone());
+                    let tab_id = self.tab_id_of_session(s.id)?;
+                    return Some((
+                        s.id,
+                        tab_id,
+                        live,
+                        link,
+                        s.files.clone(),
+                        s.monitor.clone(),
+                    ));
+                }
+                None
+            })
+        else {
+            self.warn(
+                i18n::tr(
+                    "当前连接已断开，无法打开容器终端",
+                    "SSH connection is disconnected — cannot open container shell",
+                ),
+                window,
+                cx,
+            );
+            return;
+        };
+        let clean_name = crate::monitor::clean_remote_field(&container_name, 64);
+        let badge = if clean_name.is_empty() {
+            cid.chars().take(12).collect()
+        } else {
+            clean_name
+        };
+        let exec_cmd = format!(
+            r#"sh -c 'if [ -n "$HOME" ]; then PATH="${{PATH:+$PATH:}}$HOME/.local/bin"; fi; export PATH; exec docker exec -it {cid} sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"'"#
+        );
+        let Some(leaf_count) = self.tab(tab_id).map(|t| t.tree.leaf_count()) else {
+            return;
+        };
+        let focused_sid = self.tab(tab_id).map(|t| t.focused).unwrap_or(anchor_sid);
+        // 若超过 4 窗格需新开标签页，则分配独立 Files/Monitor 避免跨标签共享实体状态。
+        let (tab_files, tab_monitor) = if leaf_count < MAX_SPLIT_PANES {
+            (shared_files, shared_monitor)
+        } else {
+            let name = live_host.name.clone().into();
+            let server = (
+                live_host.addr.clone(),
+                live_host.port,
+                live_host.user.clone(),
+                live_host.proxy_id,
+            );
+            let left = self.leftovers.entry(server).or_default().clone();
+            let f = cx.new(|cx| Files::new(name, left, window, cx));
+            self.sync_files_prefs(&f, &live_host, cx);
+            self.register_files_wishes(&f, window, cx);
+            let m = self.spawn_monitor(window, cx);
+            (Some(f), Some(m))
+        };
+        let new_sid = self.spawn_multiplexed_exec_session(
+            live_host,
+            link,
+            tab_files,
+            tab_monitor,
+            exec_cmd,
+            badge,
+            window,
+            cx,
+        );
+        if leaf_count < MAX_SPLIT_PANES {
+            self.set_tab_view_mode(tab_id, Tab::Terminal, cx);
+            self.attach_split_leaf(tab_id, focused_sid, new_sid, SplitAxis::Horizontal, window, cx);
+        } else {
+            self.register_new_tab(new_sid, Some(tab_id), None);
+            self.show(Some(new_sid), window, cx);
+        }
+    }
+
     /// 在当前窗口原地重启一个已结束的本地终端（保留标签顺序、颜色、锁定与分屏树位置）。
     fn reopen_local_in_place(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(id) else {
@@ -963,6 +1099,8 @@ impl AppView {
             tab: Tab::Terminal,
             files: None,
             monitor: None,
+            exec_command: None,
+            pane_badge: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -987,8 +1125,50 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.spawn_multiplexed_ssh_inner(host, link, files, monitor, None, None, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_multiplexed_exec_session(
+        &mut self,
+        host: Host,
+        link: Arc<Link>,
+        files: Option<Entity<Files>>,
+        monitor: Option<Entity<Monitor>>,
+        exec_command: String,
+        pane_badge: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.spawn_multiplexed_ssh_inner(
+            host,
+            link,
+            files,
+            monitor,
+            Some(exec_command),
+            Some(pane_badge),
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_multiplexed_ssh_inner(
+        &mut self,
+        host: Host,
+        link: Arc<Link>,
+        files: Option<Entity<Files>>,
+        monitor: Option<Entity<Monitor>>,
+        exec_command: Option<String>,
+        pane_badge: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         if let Some(ref f) = files {
             self.register_files_wishes(f, window, cx);
+        }
+        if let Some(ref m) = monitor {
+            self.register_monitor_wishes(m, window, cx);
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -1002,8 +1182,13 @@ impl AppView {
             self.subscribe_terminal_view(id, &view, window, cx);
         let screen = view.downgrade();
         let redraw = shared.clone();
+        let exec_bg = exec_command.clone();
         let _events = cx.spawn_in(window, async move |this, cx| {
-            ssh::connect_on_link(link, shared, commands_rx, events);
+            if let Some(cmd) = exec_bg {
+                ssh::connect_exec_on_link(link, cmd, shared, commands_rx, events);
+            } else {
+                ssh::connect_on_link(link, shared, commands_rx, events);
+            }
             Self::pump_session_events(id, screen, redraw, events_rx, this, cx).await;
         });
 
@@ -1024,6 +1209,8 @@ impl AppView {
             tab: Tab::Terminal,
             files,
             monitor,
+            exec_command,
+            pane_badge,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -1058,11 +1245,7 @@ impl AppView {
         } else {
             None
         };
-        let monitor = is_ssh.then(|| {
-            let m = cx.new(|_| Monitor::new());
-            cx.observe(&m, |_, _, cx| cx.notify()).detach();
-            m
-        });
+        let monitor = is_ssh.then(|| self.spawn_monitor(window, cx));
         let id = self.next_id;
         self.next_id += 1;
 
@@ -1095,6 +1278,8 @@ impl AppView {
             tab: if is_sftp { Tab::Files } else { Tab::Terminal },
             files,
             monitor,
+            exec_command: None,
+            pane_badge: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -1211,11 +1396,7 @@ impl AppView {
         self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
         self.register_files_wishes(&files, window, cx);
-        let monitor = (host.protocol == Protocol::Ssh).then(|| {
-            let monitor = cx.new(|_| Monitor::new());
-            cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
-            monitor
-        });
+        let monitor = (host.protocol == Protocol::Ssh).then(|| self.spawn_monitor(window, cx));
         let id = self.next_id;
         self.next_id += 1;
 
@@ -1304,6 +1485,8 @@ impl AppView {
             tab,
             files: Some(files),
             monitor,
+            exec_command: None,
+            pane_badge: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -1385,6 +1568,8 @@ impl AppView {
             tab: Tab::Terminal,
             files: None,
             monitor: None,
+            exec_command: None,
+            pane_badge: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -1488,11 +1673,7 @@ impl AppView {
         self.sync_files_prefs(&files, &host, cx);
         files.update(cx, |files, _| files.title = host.name.clone().into());
         self.register_files_wishes(&files, window, cx);
-        let monitor = (host.protocol == Protocol::Ssh).then(|| {
-            let monitor = cx.new(|_| Monitor::new());
-            cx.observe(&monitor, |_, _, cx| cx.notify()).detach();
-            monitor
-        });
+        let monitor = (host.protocol == Protocol::Ssh).then(|| self.spawn_monitor(window, cx));
         let id = self.next_id;
         self.next_id += 1;
 
@@ -1531,6 +1712,8 @@ impl AppView {
             tab,
             files: Some(files),
             monitor,
+            exec_command: None,
+            pane_badge: None,
             ai: AiPane::new(include_ctx),
             cwd_probe: None,
             pending_drop: None,
@@ -1555,14 +1738,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((view, ever_connected, files_id, monitor_id)) = self.session(id).map(|s| {
-            (
-                s.view.clone(),
-                s.ever_connected,
-                s.files.as_ref().map(|f| f.entity_id()),
-                s.monitor.as_ref().map(|m| m.entity_id()),
-            )
-        }) else {
+        let Some((view, ever_connected, files_id, monitor_id, exec_command)) =
+            self.session(id).map(|s| {
+                (
+                    s.view.clone(),
+                    s.ever_connected,
+                    s.files.as_ref().map(|f| f.entity_id()),
+                    s.monitor.as_ref().map(|m| m.entity_id()),
+                    s.exec_command.clone(),
+                )
+            })
+        else {
             return;
         };
         // 若原地重连的窗格与其他兄弟窗格共享 Files/Monitor，先拆出独立实例，
@@ -1586,11 +1772,7 @@ impl AppView {
             self.register_files_wishes(&f, window, cx);
             f
         });
-        let detached_monitor = shared_monitor.then(|| {
-            let m = cx.new(|_| Monitor::new());
-            cx.observe(&m, |_, _, cx| cx.notify()).detach();
-            m
-        });
+        let detached_monitor = shared_monitor.then(|| self.spawn_monitor(window, cx));
         let is_sftp = host.protocol == Protocol::Sftp;
         let shared = view.read(cx).shared_handle().clone();
         if ever_connected {
@@ -1606,6 +1788,8 @@ impl AppView {
         let _events = cx.spawn_in(window, async move |this, cx| {
             if is_sftp {
                 ssh::connect_sftp_plan(plan, known, commands_rx, events);
+            } else if let Some(cmd) = exec_command {
+                ssh::connect_exec_plan(plan, known, cmd, shared, commands_rx, events);
             } else {
                 ssh::connect_plan(plan, known, shared, commands_rx, events);
             }
@@ -1876,8 +2060,8 @@ impl AppView {
                 if let Some(monitor) = monitor {
                     monitor.update(cx, |monitor, cx| {
                         monitor.connected(link.clone());
-                        if tab == Tab::Monitor {
-                            monitor.shown(cx);
+                        if tab == Tab::Monitor && front {
+                            monitor.shown(window, cx);
                         }
                     });
                 }
@@ -1931,11 +2115,7 @@ impl AppView {
                 } else {
                     None
                 };
-                let new_monitor = shared_monitor.then(|| {
-                    let m = cx.new(|_| Monitor::new());
-                    cx.observe(&m, |_, _, cx| cx.notify()).detach();
-                    m
-                });
+                let new_monitor = shared_monitor.then(|| self.spawn_monitor(window, cx));
                 if let Some(s) = self.session_mut(id) {
                     if let Some(f) = new_files {
                         s.files = Some(f);

@@ -675,6 +675,9 @@ impl AppView {
                     }
                 });
             }
+            if let Some(monitor) = &session.monitor {
+                monitor.update(cx, |monitor, cx| monitor.refresh_placeholders(window, cx));
+            }
         }
         window.refresh();
         cx.notify();

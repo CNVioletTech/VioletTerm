@@ -330,6 +330,32 @@ impl AppView {
                     Lang::En => format!("Following: {remote_path}"),
                 };
                 this.child(small(lbl).max_w(px(320.)).truncate())
+            })
+            .when(session.tab == Tab::Monitor, |this| {
+                if let Some(m) = &session.monitor {
+                    let m = m.read(cx);
+                    let rtt_lbl = m.rtt_ms().map(|ms| format!("RTT {ms} ms"));
+                    let swap_lbl = m.swap().filter(|sw| sw.total > 0).map(|sw| {
+                        format!("Swap {}/{}", files::size(sw.used), files::size(sw.total))
+                    });
+                    let io_lbl = m.disk_io().map(|[r, w]| {
+                        match i18n::live() {
+                            Lang::ZhCn => format!("磁盘读 {}/s · 写 {}/s", files::size(r), files::size(w)),
+                            Lang::En => format!("Disk R {}/s · W {}/s", files::size(r), files::size(w)),
+                        }
+                    });
+                    let mode_lbl = if m.is_deep_polling() {
+                        i18n::tr("深度轮询中 · 切走即停", "Deep polling · stops on switch")
+                    } else {
+                        i18n::tr("概览 3s 采集", "Overview 3s")
+                    };
+                    this.when_some(rtt_lbl, |r, s| r.child(small(s)))
+                        .when_some(swap_lbl, |r, s| r.child(small(s)))
+                        .when_some(io_lbl, |r, s| r.child(small(s)))
+                        .child(small(mode_lbl.into()))
+                } else {
+                    this
+                }
             });
 
         let any_synced = in_terminal
@@ -706,6 +732,12 @@ impl AppView {
         };
         let pane_label = if pane.is_local() {
             pane.subtitle()
+        } else if let Some(badge) = &pane.pane_badge {
+            let addr = pane.host().map(|h| h.addr.as_str()).unwrap_or("");
+            match i18n::live() {
+                Lang::ZhCn => format!("容器 {badge} · {addr}"),
+                Lang::En => format!("Container {badge} · {addr}"),
+            }
         } else {
             match pane.host() {
                 Some(h) => format!("{} · {}", h.name, h.addr),

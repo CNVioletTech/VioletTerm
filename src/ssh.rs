@@ -744,13 +744,51 @@ pub fn connect_plan(
     let events = ui.clone();
     spawn(ui, async move {
         let link = open_plan(plan, known, &events).await?;
-        shell(link, shared, commands, events).await
+        shell(link, shared, commands, events, None).await
+    });
+}
+
+/// 打开一个独立远程执行命令的 PTY 会话（例如 `docker exec -it <id> ...`），强制关闭 SSH Agent 转发。
+pub fn connect_exec_plan(
+    mut plan: SshPlan,
+    known: KnownHosts,
+    exec_command: String,
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    plan.final_hop.forward_agent = false;
+    let events = ui.clone();
+    spawn(ui, async move {
+        let link = open_plan(plan, known, &events).await?;
+        shell(link, shared, commands, events, Some(&exec_command)).await
     });
 }
 
 /// 在已有 SSH 连接上复用多路通道秒开第二个终端窗格；若连接已断或服务端拒绝（如 MaxSessions 1）则回报 `ReuseChannelDenied`。
 pub fn connect_on_link(
     link: Arc<Link>,
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    connect_on_link_inner(link, None, shared, commands, ui);
+}
+
+/// 在已有 SSH 连接上复用多路通道启动隔离的容器 PTY（强制跳过 Agent 转发）。
+pub fn connect_exec_on_link(
+    link: Arc<Link>,
+    exec_command: String,
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    ui: ui_mpsc::UnboundedSender<Event>,
+) {
+    connect_on_link_inner(link, Some(exec_command), shared, commands, ui);
+}
+
+fn connect_on_link_inner(
+    link: Arc<Link>,
+    exec_command: Option<String>,
     shared: Arc<Shared>,
     commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
@@ -779,7 +817,17 @@ pub fn connect_on_link(
                     return None;
                 }
             };
-            Some(shell_on_channel(link, channel, shared, commands, events.clone()).await)
+            Some(
+                shell_on_channel(
+                    link,
+                    channel,
+                    shared,
+                    commands,
+                    events.clone(),
+                    exec_command.as_deref(),
+                )
+                .await,
+            )
         };
         let end = tokio::select! {
             end = work => end,
@@ -1340,10 +1388,11 @@ async fn shell(
     shared: Arc<Shared>,
     commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
+    exec_command: Option<&str>,
 ) -> Result<(), Failure> {
     let lost = |err: russh::Error| Failure::Lost(err.to_string());
     let channel = link.handle().channel_open_session().await.map_err(lost)?;
-    shell_on_channel(link, channel, shared, commands, ui).await
+    shell_on_channel(link, channel, shared, commands, ui, exec_command).await
 }
 
 async fn shell_on_channel(
@@ -1352,6 +1401,7 @@ async fn shell_on_channel(
     shared: Arc<Shared>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ui: ui_mpsc::UnboundedSender<Event>,
+    exec_command: Option<&str>,
 ) -> Result<(), Failure> {
     let lost = |err: russh::Error| Failure::Lost(err.to_string());
     let size = shared.size();
@@ -1359,10 +1409,15 @@ async fn shell_on_channel(
         .request_pty(true, "xterm-256color", size.cols as u32, size.rows as u32, 0, 0, &[])
         .await
         .map_err(lost)?;
-    if link.forward_agent {
-        let _ = channel.agent_forward(false).await;
+    if let Some(cmd) = exec_command {
+        // 容器等隔离 exec 通道绝不转发本机 SSH Agent。
+        channel.exec(true, cmd).await.map_err(lost)?;
+    } else {
+        if link.forward_agent {
+            let _ = channel.agent_forward(false).await;
+        }
+        channel.request_shell(true).await.map_err(lost)?;
     }
-    channel.request_shell(true).await.map_err(lost)?;
     let _ = ui.unbounded_send(Event::Connected(link.clone()));
 
     // 读和写分开跑：服务器猛刷屏的时候，Ctrl+C 也要能马上发出去。

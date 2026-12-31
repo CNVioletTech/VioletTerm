@@ -505,10 +505,13 @@ impl AppView {
             let Some(old_host) = old_sess.host() else {
                 continue;
             };
-            if old_host.id == host.id
-                && !matches!(old_sess.status, Status::Connecting | Status::Connected)
-            {
-                if reused.is_none()
+            let is_dead = match old_sess.status {
+                Status::Closed | Status::Failed(_) => true,
+                Status::Connected => old_sess.link.as_ref().is_some_and(|l| l.is_closed()),
+                Status::Connecting => false,
+            };
+            if old_host.id == host.id && is_dead {
+                if (reused.is_none() || self.active == Some(sid))
                     && (&old_host.addr, old_host.port, &old_host.user, old_host.proxy_id)
                         == (&host.addr, host.port, &host.user, host.proxy_id)
                     && let Some(files) = old_sess.files.clone()
@@ -636,6 +639,12 @@ impl AppView {
             .filter_map(|s| s.files.as_ref().map(|f| f.entity_id()))
             .collect();
         self.files_wishes.retain(|fid, _| alive_files.contains(fid));
+        let alive_monitors: HashSet<gpui::EntityId> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.monitor.as_ref().map(|m| m.entity_id()))
+            .collect();
+        self.monitor_wishes.retain(|mid, _| alive_monitors.contains(mid));
     }
 
     pub(super) fn focus_pane(&mut self, pane_id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -877,12 +886,22 @@ impl AppView {
 
     pub(super) fn set_tab_view_mode(&mut self, tab_id: usize, mode: Tab, cx: &mut App) {
         let leaves = self.tab(tab_id).map(|t| t.tree.leaves()).unwrap_or_default();
+        let mut to_hide = Vec::new();
+        let mut seen = HashSet::new();
         for sid in leaves {
             if let Some(s) = self.session_mut(sid) {
                 s.tab = mode;
+                if mode != Tab::Monitor
+                    && let Some(m) = s.monitor.clone()
+                    && seen.insert(m.entity_id())
+                {
+                    to_hide.push(m);
+                }
             }
         }
-        let _ = cx;
+        for m in to_hide {
+            m.update(cx, |monitor, cx| monitor.hidden(cx));
+        }
     }
 
     pub(super) fn duplicate_tab(

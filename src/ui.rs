@@ -34,7 +34,7 @@ gpui_kit_assets::icon_assets!(
         GitFork, ArrowRight, Eye, EyeOff, ShieldAlert, RotateCcw, Unplug, Route,
         FileLock, ArchiveRestore, Table, FilePlus, Link2, Bookmark, Star, Save, SquarePen, FilePen,
         Columns2, Rows2, LockOpen, GripVertical, Split, Highlighter, ScrollText, Braces, ListFilter,
-        CircleDot, Tag
+        CircleDot, Tag, Gauge, Box, Container, Thermometer, Power, Microchip, CircleStop, Ban
     ]
 );
 

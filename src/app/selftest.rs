@@ -27,6 +27,7 @@ mod v14_batch2;
 mod v14_batch3;
 mod v15_batch1;
 mod v15_batch2;
+mod v15_batch3;
 mod v2_batch1;
 mod v2_batch2;
 mod v2_batch3;
@@ -756,6 +757,7 @@ async fn run(app: App_, port: u16, cx: &mut Cx) -> anyhow::Result<()> {
         v14_batch3::check(&app, cx, id, &host, password).await?;
         v15_batch1::check(&app, cx, id, &host, password).await?;
         v15_batch2::check(&app, cx, id, &host, password).await?;
+        v15_batch3::check(&app, cx, id, &host, password).await?;
         return polish::check(&app, cx, id, &host, password).await;
     }
 
@@ -831,6 +833,10 @@ async fn show(
         "v15-batch2" => return v15_batch2::check(app, cx, id, host, password).await,
         _ if hold.starts_with("v15-batch2-") => {
             return v15_batch2::pose(app, cx, hold, id, host, password).await;
+        }
+        "v15-batch3" => return v15_batch3::check(app, cx, id, host, password).await,
+        _ if hold.starts_with("v15-batch3-") => {
+            return v15_batch3::pose(app, cx, hold, id, host, password).await;
         }
         _ if hold.starts_with("multi-exec-") => {
             return multi_exec::pose(app, cx, hold, id, host, password).await;

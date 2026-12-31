@@ -519,6 +519,7 @@ fn demo() -> Vec<Reading> {
         at: at.into(),
         usage: Usage { used: (used * GB as f64) as u64, total: total * GB },
         percent,
+        io_speed: None,
     };
     let disks = vec![
         disk("/", "/dev/vda1", 29., 80, 37),
@@ -545,6 +546,7 @@ fn demo() -> Vec<Reading> {
                 ]),
             }),
             disks: disks.clone(),
+            ..Default::default()
         })
         .collect()
 }

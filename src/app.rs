@@ -206,6 +206,10 @@ struct Session {
     tab: Tab,
     files: Option<Entity<Files>>,
     monitor: Option<Entity<Monitor>>,
+    /// 非空时表示该终端窗格跑的是隔离的远端命令 PTY（如容器 `docker exec`），重连与 MaxSessions 1 降级均保留。
+    exec_command: Option<String>,
+    /// 容器终端的短名称徽标（界面按当前语言拼装“容器 <name>”/“Container <name>”）。
+    pane_badge: Option<String>,
     ai: AiPane,
     /// 非 OSC 7 Shell 执行 `cd` 后的延迟目录探测任务。
     cwd_probe: Option<Task<()>>,
@@ -279,7 +283,16 @@ impl Session {
                 let cfg = host.serial.clone().unwrap_or_default();
                 format!("{} · {} · {}", Protocol::Serial.label(), host.addr, cfg.summary())
             }
-            SessionKind::Ssh(host) => format!("{}@{}:{}", host.user, host.addr, host.port),
+            SessionKind::Ssh(host) => {
+                if let Some(badge) = &self.pane_badge {
+                    match i18n::live() {
+                        Lang::ZhCn => format!("容器 {badge} · {}:{}", host.addr, host.port),
+                        Lang::En => format!("Container {badge} · {}:{}", host.addr, host.port),
+                    }
+                } else {
+                    format!("{}@{}:{}", host.user, host.addr, host.port)
+                }
+            }
             SessionKind::Local { shell } if shell.is_empty() => "localhost".into(),
             SessionKind::Local { shell } => format!("localhost · {shell}"),
         }
@@ -393,6 +406,8 @@ pub struct AppView {
     /// 每个 `Files` 实体的观察与 Wish 订阅，按 `EntityId` 保存在 `AppView` 上，
     /// 避免关闭原始分屏窗格后共享 `Files` 的兄弟窗格丢失订阅。
     files_wishes: HashMap<gpui::EntityId, (Subscription, Subscription)>,
+    /// 每个 `Monitor` 实体的弹窗标志、观察与 Wish 订阅，按 `EntityId` 保存在 `AppView` 上。
+    monitor_wishes: HashMap<gpui::EntityId, (std::rc::Rc<std::cell::Cell<bool>>, Subscription, Subscription)>,
     /// 当前已登录的端到端加密云同步会话（令牌与派生密钥仅驻留内存并在锁定/退出时零化）。
     sync_session: Option<SyncSession>,
     /// 单调递增的云同步账号代次（登录/退出/401 时递增），防止旧异步回调误伤新会话。
@@ -512,6 +527,7 @@ impl AppView {
             menu: None,
             unlocking: None,
             files_wishes: HashMap::new(),
+            monitor_wishes: HashMap::new(),
             sync_session: None,
             sync_session_gen: 0,
             broadcast: BroadcastState::default(),
@@ -560,6 +576,18 @@ impl AppView {
             || self.quitting.is_some()
             || self.pending_forward_key().is_some()
             || self.pending_forward_auth_rule().is_some()
+        {
+            return true;
+        }
+        if let Some(mid) = self
+            .active
+            .and_then(|id| self.session(id))
+            .filter(|s| s.tab == Tab::Monitor)
+            .and_then(|s| s.monitor.as_ref().map(|m| m.entity_id()))
+            && self
+                .monitor_wishes
+                .get(&mid)
+                .is_some_and(|(flag, _, _)| flag.get())
         {
             return true;
         }
@@ -618,6 +646,27 @@ impl AppView {
         }
         if self.prune_broadcast_targets(cx) {
             self.refresh_broadcast_placeholder(window, cx);
+        }
+        let active_monitor_id = id
+            .and_then(|sid| self.session(sid))
+            .filter(|s| s.tab == Tab::Monitor)
+            .and_then(|s| s.monitor.as_ref().map(|m| m.entity_id()));
+        let mut seen_monitors = HashSet::new();
+        for s in &self.sessions {
+            if let Some(m) = s.monitor.clone() {
+                let mid = m.entity_id();
+                if seen_monitors.insert(mid) && Some(mid) != active_monitor_id {
+                    m.update(cx, |monitor, cx| monitor.hidden(cx));
+                }
+            }
+        }
+        if let Some(mid) = active_monitor_id
+            && let Some(m) = self
+                .sessions
+                .iter()
+                .find_map(|s| s.monitor.clone().filter(|m| m.entity_id() == mid))
+        {
+            m.update(cx, |monitor, cx| monitor.shown(window, cx));
         }
         match id.and_then(|id| self.session(id)) {
             Some(session) => {
@@ -718,7 +767,7 @@ impl AppView {
                 }
                 Tab::Monitor => {
                     if let Some(monitor) = session.monitor.clone() {
-                        monitor.update(cx, |monitor, cx| monitor.shown(cx));
+                        monitor.update(cx, |monitor, cx| monitor.shown(window, cx));
                     }
                 }
             }
@@ -753,6 +802,15 @@ impl AppView {
 
     /// 按 Esc 时先退弹窗里的子层（管理分组的原地改名/删除确认、测试连接的核对指纹），再关整个弹窗。
     pub(super) fn escape_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = self
+            .active
+            .and_then(|id| self.session(id))
+            .filter(|s| s.tab == Tab::Monitor)
+            .and_then(|s| s.monitor.clone())
+            && m.update(cx, |m, cx| m.dismiss_modal(cx))
+        {
+            return;
+        }
         if let Some((rule_id, _, _)) = self.pending_forward_key() {
             return self.answer_forward_key(rule_id, false, window, cx);
         }
@@ -1378,6 +1436,18 @@ impl Render for AppView {
             .font_family(family)
             .text_color(rgb(p.text))
             .bg(rgb(p.page))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && let Some(m) = this
+                        .active
+                        .and_then(|id| this.session(id))
+                        .filter(|s| s.tab == Tab::Monitor)
+                        .and_then(|s| s.monitor.clone())
+                    && m.update(cx, |m, cx| m.dismiss_modal(cx))
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(window, cx)
